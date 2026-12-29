@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "jvm-gradle",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./jvm-gradle\"]",
+              "repositoryScopes": "[{\"url\":\"./jvm-gradle\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./jvm-gradle",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "jvm-gradle",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gradle",
+              "fixedRelease": "2.15.0",
               "fixedVersion": "2.15.0",
               "name": "org.apache.logging.log4j:log4j-core",
               "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./jvm-gradle",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44228"

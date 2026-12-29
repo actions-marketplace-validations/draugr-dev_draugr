@@ -15,9 +15,10 @@ config:
   # below needs this line, and it is commented out.
   #
   # Two kinds require consent. `mutate` creates or changes something that outlives the scan:
-  # kube-bench runs a short-lived Job in your cluster and deletes it, and the Mend connectors
-  # create a project in your Mend account. `privilege` means a scanner needs more access than a
-  # reader, the same kube-bench Job mounts host paths read-only to read a node's configuration.
+  # kube-bench runs a short-lived Job in your cluster and deletes it, the Mend connectors
+  # create a project in your Mend account, and dast fuzzes the API of a host with a spec.
+  # `privilege` means a scanner needs more access than a reader, the same kube-bench Job
+  # mounts host paths read-only to read a node's configuration.
   #
   # It applies to everything this descriptor points at. A scan that may do different things to
   # different targets is a second descriptor.
@@ -46,6 +47,23 @@ config:
       #
       # The same vocabulary as `failOn` above, for the same reason. A severity here under a band
       # gate is refused rather than quietly compared against something it does not measure.
+    # Kinds of caveat that fail the run as an error does. This descriptor scans a cloud account
+    # below, and a check whose read the scan's identity was denied can neither pass nor fail, so
+    # the run fails until the grant is fixed. The other kinds: not-checked, not-measured,
+    # unread-files. Empty, the default, fails on none.
+    failOnCaveats: [unread-checks]
+    # The gate on what a change introduces: a finding this scan reports and the base scan it is
+    # compared against does not. Applied by `draugr scan --base main/results.sarif` and by
+    # `draugr diff`, and overridden for one run by their --fail-on-new. A pull request then fails
+    # on a new P2 while the backlog on main is judged by failOn above.
+    failOnNew: P2            # P1 | P2 | P3 | P4, or critical | high | medium | low
+
+  # The largest version step the fix list proposes for a dependency. A package whose findings
+  # need more gets a second action for the step past it, labeled with its size and this policy,
+  # so a team that only takes minor upgrades between releases sees which findings wait for a
+  # major one. The advice changes and the gate does not: every finding is still counted.
+  fixes:
+    upgrade: minor           # patch | minor | major (the default)
 
   # An inventory of what you ship, rendered alongside the findings.
   sbom:
@@ -85,8 +103,8 @@ config:
     secrets:
       enabled: true          # committed credentials (Gitleaks)
       # gitleaks:
-      #   config: security/gitleaks.toml   # a ruleset shared across repositories; a
-      #                                    # .gitleaks.toml committed in a repo is used anyway
+      #   config: security/gitleaks.toml   # a ruleset shared across repositories, in place of
+      #                                    # each repository's own .gitleaks.toml
       #   history: true      # also scan commit history, a secret removed from the tip is still
       #                      # fetchable, so it is still compromised. Needs a full clone, so it
       #                      # suits a nightly sweep more than a per-pull-request gate
@@ -118,11 +136,14 @@ config:
       enabled: true          # HTTP security headers on hosts (native)
     tls:
       enabled: true          # TLS config + certificates on hosts (native)
-    infrastructure:
+    kubernetes:
       enabled: true          # Kubernetes cluster posture (native policies; kube-bench is opt-in).
                              # nightly-etl declares one below, and a surface no control looks at
                              # is a component that passes without being examined,
                              # `draugr doctor` reports that, and --fail-on-uncovered enforces it
+    cloud:
+      enabled: true          # the live cloud accounts web and nightly-etl run in, against the
+                             # provider's CIS benchmark, through Prowler, which you install
     # threats:
     #   enabled: true        # whether a component's hosts appear on public lists of known-hostile
     #                        # addresses (URLhaus). It asks about the endpoints declared below
@@ -155,6 +176,28 @@ config:
     #     - format: markdown
     #       minPriority: P2  # narrow the comment, not the artifact above
 
+# Each cluster once, with the facts that are the cluster's rather than any one component's.
+clusters:
+  prod-cluster:
+    context: prod-cluster        # the kubeconfig context that reaches it; omit for the current one
+    operatedBy: provider         # self (default) | provider, for a managed service
+    # It states a fact rather than a judgement: on a managed cluster the provider runs the
+    # control plane, the API server and etcd. RBAC, Pod Security and network policy stay
+    # yours, and those are usually the findings that matter, so this narrows what it
+    # excuses rather than marking the whole cluster somebody else's problem.
+
+# Each cloud account once, by its ID at its provider.
+accounts:
+  data-prod:
+    provider: gcp                # gcp | aws | azure
+    project: acme-data-prod      # the project ID, as `gcloud projects list` prints it
+  web-prod:
+    provider: aws
+    account: "123456789012"      # the 12-digit account ID, quoted
+  console-prod:
+    provider: azure
+    subscription: 00000000-0000-0000-0000-000000000000   # the subscription ID, as `az account list` prints it
+
 components:
   # A public web app: source, the image it builds, and the endpoint it serves.
   # exposure + criticality are what turn severities into P1–P4, see the prioritization docs.
@@ -186,6 +229,9 @@ components:
         # image they do not build, so the fix is a newer image or a wait for whoever ships it.
         # Advice you cannot take, at the top of a list called "fix first", teaches you the list is
         # not worth reading, so declare this on every base and sidecar image you did not build.
+    # Says the images above are everything this component ships. Leave it out if a program ships
+    # another way, such as a release archive.
+    ships: images
     hosts:
       - name: web-ui-staging
         url: https://staging.app.example.com
@@ -193,6 +239,47 @@ components:
       - name: web-ui
         url: https://app.example.com
         type: browser
+    # A SARIF file another tool wrote, read into one of Draugr's controls. Its findings take this
+    # component's exposure and criticality into their priority and count toward the gate. A file
+    # that names the commit it scanned has to match the one this run reads; one that names none is
+    # listed under Caveats as unbound.
+    imports:
+      - control: sast
+        file: reports/codeql.sarif
+      # A tool Draugr has no table for: name the result property it rates in and what each of its
+      # words means, or its findings rank by SARIF level alone, which never reaches critical.
+      - control: sast
+        file: reports/acme.sarif
+        # The commit the tool scanned, for a tool that writes none into the file. Unset, as on a
+        # laptop, the file is read unbound.
+        commit: ${{ GITHUB_SHA }}
+        # A finding the tool suppressed, in a comment in the code or in its own settings, is set
+        # aside here and names the tool and its reason. count makes every finding count, so only
+        # config.exclude sets one aside.
+        suppressions: count
+        severity:
+          property: acme-severity
+          values: {Blocker: critical, Major: high, Minor: medium, Info: low}
+      # A dependency scanner's own JSON keeps what its SARIF leaves out: the package, the fixed
+      # version, and for govulncheck the call path. Read as Draugr's run of the tool reads it.
+      - control: sca
+        file: reports/trivy.json      # trivy fs --format json -o reports/trivy.json .
+        format: trivy-json
+        commit: ${{ GITHUB_SHA }}
+      # A tool Draugr has no reader for, through a converter a CI step ran on its output. Draugr
+      # runs nothing and reads the file, refusing it unless it is this converter's.
+      - control: sca
+        file: reports/npm-audit.draugr.json   # contrib/converters/npm-audit
+        format: draugr-converter
+        commit: ${{ GITHUB_SHA }}
+        converter:
+          name: npm-audit
+          contract: 1                 # the contract version it writes
+          # Which of Draugr's properties it may set, from a fixed list that never sets a finding
+          # aside or lowers one.
+          sets: [package, cwe]
+    cloud:
+      - account: web-prod    # the whole account: every region, and the findings about the account
 
   # An internal API: no image here, and its endpoint is typed `api` so browser-only
   # header checks don't fire.
@@ -202,6 +289,8 @@ components:
   - name: api
     exposure: internal
     criticality: important
+    fixes:
+      upgrade: patch         # this component's own policy, replacing config.fixes
     repositories:
       - url: https://github.com/acme/api.git
       - url: https://github.com/acme/api-client.git
@@ -211,15 +300,30 @@ components:
         type: api            # skips browser-only headers
         auth:                # how to authenticate the probe; omit to probe anonymously
           type: bearer       # bearer (Authorization: Bearer <token>) | header
-          tokenEnv: API_TOKEN   # the environment variable holding it, never the token itself
+          tokenEnv: API_TOKEN   # the environment variable holding it, never the token itself;
+                                # the pipeline lists it in $DRAUGR_TOKEN_ENVS
           # type: header
           # header: X-API-Key
-        spec:                # drive the scan from an OpenAPI document instead of crawling
+        spec:                # drive the scan from an OpenAPI document instead of one URL
           path: api/openapi.yaml       # relative to where Draugr runs
           methods: [get, head, post]   # absent means get and head only
           # A specification lists POST, PUT and DELETE too, and a scanner handed one will
           # exercise them. A scan of a staging API that deletes its own fixtures is a scan
           # nobody runs twice, so a write method is listed here or it is not exercised.
+          # With dast enabled, a spec also has injection payloads sent into every parameter of
+          # the operations kept, so config.allowEffects has to list mutate. methods limits
+          # which operations run, not what is sent.
+    # GitHub's alerts for a repository, read from GitHub's API in place of a file. With two
+    # repositories, each import names the one it reads. An alert a person dismissed in GitHub is
+    # set aside with who dismissed it and why; one Dependabot dismissed by its own rule counts.
+    imports:
+      - control: sast
+        source: github-code-scanning   # rule, location and severity; no score or package
+        repository: acme/api
+      - control: sca
+        source: github-dependabot      # advisory, CVE, CVSS, package and the first fixed version
+        repository: acme/api-client
+        tokenEnv: DEPENDABOT_TOKEN     # GITHUB_TOKEN when unset; listed in $DRAUGR_TOKEN_ENVS
 
   # A component that is entirely somebody else's software: a vendor console we run and do not
   # maintain. `builtBy` on the component covers every target under it, so a repository or image
@@ -240,6 +344,9 @@ components:
         builtBy: self        # …except this one, which we do publish
     images:
       - image: ghcr.io/vendor/console:4.2
+    cloud:
+      - account: console-prod
+        regions: [eastus]    # Azure's location names; findings with no region stay with the whole subscription
 
   # A batch job: source only, and one control turned off just for this component.
   - name: nightly-etl
@@ -250,15 +357,14 @@ components:
     controls:             # per-component overrides win over config.controls
       tls:
         enabled: false       # no endpoint to probe
-    infrastructure:
-      - kind: kubernetes
-        ref: prod-cluster
-        namespaces: [etl]        # the namespaces this component owns; empty means the whole cluster
-        operatedBy: provider     # self (default) | provider, for a managed service
-        # It states a fact rather than a judgement: on a managed cluster the provider runs the
-        # control plane, the API server and etcd. RBAC, Pod Security and network policy stay
-        # yours, and those are usually the findings that matter, so this narrows what it
-        # excuses rather than marking the whole cluster somebody else's problem.
+    kubernetes:
+      - cluster: prod-cluster    # a name declared under clusters: above
+        namespaces: [etl]        # the namespaces this component owns. Omit to declare the whole
+                                 # cluster, which is the entry that runs the cluster-wide checks
+    cloud:
+      - account: data-prod       # a name declared under accounts: above
+        regions: [us-central1]   # the regions this component's resources are in. Omit to declare
+                                 # the whole account, which gets the findings that have no region
 
 # Links to human-performed controls, recorded alongside the automated ones.
 references:
@@ -268,4 +374,5 @@ references:
 # Tip: string values support environment-variable substitution, e.g.
 #   version: "${{ RELEASE_VERSION }}"
 #   image: registry.example.com/acme/web:${{ IMAGE_TAG }}
-# Referenced variables must be set in the environment (tokens in comments are ignored).
+# Referenced variables must be set in the environment (tokens in comments are ignored), and be
+# built-in CI metadata or listed by the pipeline in $DRAUGR_SAGA_ENVS.

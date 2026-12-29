@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "python-poetry",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./python-poetry\"]",
+              "repositoryScopes": "[{\"url\":\"./python-poetry\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./python-poetry",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "python-poetry",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "poetry",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./python-poetry",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

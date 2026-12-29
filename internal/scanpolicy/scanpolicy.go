@@ -11,6 +11,7 @@ import (
 	"github.com/draugr-dev/draugr/pkg/dephealth"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/exploit"
+	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/prioritization"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
@@ -22,6 +23,17 @@ import (
 func DefaultPrioritizer(expl *exploit.Source) engine.Prioritizer {
 	return PrioritizerWith(expl, nil)
 }
+
+// PinnedCap is the reason a pinned action's finding is held at P3, as the report prints it.
+const PinnedCap = "pinned to a commit by .github/workflows/actions.lock"
+
+// KernelHeadersCap is the reason a kernel advisory matched to a kernel headers package is held at P4,
+// as the report prints it.
+const KernelHeadersCap = "kernel headers, which hold no kernel code"
+
+// WriteAccessCap is the reason a GitHub Actions shell-injection finding whose step inserts only
+// values people with write access set is held at P4, as the report prints it.
+const WriteAccessCap = "only people with write access set the values the step inserts"
 
 // PrioritizerWith is DefaultPrioritizer plus the dependency-health signal, which is off unless a
 // descriptor asked for it.
@@ -37,14 +49,48 @@ func DefaultPrioritizer(expl *exploit.Source) engine.Prioritizer {
 func PrioritizerWith(expl *exploit.Source, health *dephealth.Source) engine.Prioritizer {
 	matrices := prioritization.DefaultMatrices()
 	return func(control string, exposure saga.Exposure, criticality saga.Criticality, res sarif.Result) engine.Priority {
-		sev := res.Severity(controllers.SeverityFloor(control))
+		floor := controllers.SeverityFloor(control)
+		sev := res.Severity(floor)
+		// Recorded only where it moved the rating, so the finding carries what it was ranked on and
+		// RankedSeverity read back from a report agrees with the band without the control table.
+		var held sarif.Severity
+		if sev != res.Severity("") {
+			held = floor
+		}
 		// nil-safe on both: a no-op when no source is loaded, and the escalation is nil unless
-		// something actually moved.
-		sev, esc := expl.Explain(sev, res.RuleID)
+		// something actually moved. Asked about the finding's CVE rather than its rule id, which for
+		// a finding named by its advisory carries the CVE only among the aliases.
+		cve := exploit.CVE(res)
+		// A finding that names no CVE anywhere is looked up in the advisory database the run read, by
+		// its Go or GitHub advisory id. Kept where an earlier ranking already found it, so ranking the
+		// finding again after reachability arrives keys it on the same CVE.
+		lookup := res.CVELookup
+		if cve == "" {
+			if lookup = expl.Lookup(res); lookup != nil {
+				cve = lookup.CVEs[0]
+			}
+		}
+		sev, esc := expl.Explain(sev, cve)
+		// Read apart from the escalation, because a finding the scanner already rated critical is on
+		// KEV, raises nothing, and is still the one to fix first in its band.
+		exploited := expl.Exploited(cve)
+		// The CVE is named on the record where the row does not name it, so a reader of a
+		// `GHSA-…` row raised on KEV can find the entry in the catalog.
+		if !exploit.Matchable(res.RuleID) {
+			if esc != nil {
+				esc.CVE = cve
+			}
+			if exploited != nil {
+				exploited.CVE = cve
+			}
+		}
 		// Whether anything so far stands against an unreachable verdict, read from the table that
 		// every signal has to declare itself in. Recorded as we go, because a later signal can
-		// replace the escalation that carries the answer.
-		overrules := esc != nil && OverrulesUnreachable[esc.Signal]
+		// replace the escalation that carries the answer. A listing stands whether or not it raised
+		// anything, or a critical finding on KEV would be the one exploited flaw a call graph could
+		// rank down.
+		overrules := (esc != nil && OverrulesUnreachable[esc.Signal]) ||
+			(exploited != nil && OverrulesUnreachable[exploited.Signal])
 
 		// Keyed on the package rather than on the rule, which is the difference from
 		// exploitability: the subject is the dependency, and the finding is only how it came to
@@ -57,14 +103,17 @@ func PrioritizerWith(expl *exploit.Source, health *dephealth.Source) engine.Prio
 		// Deprecated is a claim about who is maintaining it, which says nothing about whether this
 		// flaw can fire in this codebase, so a proof that nothing reaches it still stands.
 		if res.Package != nil && res.Package.PURL != "" {
-			base := res.Severity(controllers.SeverityFloor(control))
+			base := res.Severity(floor)
+			// hesc is the escalation health.Explain found, not an error, so reading hsev beside it is
+			// the point rather than a value used after a failure.
+			// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 			if hsev, hesc := health.Explain(base, res.Package.PURL); hesc != nil {
 				stands := OverrulesUnreachable[hesc.Signal]
 				// A signal that does not stand against an unreachable verdict is not applied to a
 				// finding about to be ranked down, rather than applied and then undone. Raising and
 				// lowering the same finding leaves an escalation claiming a band the report does not
 				// show, and a record that disagrees with the number beside it is worse than none.
-				applies := stands || res.Reachability.RankAt(sev) == sev
+				applies := stands || (res.Reachability.RankAt(sev) == sev && res.Shipped.RankAt(sev) == sev)
 				if applies && hsev.Rank() > sev.Rank() {
 					sev, esc = hsev, hesc
 				}
@@ -86,29 +135,95 @@ func PrioritizerWith(expl *exploit.Source, health *dephealth.Source) engine.Prio
 		// predicted it. This pair answers two questions about two subjects: exploitation is about
 		// the world, reachability is about this codebase, and neither is automatically the stronger
 		// claim. What decides it is which claim is easier to be wrong about.
-		var rankedAs sarif.Severity
+		//
+		// A finding no binary built from its dependency file installs is lowered for the same reason
+		// and under the same rule, and only where reachability did not already lower it: both say the
+		// vulnerable code does not run, so the two together are still one step.
+		var rankedAs, shippedAs sarif.Severity
 		if !overrules {
 			if lowered := res.Reachability.RankAt(sev); lowered != sev {
 				sev, rankedAs = lowered, lowered
+			} else if lowered := res.Shipped.RankAt(sev); lowered != sev {
+				sev, shippedAs = lowered, lowered
 			}
 		}
-		// The context tier first, so a control that declares exposure does not bound its findings
-		// replaces the component's tier rather than second-guessing the band that came out of it.
-		// Severity still decides the row: a critical secret and a high one must not collapse into
-		// one band because they share a control.
-		tier := matrices.ContextOf(exposure, criticality)
-		var floorReason string
-		if floor, reason := controllers.ContextFloor(control); floor.Rank() > tier.Rank() {
-			tier, floorReason = floor, reason
-		}
-		band := matrices.PriorityOf(tier, sev)
+		band, floorReason, capped := bandOf(matrices, control, exposure, criticality, sev, res)
 		return engine.Priority{
-			Band:       string(band),
-			Escalation: esc,
-			Floor:      floorReason,
-			RankedAs:   rankedAs,
+			Cap:           capped,
+			Band:          string(band),
+			Escalation:    esc,
+			Exploited:     exploited,
+			CVELookup:     lookup,
+			Floor:         floorReason,
+			RankedAs:      rankedAs,
+			ShippedAs:     shippedAs,
+			SeverityFloor: held,
 		}
 	}
+}
+
+// bandOf is the band a finding of the ranked severity sev takes on a component of the given
+// classification, with the reason a control's floor or a converter's raise decided it and the cap
+// that held it, each empty where none did.
+func bandOf(matrices prioritization.Matrices, control string, exposure saga.Exposure, criticality saga.Criticality,
+	sev sarif.Severity, res sarif.Result) (band prioritization.Priority, floorReason, capped string) {
+	// The context tier first, so a control that declares exposure does not bound its findings
+	// replaces the component's tier rather than second-guessing the band that came out of it.
+	// Severity still decides the row: a critical secret and a high one must not collapse into
+	// one band because they share a control.
+	tier := matrices.ContextOf(exposure, criticality)
+	if floor, reason := controllers.ContextFloor(control); floor.Rank() > tier.Rank() {
+		tier, floorReason = floor, reason
+	}
+	band = matrices.PriorityOf(tier, sev)
+	// A mutable action tag the repository's actions.lock pins to a commit, for that workflow or
+	// for every workflow that calls the composite action it is in, is held at P3: GitHub runs the locked commit for a workflow the lockfile covers, so the tag
+	// moving no longer changes what runs. Still counted and listed, below the gate's default.
+	if res.Aside == sarif.AsidePinned && band.Rank() > prioritization.P3.Rank() {
+		band, capped = prioritization.P3, PinnedCap
+	}
+	// A kernel advisory a scanner matched to a kernel headers package through the kernel source it
+	// is built from is held at P4, whatever the advisory's severity or exploitation: the package holds
+	// the kernel's headers and none of its code, and a container runs on its host's kernel. Still
+	// counted and listed, so the reader sees it was judged and why.
+	if res.Aside == sarif.AsideKernelHeaders && band.Rank() > prioritization.P4.Rank() {
+		band, capped = prioritization.P4, KernelHeadersCap
+	}
+	// A shell injection in a workflow step whose every inserted value is the event's name, the kind
+	// of ref, or an input only somebody with write access chooses is held at P4: whoever could inject
+	// through it can already change the workflow. Still counted and listed, and a descriptor keeps
+	// the band with config.controls.sast.semgrep.writeAccessInputs: report, which leaves the mark off.
+	if res.Aside == sarif.AsideWriteAccess && band.Rank() > prioritization.P4.Rank() {
+		band, capped = prioritization.P4, WriteAccessCap
+	}
+	// A declared converter's raise, last, so it is a floor under everything above: it moves a band
+	// up to the one it names and never down. The engine keeps a stamp only on a finding read from
+	// a file the descriptor declares a converter for.
+	if r := converterRaise(res); r != nil {
+		if want := prioritization.Priority(r.Priority); want.Rank() > band.Rank() {
+			band, floorReason = want, res.Converter.RaiseNote()
+		}
+	}
+	return band, floorReason, capped
+}
+
+// RankUnder is the band a finding read back from a report takes on a component classified with
+// exposure and criticality, from what the finding recorded about its ranking: the ranked severity,
+// after every signal and the control's minimum, and the control that reported it.
+//
+// For a comparison that holds a change to its base's classification. It ranks the finding as the
+// scan did, with the classification swapped, so the two cannot disagree about any other input.
+func RankUnder(res sarif.Result, exposure saga.Exposure, criticality saga.Criticality) string {
+	band, _, _ := bandOf(prioritization.DefaultMatrices(), res.Control, exposure, criticality, res.RankedSeverity(), res)
+	return string(band)
+}
+
+// converterRaise is the raise a converter asked for on res, nil where none did.
+func converterRaise(res sarif.Result) *sarif.Raise {
+	if res.Converter == nil {
+		return nil
+	}
+	return res.Converter.Raise
 }
 
 // GateThresholds converts a descriptor's gate block into the per-control map a Policy takes.
@@ -147,4 +262,54 @@ func GateThresholds(g *saga.GateConfig) (map[string]sarif.Severity, map[string]s
 		bands = nil
 	}
 	return severities, bands
+}
+
+// DescriptorGate is the gate a descriptor sets with no flag to replace it: its failOn, in
+// whichever vocabulary it was written, or the default band where it writes none. One answer for
+// every entry point, so `draugr scan` and the MCP scan tool cannot judge one descriptor two ways.
+func DescriptorGate(g *saga.GateConfig) (sarif.Severity, string) {
+	switch kind, value := g.Resolved(); kind {
+	case saga.GateSeverity:
+		return sarif.Severity(value), ""
+	case saga.GatePriority:
+		return "", value
+	}
+	return "", saga.DefaultGateBand
+}
+
+// GateForControls is the descriptor's gate as a run of these controls reads it: the per-control
+// thresholds of controls outside the run left out, and everything else as written. Empty
+// controls means every control, and returns the gate unchanged.
+//
+// A threshold for a control the run does not judge decides nothing in it, and has to stay out of
+// the policy as well as out of the flag's check. Kept in the policy, a severity for one such
+// control would still turn the run into a severity gate, with no threshold for the controls that
+// did run.
+func GateForControls(g *saga.GateConfig, controls []string) *saga.GateConfig {
+	if g == nil || len(controls) == 0 || len(g.Controls) == 0 {
+		return g
+	}
+	out := *g
+	out.Controls = make(map[string]string, len(g.Controls))
+	for control, threshold := range g.Controls {
+		if slices.Contains(controls, control) {
+			out.Controls[control] = threshold
+		}
+	}
+	return &out
+}
+
+// Policy is the policy a run is judged by: the gate it resolved, a severity or a band, refined by
+// the descriptor's per-control thresholds.
+//
+// Built here rather than by each caller, because a policy assembled by hand can name a severity
+// beside a band, and norn reads any severity as a severity gate: the band is then never asked.
+func Policy(failOn sarif.Severity, band string, g *saga.GateConfig) norn.Policy {
+	perControl, perControlBand := GateThresholds(g)
+	return norn.Policy{
+		FailOn:         failOn,
+		PerControl:     perControl,
+		FailOnPriority: band,
+		PerControlBand: perControlBand,
+	}
 }

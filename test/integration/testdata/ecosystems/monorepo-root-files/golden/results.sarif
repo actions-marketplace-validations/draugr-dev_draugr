@@ -15,6 +15,35 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-root-files\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-root-files\",\"paths\":[\"services/api\",\"requirements.txt\",\"shared.env\",\"api.env\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "controls": "[\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-root-files\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-root-files\",\"paths\":[\"services/web\",\"requirements.txt\",\"shared.env\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./monorepo-root-files",
               "revision": "<cleared>"
@@ -52,18 +81,22 @@
             "text": "aws-access-token has detected secret for file api.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "api",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-root-files",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -92,8 +125,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -101,6 +136,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-root-files",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"
@@ -129,8 +165,10 @@
           "properties": {
             "component": "web",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -138,6 +176,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-root-files",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"
@@ -161,18 +200,22 @@
             "text": "aws-access-token has detected secret for file shared.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "api",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-root-files",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -196,18 +239,22 @@
             "text": "aws-access-token has detected secret for file shared.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "web",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-root-files",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"

@@ -4,15 +4,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// The JSON Schema is hand-authored so it can carry real descriptions and enums. Editors show them
-// as hover docs and completions, which a generated schema does poorly. The cost of hand authoring
-// is drift, so this test walks the Go types and fails when a field isn't described. Add a field to
-// the model, add it to the schema.
+// The JSON Schema is generated from this package's types by internal/schemagen, which also covers
+// every field by construction: a descriptor struct or field it cannot describe fails generation,
+// and TestCheckedInSchemaIsUpToDate there fails when this file differs from what it generates. The
+// tests here hold the schema to the loader on the cases people meet.
 const schemaPath = "draugr.saga.schema.json"
 
 const fragmentSchemaPath = "draugr.saga-fragment.schema.json"
@@ -44,96 +44,6 @@ func definitionFor(t *testing.T, doc map[string]any, name string) map[string]any
 		t.Fatalf("schema has no $defs.%s", name)
 	}
 	return def
-}
-
-// yamlFields lists the yaml keys of a struct type.
-func yamlFields(typ reflect.Type) []string {
-	var out []string
-	for i := 0; i < typ.NumField(); i++ {
-		tag := typ.Field(i).Tag.Get("yaml")
-		if tag == "" || tag == "-" {
-			continue
-		}
-		name := strings.Split(tag, ",")[0]
-		if name != "" {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-// schemaCase pairs a Go struct with the schema definition that describes it.
-type schemaCase struct {
-	def string
-	typ any
-}
-
-// schemaCases is every Go struct a Saga can contain, and its definition.
-//
-// Hand-written, and TestEveryDescriptorStructIsGuarded is what keeps it honest: a struct reachable
-// from a descriptor and absent here would have its fields checked by nothing.
-func schemaCases() []schemaCase {
-	return []schemaCase{
-		{"", Model{}},
-		{"release", Release{}},
-		{"config", Config{}},
-		{"reportConfig", ReportConfig{}},
-		{"publisherConfig", PublisherConfig{}},
-		{"component", Component{}},
-		{"repository", Repository{}},
-		{"image", Image{}},
-		{"host", Host{}},
-		{"hostAuth", HostAuth{}},
-		{"hostSpec", HostSpec{}},
-		{"infrastructure", Infrastructure{}},
-		{"fragmentRef", FragmentRef{}},
-		{"fragmentConfig", FragmentConfig{}},
-		{"reference", Reference{}},
-		{"excludeRule", ExcludeRule{}},
-		{"gateConfig", GateConfig{}},
-		{"sbomConfig", SBOMConfig{}},
-		{"vexConfig", VEXConfig{}},
-		{"vexDecision", VEXDecision{}},
-		{"vexSource", VEXSource{}},
-		{"vexRepository", VEXRepository{}},
-		{"exploitabilityConfig", ExploitabilityConfig{}},
-		{"reachabilityConfig", ReachabilityConfig{}},
-		{"dependencyHealthConfig", DependencyHealthConfig{}},
-		{"ciConfig", CIConfig{}},
-	}
-}
-
-func TestSchemaCoversEveryModelField(t *testing.T) {
-	doc := loadSchema(t)
-
-	for _, c := range schemaCases() {
-		def := definitionFor(t, doc, c.def)
-		props, ok := def["properties"].(map[string]any)
-		if !ok {
-			t.Errorf("%s: schema definition has no properties", c.def)
-			continue
-		}
-		for _, field := range yamlFields(reflect.TypeOf(c.typ)) {
-			if _, described := props[field]; !described {
-				name := c.def
-				if name == "" {
-					name = "(root)"
-				}
-				t.Errorf("%s: field %q exists in the Go model but not in the schema, "+
-					"add it to schema/draugr.saga.schema.json", name, field)
-			}
-		}
-		// The reverse: a property the model no longer has would mislead an editor.
-		known := map[string]bool{}
-		for _, f := range yamlFields(reflect.TypeOf(c.typ)) {
-			known[f] = true
-		}
-		for prop := range props {
-			if !known[prop] {
-				t.Errorf("%s: schema describes %q, which the Go model does not have", c.def, prop)
-			}
-		}
-	}
 }
 
 // The enums are what make editor completion useful; they must match the constants.
@@ -173,6 +83,25 @@ func TestSchemaEnumsMatchConstants(t *testing.T) {
 	})
 }
 
+// An editor that accepts an item field validation refuses tells the reader the descriptor is fine
+// until the run.
+func TestSchemaRefusesTheFieldsValidationRefuses(t *testing.T) {
+	for _, path := range []string{schemaPath, fragmentSchemaPath} {
+		fields, _ := definitionFor(t, readSchema(t, path), "issueItem")["properties"].(map[string]any)["fields"].(map[string]any)
+		names, _ := fields["propertyNames"].(map[string]any)
+		not, _ := names["not"].(map[string]any)
+		enum, _ := not["enum"].([]any)
+		got := make([]string, 0, len(enum))
+		for _, e := range enum {
+			s, _ := e.(string)
+			got = append(got, s)
+		}
+		if !slices.Equal(got, AzureOwnedFields) {
+			t.Errorf("%s: item.fields refuses %q, validation refuses %q", path, got, AzureOwnedFields)
+		}
+	}
+}
+
 // A schema that doesn't accept our own examples is worse than none.
 func TestSchemaIdIsThePublishedURL(t *testing.T) {
 	doc := loadSchema(t)
@@ -196,6 +125,21 @@ func TestSchemaURLFor(t *testing.T) {
 	for in, want := range cases {
 		if got := SchemaURLFor(in); got != want {
 			t.Errorf("SchemaURLFor(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The config schema is published beside the Saga's, under the same versions.
+func TestConfigSchemaURLFor(t *testing.T) {
+	cases := map[string]string{
+		"0.33.0":  "https://draugr.dev/schema/v0.33.0/draugr.config.schema.json",
+		"v0.33.0": "https://draugr.dev/schema/v0.33.0/draugr.config.schema.json",
+		"dev":     ConfigSchemaURL,
+		"":        ConfigSchemaURL,
+	}
+	for in, want := range cases {
+		if got := ConfigSchemaURLFor(in); got != want {
+			t.Errorf("ConfigSchemaURLFor(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -270,6 +214,29 @@ func TestRemovedFieldSaysSo(t *testing.T) {
 	}
 }
 
+// A descriptor written for an earlier release declares its clusters under `infrastructure:`. The
+// key is refused, and the error carries the replacement, so the fix is one edit rather than a
+// search through the reference. The replacement has to be one the loader accepts, or following the
+// advice is a second error.
+func TestTheOldClusterKeyNamesItsReplacement(t *testing.T) {
+	_, err := Load([]byte("project: p\nrelease: {version: \"1\"}\ncomponents:\n  - name: c\n" +
+		"    infrastructure:\n      - kind: kubernetes\n        ref: prod\n"))
+	if err == nil {
+		t.Fatal("components[].infrastructure still parses")
+	}
+	for _, want := range []string{"components.infrastructure was removed",
+		"`clusters: {prod: {context: prod-eu-west-1}}`", "`kubernetes: [{cluster: prod}]`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not mention %q: %v", want, err)
+		}
+	}
+	if _, err := Load([]byte("project: p\nrelease: {version: \"1\"}\n" +
+		"clusters: {prod: {context: prod-eu-west-1}}\ncomponents:\n  - name: c\n" +
+		"    kubernetes: [{cluster: prod}]\n")); err != nil {
+		t.Errorf("the replacement the error names does not load: %v", err)
+	}
+}
+
 // …and conversely, that strictness must not reach into scanner options, which are deliberately
 // open: each scanner validates its own block against its ConfigSchema when the scan is planned.
 func TestScannerOptionsStayFreeForm(t *testing.T) {
@@ -299,64 +266,6 @@ func TestUnknownFieldErrorNamesTheSection(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should mention %s: %v", want, err)
 		}
-	}
-}
-
-// descriptorStructs walks the model from the root, collecting every named struct a descriptor can
-// contain, through pointers, slices and map values.
-func descriptorStructs(t reflect.Type, seen map[reflect.Type]bool) {
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct || seen[t] {
-		return
-	}
-	seen[t] = true
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() || f.Tag.Get("yaml") == "-" {
-			continue
-		}
-		descriptorStructs(f.Type, seen)
-	}
-}
-
-// inlinedInSchema are model structs the schema deliberately gives no definition of their own.
-// Each needs a reason here, because "no definition" is also what an unguarded type looks like.
-var inlinedInSchema = map[string]string{
-	"Model":             "the root document, covered by the \"\" case",
-	"Fragment":          "described by the generated fragment schema, kept in step by internal/schemagen",
-	"Resolved":          "a load result, never written by a user",
-	"Source":            "provenance of a loaded file, never written by a user",
-	"EffectPermissions": "two shapes behind one key, described inline by config.allowEffects's oneOf",
-}
-
-// TestEveryDescriptorStructIsGuarded stops the coverage check from silently examining less than the
-// model contains.
-//
-// schemaCases is written by hand, so a struct added to the descriptor is only checked if somebody
-// remembers to add it there. Seven were missing when this was written, each correct, and none of
-// them checked by anything. What that costs is felt in an editor first: a field Draugr accepts and
-// the schema has never heard of is underlined as an error while it works perfectly.
-func TestEveryDescriptorStructIsGuarded(t *testing.T) {
-	t.Parallel()
-
-	reachable := map[reflect.Type]bool{}
-	descriptorStructs(reflect.TypeOf(Model{}), reachable)
-
-	guarded := map[string]bool{}
-	for _, c := range schemaCases() {
-		guarded[reflect.TypeOf(c.typ).Name()] = true
-	}
-
-	for typ := range reachable {
-		name := typ.Name()
-		if guarded[name] || inlinedInSchema[name] != "" {
-			continue
-		}
-		t.Errorf("%s is reachable from a descriptor, and no schemaCases entry covers it. Add "+
-			"{\"<definition>\", %s{}} there, or record in inlinedInSchema why it has no "+
-			"definition of its own", name, name)
 	}
 }
 
@@ -402,6 +311,26 @@ func assertStrict(t *testing.T, doc map[string]any) {
 		if def["additionalProperties"] != false {
 			t.Errorf("$defs.%s accepts unknown keys. Add \"additionalProperties\": false so a "+
 				"mistyped key is reported rather than silently accepted", name)
+		}
+	}
+}
+
+// A fragment's component is refused `controls` by the loader, so its schema must not offer the key
+// an editor would complete; the descriptor's component still does.
+func TestTheFragmentSchemaRefusesComponentControls(t *testing.T) {
+	for path, offered := range map[string]bool{schemaPath: true, fragmentSchemaPath: false} {
+		doc := readSchema(t, path)
+		items, _ := doc["properties"].(map[string]any)["components"].(map[string]any)["items"].(map[string]any)
+		ref, _ := items["$ref"].(string)
+		def := definitionFor(t, doc, strings.TrimPrefix(ref, "#/$defs/"))
+		props, _ := def["properties"].(map[string]any)
+		if def["additionalProperties"] != false {
+			t.Errorf("%s: %s accepts keys it does not list", path, ref)
+		}
+		for _, key := range []string{"controls", "controllers"} {
+			if _, has := props[key]; has != offered {
+				t.Errorf("%s: %s offers `%s` = %v, want %v", path, ref, key, has, offered)
+			}
 		}
 	}
 }

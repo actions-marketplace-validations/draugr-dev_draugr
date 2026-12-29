@@ -176,9 +176,9 @@ func newSurveyK8sCommand(opts *surveyOptions) *cobra.Command {
 	var clusterNamespaces []string
 	cluster := &cobra.Command{
 		Use:   "cluster",
-		Short: "Discover the cluster itself, as infrastructure to audit",
-		Long: "Write the cluster as an `infrastructure` component, so the CIS benchmark controls\n" +
-			"apply to it. Separate from `k8s images`: those are the application, this is what it\n" +
+		Short: "Discover the cluster itself, to audit against the CIS benchmark",
+		Long: "Write the cluster as a component's `kubernetes:` entry, so the kubernetes control\n" +
+			"audits it. Separate from `k8s images`: those are the application, this is what it\n" +
 			"runs on, and they will differ in criticality.\n\n" +
 			"With --namespace, the component owns that namespace rather than the whole cluster.\n" +
 			"Repeat it for several, and each becomes its own component, they are audited\n" +
@@ -296,8 +296,9 @@ func newSurveyAzureCommand(opts *surveyOptions) *cobra.Command {
 		Short: "Discover from Azure DevOps",
 		Long: "Surveyors that read Azure DevOps. Authentication comes from AZURE_DEVOPS_EXT_PAT\n" +
 			"(or AZURE_DEVOPS_TOKEN, or a token named in scope config), a personal access token\n" +
-			"with the Code (read) scope. An Azure DevOps Server instance is named by\n" +
-			"AZURE_DEVOPS_URL, including its collection.",
+			"with the Code (read) scope. For Azure DevOps Server, set AZURE_DEVOPS_URL to the\n" +
+			"server's address without the collection, such as https://tfs.example.com or\n" +
+			"https://tfs.example.com/tfs, and pass the collection as --org.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -309,7 +310,8 @@ func newSurveyAzureCommand(opts *surveyOptions) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if org == "" {
-				return fmt.Errorf("--org is required: it names the Azure DevOps organization to discover repositories in")
+				return fmt.Errorf("--org is required: pass the Azure DevOps organization, or on " +
+					"Azure DevOps Server the collection, to discover repositories in")
 			}
 			return runSurvey(cmd.Context(), *opts, []surveyor.Request{{
 				Surveyor: "azure-devops-repos",
@@ -317,9 +319,10 @@ func newSurveyAzureCommand(opts *surveyOptions) *cobra.Command {
 			}}, builtins.SurveyorRegistry(), cmd.OutOrStdout())
 		},
 	}
-	repos.Flags().StringVar(&org, "org", "", "the Azure DevOps organization to discover repositories in")
+	repos.Flags().StringVar(&org, "org", "",
+		"the Azure DevOps organization, or on Azure DevOps Server the collection, to discover repositories in")
 	repos.Flags().StringVar(&project, "project", "",
-		"limit discovery to one project; omit to survey every project in the organization")
+		"limit discovery to one project; omit to survey every project in the organization or collection")
 
 	cmd.AddCommand(repos)
 	return cmd
@@ -375,7 +378,7 @@ func runSurvey(ctx context.Context, opts surveyOptions, requests []surveyor.Requ
 	settled := classifiedComponents(model.Components)
 	surveyor.Apply(&model, frag)
 	reportNarrowed(narrowed)
-	if added := surfaces.EnableControls(&model); len(added) > 0 {
+	if added := surfaces.EnableControls(&model, frag.Components); len(added) > 0 {
 		// To stderr, so a descriptor written to stdout stays a descriptor.
 		slog.Info("enabled controls for the discovered surface", "controls", strings.Join(added, ", "))
 	}
@@ -585,18 +588,18 @@ func surveySummary(opts surveyOptions, frag saga.Fragment, components []saga.Com
 		verb = "merged into"
 	}
 
-	var repos, images, hosts, infra int
+	var repos, images, hosts, clusters int
 	for _, c := range components {
 		repos += len(c.Repositories)
 		images += len(c.Images)
 		hosts += len(c.Hosts)
-		infra += len(c.Infrastructure)
+		clusters += len(c.Kubernetes)
 	}
 	parts := []string{english.Count(len(components), "component")}
 	for _, p := range []struct {
 		n    int
 		noun string
-	}{{repos, "repository"}, {images, "image"}, {hosts, "host"}, {infra, "infrastructure target"}} {
+	}{{repos, "repository"}, {images, "image"}, {hosts, "host"}, {clusters, "cluster"}} {
 		if p.n > 0 {
 			parts = append(parts, english.Count(p.n, p.noun))
 		}
@@ -624,13 +627,17 @@ func (o surveyOptions) mergesInto() bool {
 
 // baseModel returns the model to add to: the existing Saga at --output, unless --replace says to
 // start again or there is nothing there yet.
+//
+// Loaded as written, never with config.detect applied: the model is written back to the file, and
+// the controls detect turns on are read off the repositories on every run, so writing them down
+// would freeze today's list into a descriptor that asked for it to follow the files.
 func baseModel(opts surveyOptions) (saga.Model, error) {
 	if opts.mergesInto() {
-		m, err := loadSaga(opts.output)
+		res, err := loadWritten(context.Background(), opts.output, false)
 		if err != nil {
 			return saga.Model{}, err
 		}
-		return *m, nil
+		return *res.Model, nil
 	}
 	return saga.Model{Project: opts.name, Release: saga.Release{Version: opts.version}}, nil
 }

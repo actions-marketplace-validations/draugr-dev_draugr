@@ -78,26 +78,39 @@ See [configuration](../guides/configuration.md#what-it-can-hold).
 source with the Go toolchain, npm and Python respectively. Two things follow.
 
 **The runtime has to be on the machine.** `draugr tools list` names which one each needs, and
-`draugr tools install` with no arguments skips the ones it cannot build, tells you which, and
-installs the rest. Asking for one of them by name on a host without its runtime is an error rather
+`draugr tools install --all` skips the ones it cannot build, tells you which, and installs the
+rest. Asking for one of them by name on a host without its runtime is an error rather
 than a skip.
 
 **The pin is a resolved tree, not one file.** Semgrep is pinned by the digest PyPI publishes for
-every package in its dependency tree, and retire.js by an npm lockfile. Where that resolution
-cannot be applied on your platform, the install falls back to an unpinned resolve and says so,
-because a pin that only holds on the maintainer's machine would make the tool uninstallable
-everywhere else.
+every package in its dependency tree, and retire.js by an npm lockfile. Semgrep's tree is resolved
+once for each Python from 3.10 to 3.14, and every package carries the digest of each Linux and macOS
+wheel of its version, so the set covers those Pythons on x86-64 Linux and Apple-silicon macOS. On
+any other Python or platform, Linux on arm64 or musl among them, or when `pip check` finds the
+pinned tree incomplete, the install falls back to an unpinned resolve and says so, because a pin
+that only holds on the maintainer's machine would make the tool uninstallable everywhere else.
+
+**govulncheck has a second pin, the Go that builds it.** A govulncheck binary can only load modules
+whose `go` line is no newer than the Go it was built with, so Draugr builds it with the newer of
+your `go` and a pinned Go release. `draugr doctor` flags a build from an older Go, and a scan over a
+module declaring a newer Go fails with the module's path and the command that rebuilds the tool.
 
 ## How a pin moves
 
 A scheduled job asks the same question `draugr tools outdated` does, and for each tool that is
-behind it moves the pin, then tries to break it:
+behind it moves the pin, govulncheck's Go included, then tries to break it:
 
 - every tool installed for real at the new version and checksum-verified;
 - a full scan of every control against a live project, **three times against a cold cache**;
 - the findings compared with what the previous pin produced.
 
-It opens one pull request per tool, with that comparison in the body, and merges nothing.
+It opens one pull request for every tool that passed, with each comparison in the body, and
+merges nothing.
+
+The same job moves two pins `tools install` does not fetch. The KICS image the `kics` scanner runs
+is kept at the exact image the job tested, named by its digest, because a tag can be pushed again.
+The Go that builds Draugr moves on a patch release too, since that is where Go's security fixes
+land, and the job builds and scans with the new Go before proposing it.
 
 **Three cold runs rather than one, and the reason is worth knowing if you run scanners
 concurrently yourself.** A scanner release once broke a control only when several tools raced for

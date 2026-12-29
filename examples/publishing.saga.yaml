@@ -54,7 +54,8 @@ config:
       # repo: acme/my-app
       # commit: ${{ GIT_SHA }}      # the revision the results are attached to
       # ref: refs/heads/main
-      # tokenEnv: GH_PAT            # name the env var that holds the token
+      # tokenEnv: GH_PAT            # name the env var that holds the token; one other than
+      #                             # $GITHUB_TOKEN must be listed in $DRAUGR_TOKEN_ENVS
 
     - kind: azure-pr-comment        # the same, on Azure DevOps
       reports:
@@ -95,6 +96,55 @@ config:
       # The token comes from $GITLAB_TOKEN and needs `api` scope. CI_JOB_TOKEN is read-only on
       # the notes API and cannot post, so it is not a substitute, Draugr says so rather than
       # letting it fail as a bare 401.
+
+    - kind: github-issue            # a GitHub issue that is open while the gate fails
+      # A run on the default branch opens the issue, rewrites it when the findings change, and
+      # closes it with a comment when the gate passes. A pull-request run changes nothing.
+      # In GitHub Actions the repository and $GITHUB_TOKEN are read from the environment, and the
+      # workflow grants `permissions: issues: write`. Outside Actions this publisher no-ops.
+      select:
+        controls: [images]          # the part of the run these issues cover; the whole run when unset
+      split: component              # none | control | component: one issue per component here
+      minPriority: P2               # only a P1 or P2 finding opens an issue, and the body lists only those
+      label: draugr-images          # finds this entry's issues and is applied to each; draugr when unset
+      labelBy: [priority, exposure] # kept as labels on every run, draugr:priority:P1 and draugr:exposure:public
+      children: actions             # none | actions | controls: each issue becomes a parent with a sub-issue per action
+      maxChildren: 20               # the most sub-issues open under one issue; the other actions stay in its body
+      # branches: [main, "release/*"]   # the branches whose runs change an issue; the default branch when unset
+      item:                         # set when an issue is created, then left to whoever triages it
+        labels: [security]
+        assignees: [octocat]
+        milestone: Hardening        # a milestone's title, open or closed
+
+    - kind: gitlab-issue            # the same, as a GitLab issue
+      # In GitLab CI the project is read from the runner (CI_PROJECT_ID). The token comes from
+      # $GITLAB_TOKEN: a fine-grained token with Work Item: Create, Read and Update, Label: Read
+      # and Member: Read, or the api scope, of a user with the Planner role. CI_JOB_TOKEN cannot
+      # write issues. Outside GitLab CI this publisher no-ops.
+      minPriority: P1
+      item:
+        labels: [security]
+        assignees: [alex]           # a project member's username
+        type: incident              # issue | incident | task; issue when unset. incident needs Reporter
+        confidential: false         # visible to everyone who can see the project; true when unset
+
+    - kind: azure-work-item         # the same, as an Azure Boards work item
+      # In Azure Pipelines the collection and project are read from the pipeline, and the token
+      # from $SYSTEM_ACCESSTOKEN, mapped into the step with `env: {SYSTEM_ACCESSTOKEN:
+      # $(System.AccessToken)}`. The build service needs View and Edit work items in this node on
+      # the area path, and Create tag definition for a tag the organization does not have yet.
+      # Outside Azure Pipelines this publisher no-ops.
+      minPriority: P1
+      item:
+        tags: [security]            # beside the tracking tag, which is the label
+        assignedTo: alex@example.com
+        areaPath: Payments\Platform # this and iterationPath: the project's defaults when unset
+        iterationPath: Payments\Sprint 12
+        priority: 1                 # 1 highest to 4 lowest
+        # type: Bug                 # the default type of the Task category when unset, of the
+                                    # Requirement category with children
+        fields:                     # any other field on the type, by reference name
+          Microsoft.VSTS.Common.Activity: Development
 
 # Two components, because the reports this example is about only earn their shape with more than
 # one: the console gains a per-component verdict, the markdown report a component table, and a

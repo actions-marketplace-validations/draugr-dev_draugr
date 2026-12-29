@@ -5,6 +5,43 @@
       "automationDetails": {
         "id": "negative-mistyped-path/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": false,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "scan-error"
+              },
+              "level": "error",
+              "message": {
+                "text": "sca: trivy-fs: paths \"services/wbe\": not in the repository at 2278d40c2894"
+              },
+              "properties": {
+                "controls": [
+                  "sca"
+                ],
+                "kind": "scan-error"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "scan-error"
+              },
+              "level": "error",
+              "message": {
+                "text": "secrets: gitleaks: paths \"services/wbe\": not in the repository at 2278d40c2894"
+              },
+              "properties": {
+                "controls": [
+                  "secrets"
+                ],
+                "kind": "scan-error"
+              }
+            }
+          ]
+        }
+      ],
       "originalUriBaseIds": {
         "%SRCROOT%": {
           "description": {
@@ -14,6 +51,35 @@
       },
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-mistyped-path\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-mistyped-path\",\"paths\":[\"services/api\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "controls": "[\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-mistyped-path\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-mistyped-path\",\"paths\":[\"services/wbe\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "fields": {
               "repository": "./negative-mistyped-path",
@@ -57,8 +123,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -66,6 +134,7 @@
             },
             "priority": "P1",
             "repository": "./negative-mistyped-path",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

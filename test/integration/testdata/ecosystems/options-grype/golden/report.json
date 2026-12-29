@@ -1,4 +1,72 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "by-advisory",
+      "control": "images",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "5.4"
+      ],
+      "from": "5.3.1",
+      "id": "c06e6ac8c1213ea9",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "image",
+          "path": "127.0.0.1:18080/options-grype:1.0"
+        }
+      ],
+      "package": "pyyaml",
+      "priority": "P1",
+      "ruleIds": [
+        "GHSA-8q59-q68h-6hv4-pyyaml"
+      ],
+      "severity": "critical",
+      "target": "5.4",
+      "title": "Upgrade pyyaml 5.3.1",
+      "versioning": "pypi",
+      "where": [
+        "options-grype:1.0"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "default",
+      "control": "images",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "5.4"
+      ],
+      "from": "5.3.1",
+      "id": "d4fc615d29ad3309",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "image",
+          "path": "127.0.0.1:18080/options-grype:1.0"
+        }
+      ],
+      "package": "pyyaml",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-14343-pyyaml"
+      ],
+      "severity": "critical",
+      "target": "5.4",
+      "title": "Upgrade pyyaml 5.3.1",
+      "versioning": "pypi",
+      "where": [
+        "options-grype:1.0"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "by-advisory": {},
+    "default": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -24,9 +92,38 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
+  "notChecked": [
+    {
+      "component": "by-advisory",
+      "controls": [
+        "iac",
+        "sast",
+        "sca",
+        "secrets"
+      ],
+      "reason": "controls off: iac, sast, sca, secrets",
+      "what": "repositories"
+    },
+    {
+      "component": "default",
+      "controls": [
+        "iac",
+        "sast",
+        "sca",
+        "secrets"
+      ],
+      "reason": "controls off: iac, sast, sca, secrets",
+      "what": "repositories"
+    }
+  ],
   "priorities": {
     "p1": 2,
     "p2": 0,
@@ -37,6 +134,15 @@
   "release": {
     "version": "1.0"
   },
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "grype",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "grype",
@@ -54,7 +160,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "by-advisory",
+        "default"
+      ],
+      "kind": "image",
+      "status": "reached",
+      "target": "127.0.0.1:18080/options-grype:1.0"
+    }
+  ],
   "verdict": "fail"
 }

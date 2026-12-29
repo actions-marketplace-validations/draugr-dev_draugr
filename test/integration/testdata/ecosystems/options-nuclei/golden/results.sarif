@@ -1,0 +1,473 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "automationDetails": {
+        "id": "options-nuclei/"
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "custom",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "default",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "default",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "exclude",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "intrusive",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "tagged",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "draugr/provenance": [
+          {
+            "component": "custom",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[]",
+              "repositoryScopes": "[]",
+              "settings": "{\"dast\":{\"nuclei\":\"4820640b71552716\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "default",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-nuclei\"]",
+              "repositoryScopes": "[{\"url\":\"./options-nuclei\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "exclude",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[]",
+              "repositoryScopes": "[]",
+              "settings": "{\"dast\":{\"nuclei\":\"b57045df3485c478\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "intrusive",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[]",
+              "repositoryScopes": "[]",
+              "settings": "{\"dast\":{\"nuclei\":\"3c29d225da748524\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "tagged",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[]",
+              "repositoryScopes": "[]",
+              "settings": "{\"dast\":{\"nuclei\":\"4946fb5edf99e8f9\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"./custom/sealed-custom.yaml\",\"digests\":[\"d1d23fd2d1213694\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "endpoint": "http://127.0.0.1:18080",
+              "excludeTags": "sealed-extra",
+              "left out": "javascript and tcp templates"
+            },
+            "tool": "nuclei"
+          },
+          {
+            "fields": {
+              "endpoint": "http://127.0.0.1:18080",
+              "intrusive": "true",
+              "left out": "javascript and tcp templates"
+            },
+            "tool": "nuclei"
+          },
+          {
+            "fields": {
+              "endpoint": "http://127.0.0.1:18080",
+              "left out": "javascript and tcp templates",
+              "tags": "sealed-extra"
+            },
+            "tool": "nuclei"
+          },
+          {
+            "fields": {
+              "endpoint": "http://127.0.0.1:18080",
+              "left out": "javascript and tcp templates"
+            },
+            "tool": "nuclei"
+          },
+          {
+            "fields": {
+              "endpoint": "http://127.0.0.1:18080",
+              "templates": "./custom/sealed-custom.yaml"
+            },
+            "tool": "nuclei"
+          }
+        ]
+      },
+      "results": [
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/custom"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /custom: The page carries the marker the sealed fixture plants at /custom."
+          },
+          "properties": {
+            "component": "custom",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-custom"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/extra"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /extra: The page carries the marker the sealed fixture plants at /extra."
+          },
+          "properties": {
+            "component": "default",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-extra"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/extra"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /extra: The page carries the marker the sealed fixture plants at /extra."
+          },
+          "properties": {
+            "component": "intrusive",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-extra"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/extra"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /extra: The page carries the marker the sealed fixture plants at /extra."
+          },
+          "properties": {
+            "component": "tagged",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-extra"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/plain"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /plain: The page carries the marker the sealed fixture plants at /plain."
+          },
+          "properties": {
+            "component": "default",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-plain"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/plain"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /plain: The page carries the marker the sealed fixture plants at /plain."
+          },
+          "properties": {
+            "component": "exclude",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-plain"
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/plain"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /plain: The page carries the marker the sealed fixture plants at /plain."
+          },
+          "properties": {
+            "component": "intrusive",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P3",
+            "scanner": "nuclei",
+            "security-severity": "2",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-plain"
+        },
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://127.0.0.1:18080/intrusive"
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Sealed fixture marker at /intrusive: The page carries the marker the sealed fixture plants at /intrusive. Tagged intrusive so a default scan skips it; it sends a GET like the others."
+          },
+          "properties": {
+            "component": "intrusive",
+            "control": "dast",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
+            "scanner": "nuclei",
+            "security-severity": "5",
+            "tool": "nuclei"
+          },
+          "ruleId": "sealed-intrusive"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "Draugr",
+          "rules": [
+            {
+              "id": "sealed-custom",
+              "properties": {
+                "tags": [
+                  "scanner:nuclei"
+                ]
+              }
+            },
+            {
+              "id": "sealed-extra",
+              "properties": {
+                "tags": [
+                  "scanner:nuclei"
+                ]
+              }
+            },
+            {
+              "id": "sealed-intrusive",
+              "properties": {
+                "tags": [
+                  "scanner:nuclei"
+                ]
+              }
+            },
+            {
+              "id": "sealed-plain",
+              "properties": {
+                "tags": [
+                  "scanner:nuclei"
+                ]
+              }
+            }
+          ],
+          "version": "<cleared>"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

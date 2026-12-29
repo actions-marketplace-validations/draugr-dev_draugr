@@ -5,8 +5,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +29,15 @@ type stubSurveyor struct {
 
 func (s stubSurveyor) Info() plugin.SurveyorInfo { return plugin.SurveyorInfo{Name: s.name} }
 func (s stubSurveyor) Survey(context.Context, plugin.SurveyScope) (saga.Fragment, error) {
-	return saga.Fragment{Components: []saga.Component{s.comp}}, nil
+	frag := saga.Fragment{Components: []saga.Component{s.comp}}
+	// A component on a cluster arrives with the cluster declared, as the real surveyor writes it.
+	for _, ref := range s.comp.Kubernetes {
+		if frag.Clusters == nil {
+			frag.Clusters = map[string]saga.Cluster{}
+		}
+		frag.Clusters[ref.Cluster] = saga.Cluster{Context: ref.Cluster}
+	}
+	return frag, nil
 }
 
 func stubRegistry() *surveyor.Registry {
@@ -81,7 +91,7 @@ func TestRunSurveyWritesFile(t *testing.T) {
 	if err := runSurvey(context.Background(), opts, []surveyor.Request{{Surveyor: "github-org-repos"}}, stubRegistry(), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(out) //nolint:gosec // test reads a temp file
+	data, err := os.ReadFile(out) // #nosec G304 -- test reads a temp file
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,10 +112,90 @@ func TestRunSurveyMerge(t *testing.T) {
 	if err := runSurvey(context.Background(), opts, []surveyor.Request{{Surveyor: "k8s-images"}}, stubRegistry(), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	data, _ := os.ReadFile(out) //nolint:gosec // test reads a temp file
+	data, _ := os.ReadFile(out) // #nosec G304 -- test reads a temp file
 	s := string(data)
 	if !strings.Contains(s, "existing") || !strings.Contains(s, "cluster") {
 		t.Errorf("merged Saga should contain both components:\n%s", s)
+	}
+}
+
+// A survey enables controls for the components it found and for no other, so a control the descriptor
+// leaves out for a component the survey did not find stays out. One that finds signers alone enables
+// the control that checks them.
+func TestASurveyEnablesControlsOnlyForWhatItFound(t *testing.T) {
+	const existing = "project: app\nrelease:\n  version: \"1.0\"\nconfig:\n  controls:\n    secrets:\n      enabled: true\n" +
+		"components:\n  - name: api\n    images:\n      - image: ghcr.io/acme/api:1.0\n    repositories:\n      - url: https://git/api.git\n        revision: main\n"
+	reg := surveyor.NewRegistry()
+	reg.Register(stubSurveyor{name: "hosts", comp: saga.Component{Name: "web", Hosts: []saga.Host{{URL: "https://web.example.com"}}}})
+	reg.Register(signersOnly{})
+	for name, want := range map[string][]string{
+		"hosts":              {"headers", "secrets", "tls"},
+		"provenance-signers": {"provenance", "secrets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "draugr.saga.yaml")
+			if err := os.WriteFile(out, []byte(existing), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := runSurvey(context.Background(), surveyOptions{output: out}, []surveyor.Request{{Surveyor: name}}, reg, &bytes.Buffer{}); err != nil {
+				t.Fatal(err)
+			}
+			m, err := saga.LoadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Sorted(maps.Keys(m.Config.Controls)); !slices.Equal(got, want) {
+				t.Errorf("controls = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// signersOnly finds who signs an image and no component, as the provenance surveyor does.
+type signersOnly struct{}
+
+func (signersOnly) Info() plugin.SurveyorInfo { return plugin.SurveyorInfo{Name: "provenance-signers"} }
+func (signersOnly) Survey(context.Context, plugin.SurveyScope) (saga.Fragment, error) {
+	return saga.Fragment{Config: saga.FragmentConfig{Controls: map[string]saga.ControllerSettings{
+		"provenance": {"signers": []any{map[string]any{
+			"name": "our-ci", "images": []any{"ghcr.io/acme/*"},
+			"keyless": map[string]any{"issuer": "https://token.actions.githubusercontent.com", "identity": "ci@acme.dev"},
+		}}},
+	}}}, nil
+}
+
+// A survey that adds to a descriptor setting config.detect writes back `detect: true` and no
+// controls: the ones detect turns on are read off the repository on every run, and writing them into
+// the file would stop them following the files.
+func TestSurveyMergeKeepsDetectAsWritten(t *testing.T) {
+	dir := t.TempDir()
+	// A relative url resolves against where Draugr runs, so the run starts in the repository.
+	t.Chdir(dir)
+	for name, body := range map[string]string{"go.mod": "module app\n\ngo 1.22\n", "main.go": "package main\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "draugr.saga.yaml")
+	existing := "project: app\nconfig:\n  detect: true\ncomponents:\n  - name: app\n    repositories:\n      - url: .\n"
+	if err := os.WriteFile(out, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSurvey(context.Background(), surveyOptions{output: out}, []surveyor.Request{{Surveyor: "k8s-images"}}, stubRegistry(), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := saga.LoadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The survey enables the controls of the surfaces it adds, as it does for any descriptor. What
+	// detect turned on for the go.mod, gosec and govulncheck, stays off the page.
+	if _, gosec := m.Config.Controls["sast"]["gosec"]; !m.Config.Detect || gosec || m.Config.Reachability != nil {
+		t.Errorf("detect = %v, sast = %v, reachability = %v; want detect kept and nothing it turned on written",
+			m.Config.Detect, m.Config.Controls["sast"], m.Config.Reachability)
+	}
+	if len(m.Components) != 2 {
+		t.Errorf("components = %d, want the written one and the surveyed one", len(m.Components))
 	}
 }
 
@@ -285,8 +375,8 @@ func TestSurveyK8sClusterRunsTheClusterSurveyor(t *testing.T) {
 	reg := surveyor.NewRegistry()
 	var got []surveyor.Request
 	reg.Register(stubSurveyor{name: "k8s-cluster", comp: saga.Component{
-		Name:           "prod",
-		Infrastructure: []saga.Infrastructure{{Kind: "kubernetes", Ref: "prod"}},
+		Name:       "prod",
+		Kubernetes: []saga.ClusterRef{{Cluster: "prod"}},
 	}})
 
 	var buf bytes.Buffer
@@ -295,8 +385,9 @@ func TestSurveyK8sClusterRunsTheClusterSurveyor(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "infrastructure") || !strings.Contains(out, "kubernetes") {
-		t.Errorf("expected an infrastructure component:\n%s", out)
+	if !strings.Contains(out, "clusters:") || !strings.Contains(out, "context: prod") ||
+		!strings.Contains(out, "cluster: prod") {
+		t.Errorf("expected the cluster declared and a kubernetes entry naming it:\n%s", out)
 	}
 	if strings.Contains(out, "images:") {
 		t.Error("the cluster surveyor must not emit images, that is the other surveyor's job")
@@ -338,8 +429,8 @@ func TestSurveyOutputIsScannable(t *testing.T) {
 
 	reg := surveyor.NewRegistry()
 	reg.Register(stubSurveyor{name: "k8s-cluster", comp: saga.Component{
-		Name:           "prod",
-		Infrastructure: []saga.Infrastructure{{Kind: "kubernetes", Ref: "prod"}},
+		Name:       "prod",
+		Kubernetes: []saga.ClusterRef{{Cluster: "prod"}},
 	}})
 
 	var buf bytes.Buffer
@@ -353,7 +444,7 @@ func TestSurveyOutputIsScannable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("survey output is not a valid Saga: %v", err)
 	}
-	if !m.Config.ControllerEnabled("infrastructure") {
+	if !m.Config.ControllerEnabled("kubernetes") {
 		t.Errorf("a surveyed cluster should be scannable without hand-editing:\n%s", buf.String())
 	}
 }
@@ -467,7 +558,7 @@ func TestRequestPerNamespaceDefaultsToTheWholeCluster(t *testing.T) {
 
 func TestSurveyNamespaceFlagTakesSeveral(t *testing.T) {
 	t.Parallel()
-	// The descriptor's `infrastructure.namespaces` is a list, so discovery that could only
+	// The descriptor's `kubernetes[].namespaces` is a list, so discovery that could only
 	// express one left a user who owns three unable to survey what they can describe.
 	cmd := newSurveyCommand()
 	for _, path := range [][]string{{"k8s", "images"}, {"k8s", "cluster"}} {
@@ -493,7 +584,8 @@ func TestSurveySaysWhenANamespaceScopeWasNotApplied(t *testing.T) {
 	out := filepath.Join(dir, "draugr.saga.yaml")
 	if err := os.WriteFile(out, []byte(
 		"project: app\nrelease:\n  version: \"1.0\"\n"+
-			"components:\n  - name: prod\n    infrastructure:\n      - kind: kubernetes\n        ref: prod\n",
+			"clusters:\n  prod:\n    context: prod\n"+
+			"components:\n  - name: prod\n    kubernetes:\n      - cluster: prod\n",
 	), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -501,8 +593,8 @@ func TestSurveySaysWhenANamespaceScopeWasNotApplied(t *testing.T) {
 	reg := surveyor.NewRegistry()
 	reg.Register(stubSurveyor{name: "k8s-cluster", comp: saga.Component{
 		Name: "prod",
-		Infrastructure: []saga.Infrastructure{{
-			Kind: "kubernetes", Ref: "prod", Namespaces: []string{"team-a"},
+		Kubernetes: []saga.ClusterRef{{
+			Cluster: "prod", Namespaces: []string{"team-a"},
 		}},
 	}})
 
@@ -577,12 +669,22 @@ func TestSurveyNamesTheExposuresItProposed(t *testing.T) {
 		existing string
 		frag     saga.Component
 		want     []string
+		inFile   string
 		silent   bool
 	}{
 		{
 			name: "a new component",
 			frag: proposed,
 			want: []string{"payments", "public", "draugr classify"},
+		},
+		{
+			// The descriptor names the component and leaves its exposure unset, so the merge fills
+			// it, and the note and the file agree.
+			name:     "a component in the descriptor with no exposure",
+			existing: "components:\n  - name: payments\n    criticality: critical\n",
+			frag:     proposed,
+			want:     []string{"payments", "public", "draugr classify"},
+			inFile:   "exposure: public",
 		},
 		{
 			// The merge keeps the exposure already in the descriptor, so this proposal was
@@ -626,6 +728,15 @@ func TestSurveyNamesTheExposuresItProposed(t *testing.T) {
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Errorf("the note should mention %q:\n%s", want, got)
+				}
+			}
+			if tc.inFile != "" {
+				written, err := os.ReadFile(out) // #nosec G304 -- the test's own temporary file
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(written), tc.inFile) {
+					t.Errorf("the file lacks %q:\n%s", tc.inFile, written)
 				}
 			}
 		})

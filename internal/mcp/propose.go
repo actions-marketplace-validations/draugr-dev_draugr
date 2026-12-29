@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/draugr-dev/draugr/internal/inventory"
 	"github.com/draugr-dev/draugr/internal/scaffold"
+	"github.com/draugr-dev/draugr/pkg/saga"
 )
 
 // --- propose_saga ---
@@ -25,12 +27,12 @@ type ProposeInput struct {
 // ProposeOutput is a descriptor to look at, the same shape survey returns.
 type ProposeOutput struct {
 	// Saga is the descriptor as YAML, byte for byte what `draugr init` would write.
-	Saga string `json:"saga" jsonschema:"the descriptor draugr init would write for this directory, as YAML, with a comment naming the files behind each scanner it enables"`
+	Saga string `json:"saga" jsonschema:"the descriptor draugr init would write for this directory, as YAML. It sets config.detect: true and lists no controls; the controls a scan turns on are in controls"`
 	// Path is where the descriptor belongs: its repositories are written relative to it.
 	Path string `json:"path" jsonschema:"the file to save the descriptor as; its repository URLs are relative to this directory"`
 	// Components and Controls describe what the proposal asks for without parsing it.
 	Components []string `json:"components,omitempty"`
-	Controls   []string `json:"controls,omitempty"`
+	Controls   []string `json:"controls,omitempty" jsonschema:"the controls a scan of the proposal turns on for this directory's files, through its config.detect"`
 	// Existing names the descriptors already in the directory. `draugr init` refuses to overwrite
 	// one, and a proposal handed back beside an existing file reads as a replacement for it unless
 	// something says the file is there.
@@ -45,14 +47,19 @@ const sagaFile = "draugr.saga.yaml"
 // addProposeSaga registers propose_saga, confined to root.
 func addProposeSaga(s *mcp.Server, root string) {
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "propose_saga",
-		Description: "Return the Saga descriptor `draugr init` would write for a directory, as " +
-			"YAML, with the controls its dependency files, infrastructure code and Dockerfiles " +
-			"call for. Call this when a project has no descriptor, before writing one from " +
-			"get_saga_schema. It writes nothing; show the proposal to the user, who decides " +
-			"whether and where to save it.",
+		Name:        "propose_saga",
+		Description: proposeSagaDescription,
 	}, ProposeSagaTool(root))
 }
+
+// proposeSagaDescription is what an assistant reads before calling propose_saga. The descriptor
+// sets config.detect and names no control, so the controls a scan turns on come back beside it
+// rather than in its text.
+const proposeSagaDescription = "Return the Saga descriptor `draugr init` would write for a " +
+	"directory, as YAML, and the controls a scan of it turns on for the directory's dependency " +
+	"files, infrastructure code and Dockerfiles. Call this when a project has no descriptor, " +
+	"before writing one from get_saga_schema. It writes nothing; show the proposal to the user, " +
+	"who decides whether and where to save it."
 
 // ProposeSagaTool reads a directory and returns the descriptor `draugr init` would write for it.
 //
@@ -68,7 +75,7 @@ func ProposeSagaTool(root string) mcp.ToolHandlerFor[ProposeInput, ProposeOutput
 		}
 		tree := inventory.Read(dir)
 		out := ProposeOutput{
-			Saga: scaffold.Saga(tree, scaffold.ProjectName(filepath.Base(dir)), in.PerDirectory),
+			Saga: scaffold.Saga(tree, scaffold.NameFor(dir), in.PerDirectory),
 			Path: filepath.Join(dir, sagaFile),
 		}
 		// The proposal goes through validate_saga's own check, so a descriptor this tool hands back
@@ -79,7 +86,14 @@ func ProposeSagaTool(root string) mcp.ToolHandlerFor[ProposeInput, ProposeOutput
 		if !v.Valid {
 			return nil, ProposeOutput{}, fmt.Errorf("the proposed descriptor does not validate: %s", v.Error)
 		}
-		out.Components, out.Controls = v.Components, v.Controls
+		// The controls are the ones the descriptor's config.detect turns on for this tree, which a
+		// scan of it runs. Read off the descriptor's text they would be none, since init writes
+		// detect and no controls.
+		detected, err := scaffold.Detected(tree)
+		if err != nil {
+			return nil, ProposeOutput{}, err
+		}
+		out.Components, out.Controls = v.Components, enabledControls(detected.Controls)
 
 		if in.PerDirectory && len(tree.Parts) == 0 {
 			out.Warning = "perDirectory: no directory below " + dir + " holds its own dependency " +
@@ -149,4 +163,16 @@ func withinRoot(root, path string) (string, error) {
 		return "", fmt.Errorf("path %s is a file; give the directory it belongs to", path)
 	}
 	return resolved, nil
+}
+
+// enabledControls names the controls in controls that are on, sorted.
+func enabledControls(controls map[string]saga.ControllerSettings) []string {
+	var out []string
+	for name, settings := range controls {
+		if on, _ := settings["enabled"].(bool); on {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

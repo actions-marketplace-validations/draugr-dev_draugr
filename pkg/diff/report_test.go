@@ -143,6 +143,51 @@ func TestDiffHeadlineNamesOnlyTheStatesThatHappened(t *testing.T) {
 	}
 }
 
+// TestRenderSARIFIsWhatCodeScanningAccepts holds the diff's SARIF, which the Action hands to code
+// scanning, to the locations code scanning accepts: a new finding on an image or a host keeps its
+// reference in its properties rather than as a location code scanning refuses the upload over.
+func TestRenderSARIFIsWhatCodeScanningAccepts(t *testing.T) {
+	r := Result{New: []sarif.Result{
+		{RuleID: "CVE-1", Level: sarif.LevelError, Message: "openssl", Location: sarif.Location{URI: "python:3.8-slim"}, Image: "python:3.8-slim"},
+		{RuleID: "TLS1", Level: sarif.LevelWarning, Message: "TLS 1.0", Location: sarif.Location{URI: "https://example.com/"}},
+		{RuleID: "G304", Level: sarif.LevelWarning, Message: "file inclusion", Location: sarif.Location{URI: "main.go", StartLine: 7}},
+	}}
+	var buf bytes.Buffer
+	if err := Render(&buf, "sarif", r, Options{}); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	refused, err := sarif.CodeScanningRefuses(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refused) > 0 {
+		t.Errorf("the diff's SARIF carries locations code scanning refuses: %q", refused)
+	}
+	for _, want := range []string{`"uri":"main.go"`, `"image":"python:3.8-slim"`, `"draugr/location":"https://example.com/"`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("missing %s:\n%s", want, buf.String())
+		}
+	}
+}
+
+// A new finding on an image the head's descriptor declares goes to code scanning on the line that
+// declares it.
+func TestRenderSARIFPlacesANewImageFindingOnItsDeclaration(t *testing.T) {
+	r := Result{New: []sarif.Result{{RuleID: "CVE-1", Level: sarif.LevelError, Message: "openssl", Component: "api",
+		Location: sarif.Location{URI: "python:3.8-slim"}, Image: "python:3.8-slim"}}}
+	var buf bytes.Buffer
+	opts := Options{Declared: sarif.Declarations{{Component: "api", Ref: "python:3.8-slim"}: {Path: "draugr.saga.yaml", Line: 9}}}
+	if err := Render(&buf, "sarif", r, opts); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if refused, _ := sarif.CodeScanningRefuses(buf.Bytes()); len(refused) > 0 {
+		t.Errorf("refused: %q", refused)
+	}
+	if !strings.Contains(buf.String(), `{"uri":"draugr.saga.yaml","uriBaseId":"%SRCROOT%"},"region":{"startLine":9}`) {
+		t.Errorf("the finding is not on its declaration:\n%s", buf.String())
+	}
+}
+
 // The SARIF diff carries the new findings and only those.
 //
 // The fixture has all three kinds on purpose: with new findings alone, an implementation that
@@ -177,6 +222,71 @@ func TestRenderSARIFCarriesOnlyTheNewFindings(t *testing.T) {
 	}
 	if len(ids) != 1 || ids[0] != "NEW-1" {
 		t.Errorf("results = %v, want just the new finding", ids)
+	}
+}
+
+// automationIDOf is the automationDetails.id of the diff's SARIF of base and head, and whether it
+// wrote automationDetails at all.
+func automationIDOf(t *testing.T, base, head sarif.Report) (string, bool) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := Render(&buf, "sarif", Compare(base, head), Options{}); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var doc struct {
+		Runs []struct {
+			AutomationDetails *struct {
+				ID string `json:"id"`
+			} `json:"automationDetails"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, buf.String())
+	}
+	if len(doc.Runs) != 1 {
+		t.Fatalf("%d runs, want 1:\n%s", len(doc.Runs), buf.String())
+	}
+	if doc.Runs[0].AutomationDetails == nil {
+		return "", false
+	}
+	return doc.Runs[0].AutomationDetails.ID, true
+}
+
+// The SARIF a pull request uploads is filed under the head scan's category, so code scanning
+// compares its new findings with the analysis of the same category on the branch it merges into.
+// A head that names no category writes none, and the base's is never taken in its place: the base
+// is the branch before the change, and the file describes the change.
+func TestRenderSARIFCarriesTheHeadsCategory(t *testing.T) {
+	found := []sarif.Result{{RuleID: "CVE-1", Level: sarif.LevelError, Message: "openssl"}}
+	for _, tc := range []struct {
+		name, base, head string
+	}{
+		{name: "the head's category", base: "acme/", head: "acme/"},
+		{name: "a scoped category", head: "acme-azure/components:web/controls:sca/"},
+		{name: "a head with no category", base: "acme/"},
+		{name: "neither with one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, written := automationIDOf(t, sarif.Report{AutomationID: tc.base},
+				sarif.Report{AutomationID: tc.head, Results: found})
+			if tc.head == "" && written {
+				t.Errorf("wrote automationDetails %q for a head with none", got)
+			}
+			if tc.head != "" && got != tc.head {
+				t.Errorf("automationDetails.id = %q (written %v), want %q", got, written, tc.head)
+			}
+		})
+	}
+}
+
+// Two products in one repository each upload a pull request's new findings under their own
+// category. One category for both would have each upload replace the other's.
+func TestRenderSARIFKeepsTwoProductsApart(t *testing.T) {
+	found := []sarif.Result{{RuleID: "CVE-1", Level: sarif.LevelError, Message: "openssl"}}
+	azure, _ := automationIDOf(t, sarif.Report{}, sarif.Report{AutomationID: "acme-azure/", Results: found})
+	gcp, _ := automationIDOf(t, sarif.Report{}, sarif.Report{AutomationID: "acme-gcp/", Results: found})
+	if azure != "acme-azure/" || gcp != "acme-gcp/" {
+		t.Errorf("categories %q and %q, want acme-azure/ and acme-gcp/", azure, gcp)
 	}
 }
 
@@ -530,9 +640,9 @@ func TestAnActionsListingWithNoWorkSaysSo(t *testing.T) {
 	}
 }
 
-// The three names the flag accepts are the three the help text offers.
+// The names the flag accepts are the ones the help text offers.
 func TestViewsAreTheOnesTheFlagNames(t *testing.T) {
-	want := []View{ViewActions, ViewCompact, ViewFindings}
+	want := []View{ViewActions, ViewCompact, ViewFindings, View("verdict")}
 	got := Views()
 	if len(got) != len(want) {
 		t.Fatalf("Views() = %v, want one entry per view", got)
@@ -587,11 +697,11 @@ func TestAPassStillCountsTheWorkItInherited(t *testing.T) {
 	if err := Render(&md, "markdown", r, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	// The accepted P1 is a decision already taken, so it is in the unchanged count and not in the
-	// bands.
+	// The accepted P1 is a decision already taken: it is in the unchanged count, and in a strip of its
+	// own rather than among the inherited work.
 	for _, want := range []string{
 		"✅ **pass** · 4 unchanged\n",
-		"\n_unchanged_ · **2 P1** · 0 P2 · **1 P3** · 0 P4\n",
+		"\n_unchanged_ · **2 P1** · 0 P2 · **1 P3** · 0 P4<br>\n_still accepted_ · **1 P1** · 0 P2 · 0 P3 · 0 P4\n",
 	} {
 		if !strings.Contains(md.String(), want) {
 			t.Errorf("want %q in the comment:\n%s", want, md.String())
@@ -602,11 +712,55 @@ func TestAPassStillCountsTheWorkItInherited(t *testing.T) {
 	if err := Render(&console, "console", r, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if want := " unchanged  2 P1 0 P2 1 P3 0 P4\n"; !strings.Contains(console.String(), want) {
+	if want := " unchanged       2 P1 0 P2 1 P3 0 P4\n still accepted  1 P1 0 P2 0 P3 0 P4\n"; !strings.Contains(console.String(), want) {
 		t.Errorf("the terminal should draw the standing bands, want %q in:\n%s", want, console.String())
 	}
 	if headline, _, _ := strings.Cut(console.String(), "\n"); strings.Contains(headline, "P1") {
 		t.Errorf("the terminal carries the bands as chips, not in the headline:\n%s", console.String())
+	}
+}
+
+// Every finding in head is in exactly one strip, so the strips add up to the head scan, and the
+// fixed findings, which are not in head, have none.
+func TestEveryStateInHeadHasAStrip(t *testing.T) {
+	held := func(p string) sarif.Result {
+		return sarif.Result{RuleID: "h", Priority: p, Suppression: &sarif.Suppression{Kind: "external"}}
+	}
+	r := Result{
+		New:        []sarif.Result{{RuleID: "n", Priority: "P2"}},
+		Unaccepted: []sarif.Result{{RuleID: "u", Priority: "P1"}},
+		Accepted:   []sarif.Result{held("P3")},
+		Fixed:      []sarif.Result{{RuleID: "f", Priority: "P1"}},
+		Unchanged:  []sarif.Result{{RuleID: "o", Priority: "P4"}, held("P1"), held("P1")},
+	}
+	var console, md bytes.Buffer
+	if err := Render(&console, "console", r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Render(&md, "markdown", r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		" new             0 P1 1 P2 0 P3 0 P4\n",
+		" unaccepted      1 P1 0 P2 0 P3 0 P4\n",
+		" accepted        0 P1 0 P2 1 P3 0 P4\n",
+		" unchanged       0 P1 0 P2 0 P3 1 P4\n",
+		" still accepted  2 P1 0 P2 0 P3 0 P4\n",
+	} {
+		if !strings.Contains(console.String(), want) {
+			t.Errorf("want %q in:\n%s", want, console.String())
+		}
+	}
+	want := "_new_ · 0 P1 · **1 P2** · 0 P3 · 0 P4<br>\n" +
+		"_unaccepted_ · **1 P1** · 0 P2 · 0 P3 · 0 P4<br>\n" +
+		"_accepted_ · 0 P1 · 0 P2 · **1 P3** · 0 P4<br>\n" +
+		"_unchanged_ · 0 P1 · 0 P2 · 0 P3 · **1 P4**<br>\n" +
+		"_still accepted_ · **2 P1** · 0 P2 · 0 P3 · 0 P4\n"
+	if !strings.Contains(md.String(), want) {
+		t.Errorf("want the strips in order:\n%s\nin:\n%s", want, md.String())
+	}
+	if strips, _, _ := strings.Cut(console.String(), "CHANGED"); strings.Contains(strips, "\n fixed") {
+		t.Errorf("fixed findings are not in head and have no strip:\n%s", console.String())
 	}
 }
 
@@ -716,5 +870,57 @@ func TestTheTerminalStatesTheGateAboveTheList(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "Gate:") {
 		t.Errorf("a diff with no gate states one:\n%s", b.String())
+	}
+}
+
+// With no base scan every finding active at the head is new, and each rendering says why rather
+// than leaving a reader to think the change introduced them.
+func TestNoBaseMakesEveryFindingNew(t *testing.T) {
+	head := sarif.Report{Results: []sarif.Result{
+		{RuleID: "aws-access-token", Level: sarif.LevelError, Priority: "P1", Tool: "gitleaks",
+			Location: sarif.Location{URI: "services/api/deploy/aws.env", StartLine: 1}},
+		{RuleID: "draugr-fixture-eval", Level: sarif.LevelError, Priority: "P3", Tool: "semgrep",
+			Location: sarif.Location{URI: "services/web/src/index.js", StartLine: 4}},
+		{RuleID: "excused", Level: sarif.LevelError, Priority: "P2", Tool: "semgrep",
+			Suppression: &sarif.Suppression{}, Location: sarif.Location{URI: "x.js", StartLine: 1}},
+	}}
+	r := CompareWithoutBase(head)
+	if !r.NoBase || len(r.New) != 2 || len(r.Fixed) != 0 || len(r.Unchanged) != 0 {
+		t.Fatalf("new %d, fixed %d, unchanged %d, flag %v; want the two active findings new",
+			len(r.New), len(r.Fixed), len(r.Unchanged), r.NoBase)
+	}
+	for _, format := range []string{"console", "markdown"} {
+		var b bytes.Buffer
+		if err := Render(&b, format, r, Options{}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(b.String(), noBaseNote) {
+			t.Errorf("%s does not say the base had no descriptor:\n%s", format, b.String())
+		}
+	}
+	var b bytes.Buffer
+	if err := Render(&b, "json", r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), `"noBase": true`) {
+		t.Errorf("json does not carry the flag:\n%s", b.String())
+	}
+
+	// With no base nothing is unchanged, so the headline does not count it, and an empty head still
+	// has a headline.
+	if got := headline(r, false); slices.Contains(got, "0 unchanged") {
+		t.Errorf("headline = %v, counts unchanged with no base", got)
+	}
+	if got := headline(CompareWithoutBase(sarif.Report{}), false); len(got) != 1 || got[0] != "0 new" {
+		t.Errorf("headline of an empty head = %v", got)
+	}
+
+	// An ordinary comparison says none of it.
+	b.Reset()
+	if err := Render(&b, "markdown", Compare(head, head), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), noBaseNote) {
+		t.Errorf("an ordinary diff carries the note:\n%s", b.String())
 	}
 }

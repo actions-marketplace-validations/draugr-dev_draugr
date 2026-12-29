@@ -2,14 +2,24 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/draugr-dev/draugr/internal/enrich"
+
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/tui"
 )
+
+// frameAt is the moment a test's frame describes. Fixed, so every figure a test checks comes from
+// times the test chose rather than from a wall clock that moves on between the line setting a
+// figure up and the line reading it.
+var frameAt = time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
 
 // A shorter line must not leave the tail of a longer one behind, or the display reads as two
 // states at once, "scanning 9/11" followed by the debris of six scanner names.
@@ -124,7 +134,7 @@ func TestProgressFrameMarksEachStepsState(t *testing.T) {
 			{Control: "sca", Scanner: "trivy-fs", Total: 3},
 		},
 	}
-	got := progressFrame(ev, tui.Painter{}, 0)
+	got := progressFrame(ev, tui.Painter{}, 0, frameAt)
 
 	if len(got) != 4 {
 		t.Fatalf("want a headline and a row per step, got %d lines: %q", len(got), got)
@@ -160,7 +170,7 @@ func TestProgressStepMarksSurviveWithoutColor(t *testing.T) {
 		{"pending", "·", engine.ProgressStep{Control: "a", Scanner: "b", Total: 2}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := progressStepLine(c.step, plain); !strings.Contains(got, c.want) {
+			if got := progressStepLine(c.step, plain, frameAt); !strings.Contains(got, c.want) {
 				t.Errorf("got %q, want the %s mark %q", got, c.name, c.want)
 			}
 		})
@@ -170,7 +180,7 @@ func TestProgressStepMarksSurviveWithoutColor(t *testing.T) {
 // TestProgressFrameIsEmptyBeforeAnythingIsPlanned keeps the display off the screen until there is
 // something to say about.
 func TestProgressFrameIsEmptyBeforeAnythingIsPlanned(t *testing.T) {
-	if got := progressFrame(engine.ProgressEvent{}, tui.Painter{}, 0); got != nil {
+	if got := progressFrame(engine.ProgressEvent{}, tui.Painter{}, 0, frameAt); got != nil {
 		t.Errorf("drew %q before the plan existed", got)
 	}
 }
@@ -185,12 +195,12 @@ func TestProgressShowsHowLongAStepHasBeenRunning(t *testing.T) {
 	ev := engine.ProgressEvent{
 		Total: 2, Complete: 1,
 		Steps: []engine.ProgressStep{
-			{Control: "infrastructure", Scanner: "kube-bench-job", Total: 1, Running: 1,
-				RunningSince: time.Now().Add(-95 * time.Second)},
+			{Control: "kubernetes", Scanner: "kube-bench-job", Total: 1, Running: 1,
+				RunningSince: frameAt.Add(-95 * time.Second)},
 			{Control: "sast", Scanner: "semgrep", Total: 1, Done: 1},
 		},
 	}
-	got := progressFrame(ev, tui.Painter{}, 100*time.Second)
+	got := progressFrame(ev, tui.Painter{}, 100*time.Second, frameAt)
 
 	if !strings.Contains(got[1], "1m35s") {
 		t.Errorf("a running step should say how long it has been going: %q", got[1])
@@ -242,8 +252,8 @@ var elapsedFigure = regexp.MustCompile(`\b\d+(m\d{2})?s\b`)
 func TestProgressDoesNotTimeAJobThatJustStarted(t *testing.T) {
 	line := progressStepLine(engine.ProgressStep{
 		Control: "sca", Scanner: "trivy-fs", Total: 3, Running: 1,
-		RunningSince: time.Now(),
-	}, tui.Painter{})
+		RunningSince: frameAt,
+	}, tui.Painter{}, frameAt)
 	if elapsedFigure.MatchString(line) {
 		t.Errorf("a step that just started should not carry a clock: %q", line)
 	}
@@ -264,7 +274,7 @@ func TestAFrameNeverOccupiesMoreRowsThanItErases(t *testing.T) {
 		Total: 9, Complete: 1,
 		Steps: []engine.ProgressStep{
 			{Control: "images", Scanner: "trivy", Total: 4, Done: 1, Running: 2},
-			{Control: "infrastructure", Scanner: "kube-bench", Total: 5, Done: 0, Running: 1, Failed: 2},
+			{Control: "kubernetes", Scanner: "kube-bench", Total: 5, Done: 0, Running: 1, Failed: 2},
 		},
 	})
 
@@ -285,7 +295,7 @@ func TestAnUnknownWidthCutsNothing(t *testing.T) {
 	var full, unknown bytes.Buffer
 	ev := engine.ProgressEvent{
 		Total: 9, Complete: 1,
-		Steps: []engine.ProgressStep{{Control: "infrastructure", Scanner: "kube-bench", Total: 5, Running: 1}},
+		Steps: []engine.ProgressStep{{Control: "kubernetes", Scanner: "kube-bench", Total: 5, Running: 1}},
 	}
 	t.Cleanup(func() { active.Store(nil) })
 	(&progressLine{w: &full, columns: func() int { return 200 }}).update(ev)
@@ -349,9 +359,9 @@ func TestAFrameReachesTheTerminalInOneWrite(t *testing.T) {
 // terminal costs a write and buys nothing.
 func TestARepaintWithNothingNewSaysNothing(t *testing.T) {
 	var w countingWriter
-	// Started just now, so the headline stays quiet and the frame carries no clock. A duration is
-	// legitimately part of a frame, and two repaints either side of a second really are different.
-	p := &progressLine{w: &w, start: time.Now()}
+	// The clock held still, so both repaints describe the same moment. A duration is legitimately
+	// part of a frame, and two repaints either side of a second really are different.
+	p := &progressLine{w: &w, start: frameAt, now: func() time.Time { return frameAt }}
 	t.Cleanup(func() { active.Store(nil) })
 
 	ev := engine.ProgressEvent{
@@ -363,6 +373,29 @@ func TestARepaintWithNothingNewSaysNothing(t *testing.T) {
 	p.update(ev)
 	if w.writes != first {
 		t.Errorf("an identical frame was written again (%d writes, want %d)", w.writes, first)
+	}
+}
+
+// The repaint is what keeps the clocks moving while a slow job reports nothing. Each one reads the
+// time afresh, so the same snapshot a second later is a new frame, with both the run's clock and
+// the step's moved on.
+func TestARepaintMovesTheClocksOn(t *testing.T) {
+	var buf bytes.Buffer
+	at := frameAt.Add(95 * time.Second)
+	p := &progressLine{w: &buf, start: frameAt, now: func() time.Time { return at }}
+	t.Cleanup(func() { active.Store(nil) })
+
+	p.update(engine.ProgressEvent{Total: 9, Complete: 1, Steps: []engine.ProgressStep{{
+		Control: "sca", Scanner: "trivy-fs", Total: 5, Running: 1, RunningSince: frameAt.Add(5 * time.Second),
+	}}})
+	if got := buf.String(); !strings.Contains(got, "1m35s") || !strings.Contains(got, "1m30s") {
+		t.Fatalf("want the run at 1m35s and the step at 1m30s: %q", got)
+	}
+	buf.Reset()
+	at = at.Add(time.Second)
+	p.repaint()
+	if got := buf.String(); !strings.Contains(got, "1m36s") || !strings.Contains(got, "1m31s") {
+		t.Errorf("a repaint a second later should move both clocks on: %q", got)
 	}
 }
 
@@ -406,5 +439,145 @@ func TestAShorterFrameClearsTheRowsItGaveUp(t *testing.T) {
 	}
 	if out := buf.String(); !strings.Contains(out, "\x1b[K") {
 		t.Errorf("the rows it gave up were not cleared: %q", out)
+	}
+}
+
+// Before any job starts, the headline names the data being refreshed, so a first run that spends
+// its first minute on a download does not read as one stuck at 0.
+func TestProgressHeadlineNamesARefresh(t *testing.T) {
+	got := progressHeadline(engine.ProgressEvent{Total: 42, Refreshing: "trivy vulnerability database"}, tui.Painter{}, 4*time.Second)
+	if !strings.HasPrefix(got, "Refreshing trivy vulnerability database") || strings.Contains(got, "Scanning") {
+		t.Errorf("headline = %q", got)
+	}
+}
+
+// screen replays what the renderer writes onto rows of text, for the control sequences it uses:
+// carriage return, newline, erase line (2K), erase to end of line (K) and cursor up (nA).
+type screen struct {
+	rows     []string
+	row, col int
+}
+
+var csi = regexp.MustCompile(`^\x1b\[(\d*)([A-Za-z])`)
+
+func (s *screen) write(out string) {
+	for len(out) > 0 {
+		if m := csi.FindStringSubmatch(out); m != nil {
+			n := 1
+			if m[1] != "" {
+				n = 0
+				for _, d := range m[1] {
+					n = n*10 + int(d-'0')
+				}
+			}
+			switch m[2] {
+			case "A":
+				s.row = max(0, s.row-n)
+			case "K":
+				if m[1] == "2" {
+					s.rows[s.row] = ""
+				} else {
+					s.rows[s.row] = s.rows[s.row][:min(s.col, len(s.rows[s.row]))]
+				}
+			}
+			out = out[len(m[0]):]
+			continue
+		}
+		switch c := out[0]; c {
+		case '\r':
+			s.col = 0
+		case '\n':
+			s.row++
+			s.col = 0
+			for len(s.rows) <= s.row {
+				s.rows = append(s.rows, "")
+			}
+		default:
+			line := s.rows[s.row]
+			for len(line) < s.col {
+				line += " "
+			}
+			s.rows[s.row] = line[:s.col] + string(c) + line[min(len(line), s.col+1):]
+			s.col++
+		}
+		out = out[1:]
+	}
+}
+
+// Finishing erases the frame and nothing above it. The row above the first frame is the reader's
+// own, usually the command they typed, and a report that starts where that command used to be
+// leaves them unable to see what they ran.
+func TestDoneLeavesTheRowAboveTheFrame(t *testing.T) {
+	for _, steps := range []int{0, 1, 4} {
+		var buf bytes.Buffer
+		p := &progressLine{w: &buf}
+		t.Cleanup(func() { active.Store(nil) })
+
+		ev := engine.ProgressEvent{Total: 9, Complete: 1}
+		for i := range steps {
+			ev.Steps = append(ev.Steps, engine.ProgressStep{Control: "sca", Scanner: string(rune('a' + i)), Total: 2, Running: 1})
+		}
+		p.update(ev)
+		ev.Complete = 2
+		p.update(ev)
+		drawn := p.drawn
+		p.done()
+
+		s := &screen{rows: []string{"$ draugr scan", ""}, row: 1}
+		s.write(buf.String())
+		if s.rows[0] != "$ draugr scan" {
+			t.Errorf("%d-row frame: the row above it reads %q after the erase", drawn, s.rows[0])
+		}
+		for i, r := range s.rows[1:] {
+			if strings.TrimSpace(r) != "" {
+				t.Errorf("%d-row frame: row %d still reads %q", drawn, i+1, r)
+			}
+		}
+		if s.row != 1 || s.col != 0 {
+			t.Errorf("%d-row frame: the report would start at row %d col %d, want the frame's first row", drawn, s.row, s.col)
+		}
+	}
+}
+
+// The dependency-health lookup runs mid-scan, while the progress line is drawn, so a warning that it
+// did not answer erases the line before it prints rather than landing on the end of it.
+func TestADependencyHealthWarningErasesTheProgressLine(t *testing.T) {
+	cacheHome(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	orig := enrich.DepsDevEndpoint
+	enrich.DepsDevEndpoint = srv.URL
+	t.Cleanup(func() { enrich.DepsDevEndpoint = orig })
+
+	// The line a terminal would show. The scan draws none of its own here, since its stderr is not a
+	// terminal, so this one stays the line on the terminal throughout.
+	var term bytes.Buffer
+	p := newProgressLineFor(&term)
+	t.Cleanup(func() { p.done(); active.Store(nil) })
+	p.update(engine.ProgressEvent{Total: 6, Complete: 6})
+	term.Reset()
+
+	reg := engine.NewRegistry()
+	reg.RegisterController(fakeController{})
+	reg.RegisterScanner(pkgScanner{})
+	path := writeSaga(t, strings.Replace(sagaWithKEV, "  exploitability:\n    kev: cache\n",
+		"  dependencyHealth:\n    enabled: true\n", 1))
+	stderr := captureStderr(t)
+	var out bytes.Buffer
+	if err := runScan(context.Background(), path,
+		scanOptions{failOn: "error", minPriority: "P4", format: "json", epssThreshold: 0.5, setFlags: map[string]bool{}},
+		reg, &out); err != nil && !strings.Contains(err.Error(), "policy verdict: fail") {
+		t.Fatal(err)
+	}
+
+	drawn := term.String()
+	at := strings.Index(drawn, "dependency health:")
+	if at < 0 {
+		t.Fatalf("the warning did not go through the progress line's writer; terminal %q, stderr %q", drawn, stderr())
+	}
+	if !strings.HasSuffix(drawn[:at], "\r\033[2K") {
+		t.Errorf("the warning was not preceded by an erase of the drawn line: %q", drawn[:at])
 	}
 }

@@ -46,6 +46,7 @@ func NewTrivyConfig() plugin.Scanner {
 			Controls:     []string{"iac"},
 			TargetKinds:  []plugin.TargetKind{plugin.TargetRepository},
 			ConfigSchema: json.RawMessage(trivyConfigCheckSchema),
+			Exclusive:    plugin.ExclusiveTerraformModuleCache,
 		},
 		trivyConfigArgs,
 	)
@@ -53,7 +54,10 @@ func NewTrivyConfig() plugin.Scanner {
 	// The checks bundle and nothing else: misconfiguration scanning never reads the vulnerability
 	// database, so warming it here would download one for a run that may not use it.
 	s.prewarm = func(ctx context.Context) error { return sharedTrivyChecks.warm(ctx) }
-	s.run = trivyConfigRun(retryingRunInDir("trivy", s.run))
+	s.dataState = sharedTrivyData.checks
+	s.runLogged = trivyConfigRun(trivyConfigExec)
+	s.settingFiles = trivyConfigSettingFiles
+	s.parse = parseTrivyConfigSARIF
 	return s
 }
 
@@ -64,10 +68,20 @@ func NewTrivyConfig() plugin.Scanner {
 // --show-suppressed <dir>`, the same checks plus the list of what `.trivyignore` excluded, which
 // trivyConfigRun converts to SARIF. On an older one it is `trivy config --format sarif <dir>`, and
 // an exclusion leaves no record.
+//
+// Neither passes --quiet, which would also drop the lines Trivy logs for a module it could not load
+// and a Helm chart it could not render (see trivyUnloadedModules and trivySkippedCharts), and both
+// pass --debug, the only level at which Trivy logs the module
+// calls it loaded and did not evaluate (see trivyUnevaluatedModules). The log goes to stderr, which
+// is read and never printed.
 func trivyConfigArgs(dir string, cfg plugin.Config) []string {
-	argv := []string{"trivy", "config", "--quiet", "--format", "sarif"}
+	argv := []string{"trivy", "config", "--debug", "--format", "sarif"}
 	if sharedTrivyVersion.showsSuppressed() {
-		argv = []string{"trivy", "fs", "--quiet", "--scanners", "misconfig", "--format", "json", trivyConfigExclusionsArg}
+		// --offline-scan because `trivy fs` runs Trivy's dependency analyzers whatever --scanners
+		// says, and the pom.xml one resolves against Maven Central without it (see
+		// trivyNetworkArgs). `trivy config` runs none of them and refuses the flag.
+		argv = []string{"trivy", "fs", "--debug", "--scanners", "misconfig", "--format", "json", trivyConfigExclusionsArg,
+			"--offline-scan"}
 	}
 	for _, path := range stringList(cfg, "checks") {
 		if abs := absPath(path); abs != "" {
@@ -82,5 +96,6 @@ func trivyConfigArgs(dir string, cfg plugin.Config) []string {
 	if netpolicy.Offline() {
 		argv = append(argv, "--skip-check-update")
 	}
+	argv = append(argv, trivyNoticeArgs()...)
 	return append(argv, dir)
 }

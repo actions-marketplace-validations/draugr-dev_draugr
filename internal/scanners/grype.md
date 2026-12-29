@@ -8,7 +8,7 @@ order: 70
 # Scanner: `grype`
 
 - **Control:** `images`
-- **Tool:** [Anchore Grype](https://github.com/anchore/grype), `grype registry:<ref> -q -o sarif`
+- **Tool:** [Anchore Grype](https://github.com/anchore/grype), `grype registry:<ref> -o sarif`
 - **Status:** ✅ implemented, **opt-in** (Trivy runs by default)
 - **Targets:** container images
 - **License / terms:** see [license, terms and what is sent](#license-terms-and-what-is-sent)
@@ -53,6 +53,11 @@ hold under that tag rather than what the registry serves now, and scanning the w
 than scanning slowly. Draugr pins images to a digest wherever it can, and a digest means nothing to
 a daemon that never pulled it.
 
+An image built on the machine and never pushed is one Grype cannot read. Where the registry
+refuses it and the local daemon holds it, the errors block says so rather than offering a login:
+the [`trivy`](trivy.md) scanner reads the daemon, or the image can be pushed to a registry first,
+one on `localhost` included.
+
 **Findings are reported against the image reference.** Grype locates an OS package finding at
 `alpine//lib/apk/db/installed`, the image name joined to the package database inside it. That is a
 real path in a filesystem nobody has, it reads like a source file in the console, and a component
@@ -63,12 +68,32 @@ honest answer to "where is this".
 language-ecosystem finding under the advisory that described it, `GHSA-8q59-q68h-6hv4`, where Trivy
 reports the CVE for the same flaw. Left alone, one vulnerability arrives under two identities
 depending on which scanner saw it, so it counts twice and an exclusion written against the CVE stops
-matching. Set `byCve: false` to see the identifier Grype matched on.
+matching. Set `byCve: false` to see the identifier Grype matched on. KEV and EPSS still read the CVE
+Grype relates to that identifier, and the row names it beside its mark.
+
+**Draugr marks a match Grype made only through a CPE.** On an Alpine package, Grype looks in the NVD
+by CPE for a flaw Alpine's own data does not list. Draugr reads the match details from Grype's JSON
+report and marks a finding whose every match is such a CPE match `cpe`, which
+`config.controls.images.cpeMatches` decides, counting them by default; see
+[CPE matches](../../docs/reference/saga-schema.md#cpe-matches). A binary Grype identified by its
+contents is not marked.
 
 **No filtering flags.** `--fail-on`, `--only-fixed`, `--ignore-states` and `--exclude` all drop
 findings inside the tool, where Draugr cannot mark them suppressed or record who accepted them.
 `config.exclude` in the Saga does that and keeps the evidence; the gate thresholds decide what
 fails.
+
+**Each finding's package is read from Grype's JSON report.** Grype's SARIF states a package once
+per advisory and package name, and an image can hold one package at several versions, one per
+`node_modules` directory, each a match of the same advisory. The version, fixed version and package
+URL therefore come from the finding's own entry in the JSON report the same run writes, which is
+what correlates it with Trivy's copy at that version. A finding with no entry there takes the
+package the SARIF states only where it is that finding's version, and otherwise carries none.
+
+**Each finding keeps the identifiers Grype relates to its match** in `relatedVulnerabilities`. A
+finding reported by CVE names the GitHub advisory it was matched on, and one reported by GitHub
+advisory names its CVE. Another scanner's copy keyed on any of them is counted once with this one, and a
+reachability verdict reported under any of them reaches it.
 
 ## Writing an exclusion that covers both
 
@@ -100,8 +125,14 @@ that ignored it. A run that writes no JSON report is an error.
 
 The source names `.grype.yaml` or `.grype/config.yaml` in the directory Draugr runs in, whichever
 holds the rule. Grype also reads the file in the home directory, and a rule from there is reported
-with no source. The rules Grype applies to kernel headers with no configuration at all are its
-matching policy, and are not reported.
+with no source.
+
+The rules Grype applies to kernel headers with no configuration at all ignore a kernel advisory
+matched to a package such as `linux-libc-dev` through the kernel source it is built from. They are
+Grype's matching policy rather than anybody's decision, so such a match is reported counted, not
+suppressed, and marked `↓ kernel headers`, which holds it at P4, as Trivy's copy of the same match
+is. [Kernel headers](../../docs/concepts/prioritization.md#kernel-headers) says why. A match a rule
+of your own configuration also ignored is that rule's suppression, with the same mark.
 
 ## The database
 
@@ -112,6 +143,9 @@ answer arrives before a scan rather than as an error in the middle of one.
 
 Draugr downloads it once per run, before the scans fan out, rather than letting every concurrent
 job cold-start it.
+
+Draugr then reads the database once with `grype db providers` before the first scan, offline
+included, so a database an older Grype downloaded is migrated before any scan opens it.
 
 For an air-gapped runner, see [the air-gapped guide](../../docs/guides/air-gapped.md). With
 `--offline` (or `DRAUGR_OFFLINE`) Draugr sets `GRYPE_DB_AUTO_UPDATE=false`, because Grype checks for
@@ -155,6 +189,10 @@ downloads of the vulnerability database. No account, no key, no telemetry.
 
 ## Data
 
-The **vulnerability database**, from `grype.anchore.io`. Warmed once before the jobs fan out.
+The **vulnerability database**, from `grype.anchore.io`. Downloaded once before the jobs fan out,
+then read once before the first scan.
 An offline run reads the cache Grype keeps; `GRYPE_DB_AUTO_UPDATE=false` against a populated
 cache is how to hold it to that.
+
+Grype runs with `GRYPE_CHECK_FOR_APP_UPDATE=false`, so a scan never asks
+`toolbox-data.anchore.io` whether a newer Grype exists.

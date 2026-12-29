@@ -31,7 +31,7 @@ func seedFeed(t *testing.T, dir string, n feeds.Name, now time.Time, age time.Du
 	}
 	m := map[feeds.Name]feeds.Record{}
 	manifest := filepath.Join(dir, ".draugr-feeds.json")
-	if data, err := os.ReadFile(manifest); err == nil { //nolint:gosec // under the test's temp dir
+	if data, err := os.ReadFile(manifest); err == nil { // #nosec G304 -- under the test's temp dir
 		_ = json.Unmarshal(data, &m)
 	}
 	m[n] = feeds.Record{URL: feeds.URL(n), FetchedAt: now.Add(-age), SHA256: strings.Repeat("a", 64), Bytes: 2048}
@@ -142,8 +142,8 @@ func TestFeedsStatusAllCurrent(t *testing.T) {
 	}
 }
 
-// A stale exploitability feed is still read and a stale Go database is not, so one sentence for
-// both would be wrong for one of them.
+// A stale exploitability feed is still read and a stale Go database is fetched again or not read,
+// so one sentence for both would be wrong for one of them.
 func TestFeedsStatusStatesEachFeedsConsequence(t *testing.T) {
 	out := FeedsStatus(t.TempDir(), time.Now())
 	for _, n := range []feeds.Name{feeds.KEV, feeds.EPSS} {
@@ -152,7 +152,7 @@ func TestFeedsStatusStatesEachFeedsConsequence(t *testing.T) {
 		}
 	}
 	got := feedByName(t, out, feeds.GoVulnDB).IfStale
-	if !strings.Contains(got, "does not read") || !strings.Contains(got, "vuln.go.dev") ||
+	if !strings.Contains(got, "fetches a stale copy again") || !strings.Contains(got, "vuln.go.dev") ||
 		!strings.Contains(got, "--offline") {
 		t.Errorf("govulndb ifStale = %q", got)
 	}

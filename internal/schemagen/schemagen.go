@@ -1,21 +1,25 @@
-// Package schemagen keeps the Saga JSON Schema's knowledge of controls in step with the
-// registry that actually answers for them.
+// Package schemagen writes the Saga JSON Schema from pkg/saga's types and the registry that
+// answers for its controls, and the fragment and config schemas derived from it.
 //
-// A hand-written control list in the schema file drifts behind the registry, and the symptom
-// reaches a user as an editor rejecting a descriptor Draugr accepts, including Draugr's own. No
-// test can catch that from either side: pkg/saga owns the schema and cannot import the registry
-// without a cycle, so neither package is in a position to compare them. This one is.
+// A hand-written schema drifts from the loader and the registry, and the symptom reaches a user
+// as an editor rejecting a descriptor Draugr accepts, or offering one it misreads. No test can
+// catch that from either side: pkg/saga owns the schema and cannot import the registry without a
+// cycle, so neither package is in a position to compare them. This one is.
 //
 // Generated rather than validated so the answer cannot be wrong: `go generate ./...` rewrites the
 // file, and a test asserts that regenerating changes nothing.
 package schemagen
 
 import (
+	"maps"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/draugr-dev/draugr/internal/controllers"
 	"github.com/draugr-dev/draugr/pkg/plugin"
+	"github.com/draugr-dev/draugr/pkg/publish"
 	"github.com/draugr-dev/draugr/pkg/report"
 	"github.com/draugr-dev/draugr/pkg/saga"
 
@@ -125,30 +129,6 @@ func analyzersDef(reg *engine.Registry) map[string]any {
 		// Naming one twice enables nothing extra, so it is a typo rather than an intention. The
 		// planner already deduplicates; this says so where it is being written.
 		"uniqueItems": true,
-	}
-}
-
-// infraKindDef builds the `infrastructure.kind` values from the surfaces Draugr audits.
-//
-// It said `type: string` and accepted anything, while the planner drops a kind nothing serves, so
-// a component declaring `kind: k8s` was scanned for everything except the infrastructure it named
-// and read as covered. `operatedBy`, the field beside it, has had a values list and a validation
-// error for exactly this reason since it was added.
-//
-// The `anyOf` of `const` shape rather than a plain enum, because that is what makes an editor show
-// the description beside each completion, the same as `exposure` and `criticality`.
-func infraKindDef() map[string]any {
-	one := make([]any, 0, len(saga.InfrastructureKinds))
-	for _, k := range saga.InfrastructureKinds {
-		one = append(one, map[string]any{
-			"const":       k,
-			"description": "A Kubernetes cluster, audited against a CIS benchmark.",
-		})
-	}
-	return map[string]any{
-		"description": "The infrastructure surface to audit. `ref` names the concrete instance.",
-		"type":        "string",
-		"anyOf":       one,
 	}
 }
 
@@ -338,6 +318,106 @@ func reportFormatDef() map[string]any {
 	}
 }
 
+// publisherRuleMark identifies the publisherConfig rules this package writes, so a regenerate
+// replaces them and keeps the ones written by hand beside them.
+const publisherRuleMark = "generated from pkg/publish"
+
+// publisherRules builds one rule per publisher kind from what pkg/publish declares it reads,
+// requires and delivers: a field the kind does not read is refused, a field it cannot run without
+// is required, and a report it would drop is refused.
+//
+// Generated for the reason the control list is. PublisherConfig is one struct for every kind, so
+// nothing in its type says which fields belong to which, and the schema's copy of that knowledge
+// drifted from the publishers' a field at a time. `draugr validate` reads the same declarations,
+// so the editor and the loader cannot disagree about which kind reads what.
+func publisherRules() []any {
+	fields := []string{}
+	t := reflect.TypeOf(saga.PublisherConfig{})
+	for i := range t.NumField() {
+		key, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
+		if key != "" && key != "-" && key != "kind" {
+			fields = append(fields, key)
+		}
+	}
+	rules := make([]any, 0, len(publish.Kinds()))
+	for _, kind := range publish.Kinds() {
+		reads := publish.Reads(kind)
+		props := map[string]any{}
+		for _, f := range fields {
+			if !slices.Contains(reads, f) {
+				props[f] = false
+			}
+		}
+		if formats, deliversOnly := publish.Accepts(kind); deliversOnly && slices.Contains(reads, "reports") {
+			variants := make([]any, len(formats))
+			for i, f := range formats {
+				variants[i] = map[string]any{"const": f, "description": report.Summary(f)}
+			}
+			props["reports"] = map[string]any{
+				"items": map[string]any{"properties": map[string]any{"format": map[string]any{"anyOf": variants}}},
+			}
+		}
+		then := map[string]any{"properties": props}
+		if req := publish.Requires(kind); len(req) > 0 {
+			then["required"] = req
+		}
+		rules = append(rules, map[string]any{
+			"$comment": publisherRuleMark,
+			"if": map[string]any{
+				"properties": map[string]any{"kind": map[string]any{"const": kind}},
+				"required":   []any{"kind"},
+			},
+			"then": then,
+		})
+	}
+	return rules
+}
+
+// issueProjectRules require the descriptor's project wherever a publisher of an issue kind is
+// declared, one rule per kind as pkg/publish lists them: the publisher finds its items by the
+// project, and a descriptor naming none gives it nothing to find them by.
+func issueProjectRules() []any {
+	var rules []any
+	for _, kind := range publish.Kinds() {
+		if !publish.IssueKind(kind) {
+			continue
+		}
+		publisher := map[string]any{
+			"properties": map[string]any{"kind": map[string]any{"const": kind}},
+			"required":   []any{"kind"},
+		}
+		rules = append(rules, map[string]any{
+			"if": map[string]any{
+				"properties": map[string]any{"config": map[string]any{
+					"properties": map[string]any{"publishers": map[string]any{"contains": publisher}},
+					"required":   []any{"publishers"},
+				}},
+				"required": []any{"config"},
+			},
+			"then": map[string]any{"required": []any{"project"}},
+		})
+	}
+	return rules
+}
+
+// applyPublisherRules replaces the generated rules in publisherConfig's allOf and keeps the rest.
+func applyPublisherRules(defs map[string]any) error {
+	pc, ok := defs["publisherConfig"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema has no publisherConfig definition")
+	}
+	existing, _ := pc["allOf"].([]any)
+	kept := make([]any, 0, len(existing))
+	for _, r := range existing {
+		if m, ok := r.(map[string]any); ok && m["$comment"] == publisherRuleMark {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	pc["allOf"] = append(kept, publisherRules()...)
+	return nil
+}
+
 // Apply rewrites the generated parts of the schema document in place and returns the encoded
 // result, formatted the way the checked-in file is.
 func Apply(schemaJSON []byte, reg *engine.Registry) ([]byte, error) {
@@ -387,16 +467,6 @@ func Apply(schemaJSON []byte, reg *engine.Registry) ([]byte, error) {
 	}
 	rchProps["analyzers"] = analyzersDef(reg)
 
-	infra, ok := defs["infrastructure"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("schema has no infrastructure definition")
-	}
-	infraProps, ok := infra["properties"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("infrastructure has no properties")
-	}
-	infraProps["kind"] = infraKindDef()
-
 	rc, ok := defs["reportConfig"].(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("schema has no reportConfig definition")
@@ -406,6 +476,9 @@ func Apply(schemaJSON []byte, reg *engine.Registry) ([]byte, error) {
 		return nil, fmt.Errorf("reportConfig has no properties")
 	}
 	rcProps["format"] = reportFormatDef()
+	if err := applyPublisherRules(defs); err != nil {
+		return nil, err
+	}
 
 	fc, ok := defs["fragmentConfig"].(map[string]any)
 	if !ok {
@@ -417,6 +490,12 @@ func Apply(schemaJSON []byte, reg *engine.Registry) ([]byte, error) {
 	}
 	defs["fragmentControls"] = fragmentControlsDef(reg)
 	fcProps["controls"] = map[string]any{"$ref": "#/$defs/fragmentControls"}
+	if err := applyShipsRule(defs); err != nil {
+		return nil, err
+	}
+	if err := addFragmentComponent(defs); err != nil {
+		return nil, err
+	}
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -464,19 +543,26 @@ func FragmentSchema(sagaJSON []byte) ([]byte, error) {
 
 	doc["$id"] = "https://draugr.dev/schema/draugr.saga-fragment.schema.json"
 	doc["title"] = "Draugr Saga fragment"
-	doc["description"] = "A partial Draugr Saga: components, exclusions and a short list of " +
+	doc["description"] = "A partial Draugr Saga: clusters, accounts, components, exclusions and a short list of " +
 		"control settings, merged into the descriptor that names it. A fragment adds scope, adds " +
 		"attributed suppressions, or contributes a setting that can only add findings; it cannot " +
 		"change policy, so it carries no release or gate, and cannot switch a control off."
 	// A fragment requires nothing. One carrying only exclusions is a perfectly good fragment, and
-	// so is one carrying only components.
+	// so is one carrying only components. Nor does it hold the descriptor's rules across its
+	// top-level keys, which are about publishers a fragment cannot declare.
 	delete(doc, "required")
+	delete(doc, "allOf")
 
 	kept := map[string]any{}
-	for _, name := range []string{"components", "fragments"} {
+	// Clusters and accounts too: a team's fragment names the cluster or the account its component
+	// runs on, and the loader refuses a name two documents define differently.
+	for _, name := range []string{"accounts", "clusters", "components", "fragments"} {
 		if v, found := props[name]; found {
 			kept[name] = v
 		}
+	}
+	if err := pointAtFragmentComponents(kept); err != nil {
+		return nil, err
 	}
 	kept["config"] = map[string]any{"$ref": "#/$defs/fragmentConfig"}
 	doc["properties"] = kept
@@ -488,4 +574,270 @@ func FragmentSchema(sagaJSON []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// applyShipsRule requires images on a component that declares `ships`, as `draugr validate` does:
+// `ships: images` says the images it declares are everything it ships, and a component that
+// declares none would have it say that of nothing. Before addFragmentComponent, so a fragment's
+// component carries it too.
+func applyShipsRule(defs map[string]any) error {
+	comp, ok := defs["component"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema has no component definition")
+	}
+	comp["allOf"] = []any{map[string]any{
+		"if": map[string]any{"required": []any{"ships"}},
+		"then": map[string]any{
+			"required":   []any{"images"},
+			"properties": map[string]any{"images": map[string]any{"minItems": 1}},
+		},
+	}}
+	return nil
+}
+
+// addFragmentComponent writes a copy of the component definition without `controls` or its older
+// spelling `controllers`, which the loader refuses from a fragment. A component override can
+// switch a scanner off for that component, so it is policy, and an editor should say so before
+// `draugr validate` does.
+//
+// In the Saga schema's `$defs` beside fragmentControls rather than only in the fragment's, so the
+// strictness guards walk it once, from the one file both schemas share definitions with.
+func addFragmentComponent(defs map[string]any) error {
+	comp, ok := defs["component"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema has no component definition")
+	}
+	compProps, ok := comp["properties"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("component has no properties")
+	}
+	fragComp := make(map[string]any, len(comp))
+	for k, v := range comp {
+		fragComp[k] = v
+	}
+	fragProps := make(map[string]any, len(compProps))
+	for k, v := range compProps {
+		if k != "controls" && k != "controllers" {
+			fragProps[k] = v
+		}
+	}
+	if err := addFragmentImport(defs, fragProps); err != nil {
+		return err
+	}
+	fragComp["properties"] = fragProps
+	defs["fragmentComponent"] = fragComp
+	return nil
+}
+
+// addFragmentImport writes a copy of the import definition without `converter`, and without the
+// draugr-converter format that needs one, and points a fragment component's imports at it. The
+// loader refuses a converter from a fragment: a converter's properties are granted by the reviewed
+// descriptor, and a fragment may come from another team.
+func addFragmentImport(defs, fragProps map[string]any) error {
+	imp, ok := defs["import"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema has no import definition")
+	}
+	impProps, ok := imp["properties"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("import has no properties")
+	}
+	fragImp := make(map[string]any, len(imp))
+	for k, v := range imp {
+		fragImp[k] = v
+	}
+	props := make(map[string]any, len(impProps))
+	for k, v := range impProps {
+		if k != "converter" {
+			props[k] = v
+		}
+	}
+	format, ok := impProps["format"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("import has no format")
+	}
+	fragFormat := make(map[string]any, len(format))
+	for k, v := range format {
+		fragFormat[k] = v
+	}
+	values, _ := format["anyOf"].([]any)
+	var kept []any
+	for _, v := range values {
+		if c, _ := v.(map[string]any); c["const"] != saga.ImportFormatConverter {
+			kept = append(kept, v)
+		}
+	}
+	fragFormat["anyOf"] = kept
+	props["format"] = fragFormat
+	fragImp["properties"] = props
+	fragImp["allOf"] = importRules(false)
+	defs["fragmentImport"] = fragImp
+
+	list, ok := fragProps["imports"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("component has no imports property")
+	}
+	fragList := make(map[string]any, len(list))
+	for k, v := range list {
+		fragList[k] = v
+	}
+	fragList["items"] = map[string]any{"$ref": "#/$defs/fragmentImport"}
+	fragProps["imports"] = fragList
+	return nil
+}
+
+// importFormatControlDocs say which of a file's results each control an import of it may name reads,
+// by format and control.
+var importFormatControlDocs = map[string]string{
+	saga.ImportFormatCheckmarxOneJSON + " sast":        "The file's SAST results, Checkmarx's static analysis of the code.",
+	saga.ImportFormatCheckmarxOneJSON + " sca":         "The file's SCA results, Checkmarx's scan of the dependencies.",
+	saga.ImportFormatCheckmarxOneJSON + " iac":         "The file's KICS results, Checkmarx's scan of infrastructure as code.",
+	saga.ImportFormatMendJSON + " sca":                 "The file's vulnerable libraries, the only results Mend's dependency scan writes.",
+	saga.ImportFormatTwistcliJSON + " images":          "The vulnerable packages twistcli's image scan found in the image.",
+	saga.ImportFormatAquaJSON + " images":              "The vulnerable packages Aqua's image scan found in the image.",
+	saga.ImportFormatSemgrepJSON + " sast":             "The file's code results, Semgrep Code's matches in the source.",
+	saga.ImportFormatSemgrepJSON + " sca":              "The file's Supply Chain results, the vulnerable dependencies Semgrep found in lockfiles.",
+	saga.ImportFormatSnykJSON + " sca":                 "The vulnerable packages Snyk's open-source test found in each project's manifest.",
+	saga.ImportFormatTrivyJSON + " sca":                "A filesystem scan's vulnerable dependencies, from trivy fs --format json.",
+	saga.ImportFormatTrivyJSON + " images":             "An image scan's vulnerable packages, from trivy image --format json.",
+	saga.ImportFormatGovulncheckJSON + " sca":          "The file's vulnerable Go modules, the only results govulncheck writes.",
+	saga.ImportFormatGrypeJSON + " sca":                "The file's matches, the dependencies a Grype directory scan found vulnerable.",
+	saga.ImportFormatOSVScannerJSON + " sca":           "The file's vulnerable packages, from the lockfiles and SBOMs OSV-Scanner read.",
+	saga.ImportFormatVeracodePipelineJSON + " sast":    "The file's flaws, Veracode's static analysis of the built application.",
+	saga.ImportFormatGitLabSAST + " sast":              "The file's vulnerabilities, the only results a GitLab SAST report holds.",
+	saga.ImportFormatGitLabDependencyScanning + " sca": "The file's vulnerable packages, the only results a GitLab dependency scanning report holds.",
+	saga.ImportFormatJFrogSimpleJSON + " sca":          "The file's dependency vulnerabilities, Xray's scan of the dependencies.",
+	saga.ImportFormatJFrogSimpleJSON + " sast":         "The file's SAST findings, JFrog's static analysis of the code.",
+	saga.ImportFormatJFrogSimpleJSON + " secrets":      "The file's secrets findings, JFrog's scan for credentials in the code.",
+	saga.ImportFormatJFrogSimpleJSON + " iac":          "The file's IaC findings, JFrog's scan of infrastructure as code.",
+}
+
+// importRules are the rules across an import's keys that pkg/saga's validateImports enforces, so an
+// editor refuses the import `draugr validate` would. converter is false for a fragment's import,
+// which has no converter key and no draugr-converter format, so the rules about them are left out.
+//
+// An import with no format is read as SARIF, so a rule naming a format holds only where format is
+// written: an `if` on format's const alone would also match an import that leaves it out.
+func importRules(converter bool) []any {
+	fileOnly := map[string]any{"format": false, "severity": false, "commit": false}
+	if converter {
+		fileOnly["converter"] = false
+	}
+	format := func(f any) map[string]any {
+		return map[string]any{
+			"properties": map[string]any{"format": f},
+			"required":   []any{"format"},
+		}
+	}
+	rules := []any{
+		// A source reads alerts rather than a file, and a file reads no service's token, repository or
+		// project.
+		map[string]any{
+			"if":   map[string]any{"required": []any{"source"}},
+			"then": map[string]any{"properties": fileOnly},
+			"else": map[string]any{"properties": map[string]any{"tokenEnv": false, "repository": false, "project": false}},
+		},
+		// SonarQube names a project by its own key, which only that source reads, and its security issues
+		// are code findings.
+		map[string]any{
+			"if": map[string]any{"properties": map[string]any{"source": map[string]any{"const": saga.ImportSourceSonarQube}},
+				"required": []any{"source"}},
+			"then": map[string]any{"required": []any{"project"},
+				"properties": map[string]any{"control": map[string]any{"anyOf": []any{map[string]any{"const": "sast",
+					"description": "SonarQube's security issues are code findings, at a file and line under a rule."}}}}},
+			"else": map[string]any{"properties": map[string]any{"project": false}},
+		},
+		// severity maps a SARIF result property.
+		map[string]any{
+			"if":   format(map[string]any{"not": map[string]any{"const": saga.ImportFormatSARIF}}),
+			"then": map[string]any{"properties": map[string]any{"severity": false}},
+		},
+		// OSV-Scanner leaves what its configuration ignores out of the file.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatOSVScannerJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// Pipeline Scan's file records no suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatVeracodePipelineJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// Neither of GitLab's reports records a suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatGitLabSAST}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatGitLabDependencyScanning}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// JFrog's simple-json records no suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatJFrogSimpleJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// Mend's dependency JSON records no suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatMendJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// twistcli's JSON records no suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatTwistcliJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// Aqua's scanner JSON records no suppression.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatAquaJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+		// Semgrep leaves what a nosemgrep comment suppressed out of its JSON.
+		map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatSemgrepJSON}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}},
+		},
+	}
+	// A file holding several tools' results, or one control's only, is read into the controls it has
+	// results for.
+	for _, f := range slices.Sorted(maps.Keys(saga.ImportFormatControls)) {
+		controls := make([]any, 0, len(saga.ImportFormatControls[f]))
+		for _, c := range saga.ImportFormatControls[f] {
+			variant := map[string]any{"const": c}
+			// A pair with no sentence is left without one, which TestEveryClosedVocabularyExplainsItsValues
+			// reports.
+			if doc := importFormatControlDocs[f+" "+c]; doc != "" {
+				variant["description"] = doc
+			}
+			controls = append(controls, variant)
+		}
+		rules = append(rules, map[string]any{
+			"if":   format(map[string]any{"const": f}),
+			"then": map[string]any{"properties": map[string]any{"control": map[string]any{"anyOf": controls}}},
+		})
+	}
+	if converter {
+		// A converter's file needs the converter that wrote it and records no suppressions, and no
+		// other format reads a converter.
+		rules = append(rules, map[string]any{
+			"if":   format(map[string]any{"const": saga.ImportFormatConverter}),
+			"then": map[string]any{"properties": map[string]any{"suppressions": false}, "required": []any{"converter"}},
+			"else": map[string]any{"properties": map[string]any{"converter": false}},
+		})
+	}
+	return rules
+}
+
+// pointAtFragmentComponents makes a fragment's `components` list hold fragmentComponent entries.
+func pointAtFragmentComponents(props map[string]any) error {
+	list, ok := props["components"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema has no components property")
+	}
+	fragList := make(map[string]any, len(list))
+	for k, v := range list {
+		fragList[k] = v
+	}
+	fragList["items"] = map[string]any{"$ref": "#/$defs/fragmentComponent"}
+	props["components"] = fragList
+	return nil
 }

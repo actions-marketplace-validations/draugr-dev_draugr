@@ -2,12 +2,17 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/pkg/engine"
+	"github.com/draugr-dev/draugr/pkg/plugin"
+	"github.com/draugr-dev/draugr/pkg/report"
+	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
@@ -44,8 +49,8 @@ func decisionsReport() sarif.Report {
 			{RuleID: "CVE-2023-0001", Tool: "trivy-fs", Level: sarif.LevelWarning, Component: "api",
 				Location: sarif.Location{URI: "api/pom.xml"},
 				Suppression: &sarif.Suppression{
-					Kind: "external", Justification: "test scope only", AcceptedBy: "sec@example.com",
-					Expires: "2026-12-31", Origin: "saga", Source: "fragments/api.saga.yaml",
+					Kind: "external", Justification: "test scope only",
+					Expires: "2026-12-31", Origin: "saga", Source: "fragments/api.saga.yaml", Line: 7,
 				}},
 			{RuleID: "CVE-2023-0002", Tool: "trivy-fs", Level: sarif.LevelError, Component: "worker",
 				Package: &sarif.Package{Name: "openssl", Version: "3.0.1"},
@@ -59,10 +64,10 @@ func decisionsReport() sarif.Report {
 	}
 }
 
-// The decision travels with the finding it took out of the ranking, and never as work: who
-// accepted it, why, until when, and whether the analysis was this project's or a supplier's.
+// The decision travels with the finding it took out of the ranking, and never as work: why, until
+// when, where it is written, and whether the analysis was this project's or a supplier's.
 func TestSummarizeReturnsEachAcceptedFindingWithItsDecision(t *testing.T) {
-	out := summarize(decisionsReport(), "", 20)
+	out := summarized(decisionsReport(), "", 20)
 
 	for _, f := range out.Findings {
 		if strings.HasPrefix(f.RuleID, "CVE-2023-") {
@@ -74,13 +79,13 @@ func TestSummarizeReturnsEachAcceptedFindingWithItsDecision(t *testing.T) {
 	}
 	// Most severe first: the error-level VEX claim before the warning-level descriptor rule.
 	want := []Accepted{
-		{RuleID: "CVE-2023-0002", Severity: "high", Component: "worker", Package: "openssl",
+		{RuleID: "CVE-2023-0002", Severity: "high", RankedSeverity: "high", Component: "worker", Package: "openssl",
 			Version: "3.0.1", Justification: "vulnerable_code_not_in_execute_path", Origin: "vex",
 			Author: "Example Inc", Asserted: "2026-06-01", Source: "vex/worker.openvex.json",
 			VEXStatus: "not_affected", VEXJustification: "vulnerable_code_not_in_execute_path"},
-		{RuleID: "CVE-2023-0001", Severity: "medium", Component: "api", Location: "api/pom.xml",
-			Justification: "test scope only", AcceptedBy: "sec@example.com", Expires: "2026-12-31",
-			Origin: "saga", Source: "fragments/api.saga.yaml"},
+		{RuleID: "CVE-2023-0001", Severity: "medium", RankedSeverity: "medium", Component: "api", Location: "api/pom.xml",
+			Justification: "test scope only", Expires: "2026-12-31",
+			Origin: "saga", Source: "fragments/api.saga.yaml", Line: 7},
 	}
 	if !reflect.DeepEqual(out.Accepted, want) {
 		t.Errorf("accepted =\n %+v\nwant\n %+v", out.Accepted, want)
@@ -90,15 +95,92 @@ func TestSummarizeReturnsEachAcceptedFindingWithItsDecision(t *testing.T) {
 // The list is capped like the findings, and the count stays whole, so a truncated list reads as
 // truncated rather than as everything that was decided.
 func TestAcceptedIsCappedAndTheCountIsNot(t *testing.T) {
-	out := summarize(decisionsReport(), "", 1)
+	out := summarized(decisionsReport(), "", 1)
 	if out.Suppressed != 2 || len(out.Accepted) != 1 || out.Accepted[0].RuleID != "CVE-2023-0002" {
 		t.Errorf("suppressed=%d accepted=%+v, want 2 counted and the most severe returned",
 			out.Suppressed, out.Accepted)
 	}
 }
 
+// An assistant handed accepted and report.json together, or a client reading both, finds each
+// value of a decision under the key report.json gives it. A second key for one value is a second
+// thing to explain, and the two drift apart unnoticed.
+func TestAcceptedNamesEachValueAsReportJSONDoes(t *testing.T) {
+	run := engine.Result{Controls: map[string]plugin.ControlResult{
+		"sca": {Report: sarif.Report{Results: []sarif.Result{
+			{RuleID: "CVE-2023-0001", Tool: "trivy-fs", Priority: "P2", Level: sarif.LevelWarning,
+				Component: "api", Location: sarif.Location{URI: "api/pom.xml"},
+				Suppression: &sarif.Suppression{
+					Kind: "external", Justification: "test scope only",
+					Expires: "2026-12-31", Origin: sarif.OriginSaga, Source: "fragments/api.saga.yaml", Line: 7,
+				}},
+			{RuleID: "CVE-2023-0002", Tool: "trivy-fs", Priority: "P1", Level: sarif.LevelError,
+				Component: "worker", Package: &sarif.Package{Name: "openssl", Version: "3.0.1"},
+				Suppression: &sarif.Suppression{
+					Kind: "external", Justification: "vulnerable_code_not_in_execute_path", Origin: "vex",
+					Author: "Example Inc", Asserted: "2026-06-01", Source: "vex/worker.openvex.json",
+					StatementID: "stmt-1", Digest: "sha256:0123",
+				}},
+		}}},
+	}}
+
+	doc, err := report.Build(saga.ReportConfig{Format: "json"}, report.Data{Run: run, MinPriority: "P4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded struct {
+		Findings []struct {
+			RuleID     string         `json:"ruleId"`
+			Suppressed map[string]any `json:"suppressed"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(doc.Bytes, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	notes := map[string]map[string]any{}
+	for _, f := range recorded.Findings {
+		if f.Suppressed != nil {
+			notes[f.RuleID] = f.Suppressed
+		}
+	}
+
+	_, out, err := SummarizeReportTool(context.Background(), nil, SummarizeInput{Path: writeRunSARIF(t, run)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Accepted) != len(notes) || len(notes) != 2 {
+		t.Fatalf("accepted lists %d decisions and report.json %d, want 2 in each", len(out.Accepted), len(notes))
+	}
+	for _, a := range out.Accepted {
+		note, ok := notes[a.RuleID]
+		if !ok {
+			t.Errorf("accepted lists %s and report.json has no suppressed note for it", a.RuleID)
+			continue
+		}
+		raw, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		for key, value := range note {
+			for other, v := range got {
+				if v == value && other != key {
+					t.Errorf("%s: report.json names %v %q, and accepted names it %q", a.RuleID, value, key, other)
+				}
+			}
+		}
+		if a.RuleID == "CVE-2023-0001" && (got["source"] != note["source"] || got["line"] != note["line"]) {
+			t.Errorf("accepted names the rule at %v:%v and report.json at %v:%v",
+				got["source"], got["line"], note["source"], note["line"])
+		}
+	}
+}
+
 func TestFindingsCarryReachabilityAndEscalation(t *testing.T) {
-	out := summarize(decisionsReport(), "", 20)
+	out := summarized(decisionsReport(), "", 20)
 	byRule := map[string]Finding{}
 	for _, f := range out.Findings {
 		byRule[f.RuleID] = f
@@ -126,8 +208,9 @@ func TestFindingsCarryReachabilityAndEscalation(t *testing.T) {
 // Two scanners reporting one flaw is one finding, as the gate counts it, and the second scanner is
 // named on it rather than dropped.
 func TestACorrelatedCopyIsCountedOnceAndNamed(t *testing.T) {
-	out := summarize(decisionsReport(), "", 20)
-	if out.Total != 2 || out.Counts.High != 1 {
+	out := summarized(decisionsReport(), "", 20)
+	// Under critical, the severity KEV raised log4j to, which is the one the report counts it at.
+	if out.Total != 2 || out.Counts.Critical != 1 {
 		t.Errorf("total=%d counts=%+v, want the grype copy counted under trivy-fs", out.Total, out.Counts)
 	}
 	for _, f := range out.Findings {
@@ -168,43 +251,22 @@ func TestSummarizeReportReadsFeedStalenessFromTheFile(t *testing.T) {
 }
 
 func TestNoFeedsMeansNoneWereConsulted(t *testing.T) {
-	out := summarize(sarif.Report{Results: []sarif.Result{{RuleID: "r", Level: sarif.LevelError}}}, "", 0)
+	out := summarized(sarif.Report{Results: []sarif.Result{{RuleID: "r", Level: sarif.LevelError}}}, "", 0)
 	if out.Feeds != nil {
 		t.Errorf("feeds = %+v, want none for a scan that loaded no exploitability data", out.Feeds)
 	}
 }
 
-func TestNextNamesTheFirstFindingAndWhatToDo(t *testing.T) {
-	finding := func(p *sarif.Package, mod func(*sarif.Result)) sarif.Report {
-		r := sarif.Result{RuleID: "R-1", Level: sarif.LevelError, Package: p,
-			Location: sarif.Location{URI: "go.mod", StartLine: 3}}
-		if mod != nil {
-			mod(&r)
-		}
-		return sarif.Report{Results: []sarif.Result{r}}
+// A lookup that failed comes back from summarize_report with why and how many packages it was asked
+// about, so a model reading the feeds can tell it from one that answered.
+func TestAFailedLookupIsInTheFeeds(t *testing.T) {
+	rep := sarif.Report{
+		Consulted: []sarif.Consulted{{Signal: "dependency-health", Entries: 1, Failed: "deps.dev: 503", Asked: 3}},
+		Results:   []sarif.Result{{RuleID: "r", Level: sarif.LevelError}},
 	}
-	for name, tc := range map[string]struct {
-		rep  sarif.Report
-		min  string
-		want string
-	}{
-		"upgrade": {rep: finding(&sarif.Package{Name: "x/net", FixedVersion: "0.23.0"}, nil),
-			want: "Start with R-1 in go.mod:3: upgrade x/net to 0.23.0. Then scan again to confirm it is gone."},
-		"upstream": {rep: finding(nil, func(r *sarif.Result) { r.OSEndOfLife = true }),
-			want: "Start with R-1 in go.mod:3: move to a supported operating system release, which fixes every finding in that layer. Then scan again to confirm it is gone."},
-		"external": {rep: finding(nil, func(r *sarif.Result) { r.ProviderOperated = true }),
-			want: "Start with R-1 in go.mod:3: report it to whoever operates the surface; nothing in this project changes it. Then scan again to confirm it is gone."},
-		"none": {rep: finding(nil, nil),
-			want: "Start with R-1 in go.mod:3: no fix is published; remove the dependency or record an acceptance with an expiry. Then scan again to confirm it is gone."},
-		"filtered": {rep: finding(nil, func(r *sarif.Result) { r.Priority = "P4" }), min: "p1",
-			want: "Nothing at or above P1. Lower minPriority to see the 1 below it."},
-		"clean": {rep: sarif.Report{},
-			want: "Nothing to fix in the controls that ran."},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := summarize(tc.rep, tc.min, 0).Next; got != tc.want {
-				t.Errorf("next =\n %s\nwant\n %s", got, tc.want)
-			}
-		})
+	out := summarized(rep, "", 0)
+	want := []Feed{{Signal: "dependency-health", Entries: 1, Failed: "deps.dev: 503", Asked: 3}}
+	if len(out.Feeds) != 1 || out.Feeds[0] != want[0] {
+		t.Errorf("feeds = %+v, want %+v", out.Feeds, want)
 	}
 }

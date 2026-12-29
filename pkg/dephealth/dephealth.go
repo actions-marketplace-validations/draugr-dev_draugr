@@ -31,7 +31,6 @@ package dephealth
 
 import (
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/draugr-dev/draugr/pkg/sarif"
@@ -44,6 +43,12 @@ const (
 	SignalMalicious = "malicious"
 	// SignalDeprecated is a version its own publisher has marked as no longer supported.
 	SignalDeprecated = "deprecated"
+	// DatasetName names dependency health in a run's consulted datasets. One entry for both
+	// signals, because one lookup answers both.
+	DatasetName = "dependency-health"
+	// Disclosure is what the lookup sends off the machine, worded as a scanner's disclosure effect
+	// is, so a run that asked lists it among its effects beside what its scanners sent.
+	Disclosure = "the name and version of every package the run found, to deps.dev"
 )
 
 // Finding types, as the upstream data names them.
@@ -118,7 +123,7 @@ func (s *Source) Consulted() []sarif.Consulted {
 		return nil
 	}
 	return []sarif.Consulted{{
-		Signal: "dependency-health", AsOf: s.asOf, Entries: len(s.byPurl),
+		Signal: DatasetName, AsOf: s.asOf, Entries: len(s.byPurl),
 	}}
 }
 
@@ -179,16 +184,14 @@ func (s *Source) Enrich(base sarif.Severity, purl string) sarif.Severity {
 // deprecatedDetail is the sentence a reader meets beside a band.
 //
 // The publisher's own words where there are any, because "deprecated" is a status and "use the
-// google.golang.org/protobuf module instead" is an instruction. Trimmed to one line: some reasons
-// are a paragraph, and a report is not where a paragraph belongs.
+// google.golang.org/protobuf module instead" is an instruction. Kept whole, with its whitespace
+// folded to single spaces: report.json and the SARIF are the only record of what the publisher
+// said, a reason cut short often ends inside the address it was pointing to, and a surface with
+// one line to spare shortens it where it draws it.
 func deprecatedDetail(reason string) string {
 	reason = strings.Join(strings.Fields(reason), " ")
 	if reason == "" {
 		return "deprecated by its publisher"
-	}
-	const most = 120
-	if len(reason) > most {
-		reason = strings.TrimSpace(reason[:most]) + "…"
 	}
 	return "deprecated by its publisher: " + reason
 }
@@ -202,56 +205,6 @@ func normalize(purl string) string {
 		purl = purl[:i]
 	}
 	return strings.TrimSpace(purl)
-}
-
-// Newer reports whether candidate is a later version than current, and whether that could be
-// decided at all.
-//
-// Deliberately narrow. It compares dotted numeric segments, with an optional leading "v" and any
-// pre-release suffix ignored, which covers the ecosystems this data indexes. Anything it cannot
-// read confidently returns ok=false, and a caller that cannot tell must say nothing rather than
-// guess: the cost of a wrong "upgrade to" is somebody downgrading a working dependency.
-func Newer(current, candidate string) (newer, ok bool) {
-	a, aok := numeric(current)
-	b, bok := numeric(candidate)
-	if !aok || !bok {
-		return false, false
-	}
-	for i := 0; i < len(a) || i < len(b); i++ {
-		x, y := 0, 0
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			return y > x, true
-		}
-	}
-	return false, true // identical
-}
-
-// numeric splits a version into its leading run of dotted integers.
-func numeric(v string) ([]int, bool) {
-	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "v")
-	// A pre-release or build suffix ends the part that can be compared as numbers.
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		v = v[:i]
-	}
-	if v == "" {
-		return nil, false
-	}
-	var out []int
-	for _, part := range strings.Split(v, ".") {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, false
-		}
-		out = append(out, n)
-	}
-	return out, true
 }
 
 // Purls returns the package identities this source holds, sorted, so two runs over the same inputs

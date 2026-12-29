@@ -70,6 +70,22 @@ func TestChooseTakesBothForms(t *testing.T) {
 	}
 }
 
+func TestAndJoinsLikeASentence(t *testing.T) {
+	for _, c := range []struct {
+		names []string
+		want  string
+	}{
+		{nil, ""},
+		{[]string{"a"}, "a"},
+		{[]string{"a", "b"}, "a and b"},
+		{[]string{"a", "b", "c"}, "a, b and c"},
+	} {
+		if got := And(c.names); got != c.want {
+			t.Errorf("And(%q) = %q, want %q", c.names, got, c.want)
+		}
+	}
+}
+
 // TestThereIsOneRuleForPlurals holds the repository to this package.
 //
 // Every renderer that needed a plural used to write its own, and the ones nobody reread drifted:
@@ -116,6 +132,14 @@ func TestThereIsOneRuleForPlurals(t *testing.T) {
 		}
 		if !strings.HasSuffix(path, "_test.go") && inline.Match(body) {
 			t.Errorf("%s pluralizes with %%ss: use english.Count, english.Noun or english.Choose", path)
+		}
+	}
+}
+
+func TestWordSpellsOutWhatProseSpellsOut(t *testing.T) {
+	for n, want := range map[int]string{0: "zero", 1: "one", 7: "seven", 12: "twelve", 13: "13", -1: "-1"} {
+		if got := Word(n); got != want {
+			t.Errorf("Word(%d) = %q, want %q", n, got, want)
 		}
 	}
 }

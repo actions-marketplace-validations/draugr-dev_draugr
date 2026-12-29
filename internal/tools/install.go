@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/draugr-dev/draugr/internal/draugrhome"
 )
 
 // Provisioning downloads pinned, checksum-verified scanner binaries into a Draugr-managed
@@ -39,7 +44,7 @@ import (
 // Bumping it means regenerating the pins:
 //
 //	python3 internal/tools/pythonpins/generate.py semgrep <version>
-const semgrepVersion = "1.177.0"
+const semgrepVersion = "1.190.0"
 
 // Download/extract size caps guard against a malicious or corrupt server (decompression
 // bombs, endless bodies). Scanner archives are tens of MB; 512 MiB is comfortably above that.
@@ -114,69 +119,69 @@ type InstallSpec struct {
 var installable = map[string]InstallSpec{
 	"trivy": {
 		Binary:  "trivy",
-		Version: "0.74.0",
+		Version: "0.77.0",
 		// Trivy signs its checksums file with keyless cosign (new Sigstore bundle format).
 		Cosign: &CosignSpec{
-			ChecksumsURL:         "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_checksums.txt",
+			ChecksumsURL:         "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt",
 			ChecksumsURLTemplate: "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_checksums.txt",
-			BundleURL:            "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_checksums.txt.sigstore.json",
+			BundleURL:            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt.sigstore.json",
 			BundleURLTemplate:    "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_checksums.txt.sigstore.json",
 			IdentityRegexp:       `^https://github\.com/aquasecurity/trivy/\.github/workflows/.*@refs/tags/v.*$`,
 			OIDCIssuer:           "https://token.actions.githubusercontent.com",
 		},
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz",
+				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_Linux-64bit.tar.gz",
-				SHA256:          "2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a",
+				SHA256:          "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6",
 				BinaryInArchive: "trivy",
 			},
 			"linux/arm64": {
-				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-ARM64.tar.gz",
+				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-ARM64.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_Linux-ARM64.tar.gz",
-				SHA256:          "b94ce1976bbf3c15b514b605ee88be7c6d94a29be2302847ff01cb794d47aad5",
+				SHA256:          "fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595",
 				BinaryInArchive: "trivy",
 			},
 			"darwin/amd64": {
-				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_macOS-64bit.tar.gz",
+				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_macOS-64bit.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_macOS-64bit.tar.gz",
-				SHA256:          "472816f6888dda689d075c30254d4210b4d1035acf365aa72332f584c2f60485",
+				SHA256:          "80418b41b3371b2013a28d438f6051e0d430ba6619a71efb4bcb423b367fdfd7",
 				BinaryInArchive: "trivy",
 			},
 			"darwin/arm64": {
-				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_macOS-ARM64.tar.gz",
+				URL:             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_macOS-ARM64.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_macOS-ARM64.tar.gz",
-				SHA256:          "1caada5e0e2091909357c7525d3aa76f4b660b13821bc143b190c7483e31cc11",
+				SHA256:          "83a0ed9b360e31c07b9bdfed3dadea01136f83fbe3b7f6f57112b2aa033783c5",
 				BinaryInArchive: "trivy",
 			},
 		},
 	},
 	"cosign": {
 		Binary:  "cosign",
-		Version: "3.1.3",
+		Version: "3.1.7",
 		// cosign ships bare release binaries (no archive), so BinaryInArchive is empty. It is the tool
 		// Draugr uses to verify other tools, so it is pinned by SHA-256 (the mandatory floor), using
 		// cosign to verify itself would be circular.
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-linux-amd64",
+				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64",
 				URLTemplate: "https://github.com/sigstore/cosign/releases/download/v{version}/cosign-linux-amd64",
-				SHA256:      "4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71",
+				SHA256:      "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
 			},
 			"linux/arm64": {
-				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-linux-arm64",
+				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-arm64",
 				URLTemplate: "https://github.com/sigstore/cosign/releases/download/v{version}/cosign-linux-arm64",
-				SHA256:      "c5d324e091826b0d7a78eb16fef316450b4eb9aaec045611c08ba06f5e73220a",
+				SHA256:      "c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977",
 			},
 			"darwin/amd64": {
-				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-darwin-amd64",
+				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-darwin-amd64",
 				URLTemplate: "https://github.com/sigstore/cosign/releases/download/v{version}/cosign-darwin-amd64",
-				SHA256:      "2347488e5d5b25336644024dfeca5601b190e91197a71a917bda44744aff106c",
+				SHA256:      "95e7b4de8ede9874d7e3550e80ba792341490fa6ad33b8dd704dec9fa86943b6",
 			},
 			"darwin/arm64": {
-				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-darwin-arm64",
+				URL:         "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-darwin-arm64",
 				URLTemplate: "https://github.com/sigstore/cosign/releases/download/v{version}/cosign-darwin-arm64",
-				SHA256:      "5cf948c2f4dfe59687bdd0b8523709067383e03982cc543475c8a7dc70e92a76",
+				SHA256:      "b631fe3891235e5359c0564b789b958862b36cb16ef476954caac7e57c150522",
 			},
 		},
 	},
@@ -225,20 +230,20 @@ var installable = map[string]InstallSpec{
 	// SHA-256 only: kube-bench publishes a checksums file and no signature over it.
 	"kube-bench": {
 		Binary:  "kube-bench",
-		Version: "0.16.0",
+		Version: "0.17.0",
 		DataDir: "kube-bench",
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:             "https://github.com/aquasecurity/kube-bench/releases/download/v0.16.0/kube-bench_0.16.0_linux_amd64.tar.gz",
+				URL:             "https://github.com/aquasecurity/kube-bench/releases/download/v0.17.0/kube-bench_0.17.0_linux_amd64.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/kube-bench/releases/download/v{version}/kube-bench_{version}_linux_amd64.tar.gz",
-				SHA256:          "82dbc7e598740dc9344d41f8ad0b8210d57c4c00bdb2c5f1d8a69a2b98baddcf",
+				SHA256:          "6cdba6e4a191beca209270b4ff8d4f49405a865532b648f29c3b97ab110567ff",
 				BinaryInArchive: "kube-bench",
 				DataInArchive:   "cfg/",
 			},
 			"linux/arm64": {
-				URL:             "https://github.com/aquasecurity/kube-bench/releases/download/v0.16.0/kube-bench_0.16.0_linux_arm64.tar.gz",
+				URL:             "https://github.com/aquasecurity/kube-bench/releases/download/v0.17.0/kube-bench_0.17.0_linux_arm64.tar.gz",
 				URLTemplate:     "https://github.com/aquasecurity/kube-bench/releases/download/v{version}/kube-bench_{version}_linux_arm64.tar.gz",
-				SHA256:          "64500561f5fcaa3f86fe951ed26bbfc28f7bbf3d2eac13843abfd2924955d10b",
+				SHA256:          "e711180a24be81e69dc6f18ca3f8ebeac2614b78696ffe26887d923b66a232c0",
 				BinaryInArchive: "kube-bench",
 				DataInArchive:   "cfg/",
 			},
@@ -247,32 +252,32 @@ var installable = map[string]InstallSpec{
 
 	"gosec": {
 		Binary:  "gosec",
-		Version: "2.29.0",
+		Version: "2.31.0",
 		// gosec signs with a key-based (not keyless) cosign bundle, which the identity-based
 		// CosignSpec doesn't cover, SHA-256 pin only for now.
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:             "https://github.com/securego/gosec/releases/download/v2.29.0/gosec_2.29.0_linux_amd64.tar.gz",
+				URL:             "https://github.com/securego/gosec/releases/download/v2.31.0/gosec_2.31.0_linux_amd64.tar.gz",
 				URLTemplate:     "https://github.com/securego/gosec/releases/download/v{version}/gosec_{version}_linux_amd64.tar.gz",
-				SHA256:          "6431b119741c1f4a50fdfcf94e782e16b9e642afc8c7fa9b5d39d48bf3003095",
+				SHA256:          "2b7a0a078ae4a524459181d8eec8fb993a171c6038ffc9c0b3e8d2223f0e5cf0",
 				BinaryInArchive: "gosec",
 			},
 			"linux/arm64": {
-				URL:             "https://github.com/securego/gosec/releases/download/v2.29.0/gosec_2.29.0_linux_arm64.tar.gz",
+				URL:             "https://github.com/securego/gosec/releases/download/v2.31.0/gosec_2.31.0_linux_arm64.tar.gz",
 				URLTemplate:     "https://github.com/securego/gosec/releases/download/v{version}/gosec_{version}_linux_arm64.tar.gz",
-				SHA256:          "c71244ec8d37488fd479d0d26990968fee03ece48b305d8224ac0c1ebd66e87c",
+				SHA256:          "719f8c98eebda2107dcf1a4f8140468f59e50dee786bd2d0c919b58d7784078f",
 				BinaryInArchive: "gosec",
 			},
 			"darwin/amd64": {
-				URL:             "https://github.com/securego/gosec/releases/download/v2.29.0/gosec_2.29.0_darwin_amd64.tar.gz",
+				URL:             "https://github.com/securego/gosec/releases/download/v2.31.0/gosec_2.31.0_darwin_amd64.tar.gz",
 				URLTemplate:     "https://github.com/securego/gosec/releases/download/v{version}/gosec_{version}_darwin_amd64.tar.gz",
-				SHA256:          "a48152c3c009988f1750b6508316339c8b55076d24b1a958789e30ea2a21794c",
+				SHA256:          "648ffc2c2686776619991c4eff244188501f1a037255f6ed0fcc9d026d7ae667",
 				BinaryInArchive: "gosec",
 			},
 			"darwin/arm64": {
-				URL:             "https://github.com/securego/gosec/releases/download/v2.29.0/gosec_2.29.0_darwin_arm64.tar.gz",
+				URL:             "https://github.com/securego/gosec/releases/download/v2.31.0/gosec_2.31.0_darwin_arm64.tar.gz",
 				URLTemplate:     "https://github.com/securego/gosec/releases/download/v{version}/gosec_{version}_darwin_arm64.tar.gz",
-				SHA256:          "7ab6a92c1983b7cb9df12b3ac20fb270afa43cfa12a143c354edae3109c763e5",
+				SHA256:          "7204ae488d15f537045421cf8b89b19d3fcdb72f1b1bf7d8c566cd11e1b32a1e",
 				BinaryInArchive: "gosec",
 			},
 		},
@@ -309,7 +314,7 @@ var installable = map[string]InstallSpec{
 	},
 	"syft": {
 		Binary:  "syft",
-		Version: "1.51.1",
+		Version: "1.58.0",
 		// SHA-256 only, though Syft does sign. It publishes the older cosign cert+signature pair
 		// (checksums.txt.pem / .sig) rather than a Sigstore bundle, and CosignSpec models the bundle
 		// format, so install-time verification cannot be expressed here yet.
@@ -319,34 +324,34 @@ var installable = map[string]InstallSpec{
 		// these hashes come from a file provably signed by Syft's release workflow.
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:             "https://github.com/anchore/syft/releases/download/v1.51.1/syft_1.51.1_linux_amd64.tar.gz",
+				URL:             "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_linux_amd64.tar.gz",
-				SHA256:          "8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542e3afb9fc3",
+				SHA256:          "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8",
 				BinaryInArchive: "syft",
 			},
 			"linux/arm64": {
-				URL:             "https://github.com/anchore/syft/releases/download/v1.51.1/syft_1.51.1_linux_arm64.tar.gz",
+				URL:             "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_arm64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_linux_arm64.tar.gz",
-				SHA256:          "a7fd2b784e6664acd44719270574f6cd8c6864fc2b1700bf9099bd1cccda7d7f",
+				SHA256:          "3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2",
 				BinaryInArchive: "syft",
 			},
 			"darwin/amd64": {
-				URL:             "https://github.com/anchore/syft/releases/download/v1.51.1/syft_1.51.1_darwin_amd64.tar.gz",
+				URL:             "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_darwin_amd64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_darwin_amd64.tar.gz",
-				SHA256:          "0e186ce1d4351ec276126851ca3ff258ed070e93e73574ed64858d4fc2339867",
+				SHA256:          "2c9a9b71cc4437e3cf32a4f1ff05867cb4afc8a8f7fa93ee1dc4dcd6de632cc4",
 				BinaryInArchive: "syft",
 			},
 			"darwin/arm64": {
-				URL:             "https://github.com/anchore/syft/releases/download/v1.51.1/syft_1.51.1_darwin_arm64.tar.gz",
+				URL:             "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_darwin_arm64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_darwin_arm64.tar.gz",
-				SHA256:          "ac063af3b9874769deb7ea1e6d76841e68f9e3bb50cd654226fc977de65532c1",
+				SHA256:          "24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053",
 				BinaryInArchive: "syft",
 			},
 		},
 	},
 	"grype": {
 		Binary:  "grype",
-		Version: "0.118.0",
+		Version: "0.124.0",
 		// SHA-256 only, for the same reason as Syft above: Anchore publishes the older cosign
 		// cert+signature pair (checksums.txt.pem / .sig) rather than a Sigstore bundle, and
 		// CosignSpec models the bundle format.
@@ -361,28 +366,59 @@ var installable = map[string]InstallSpec{
 		// being updated. Do not lower it.
 		Assets: map[string]Asset{
 			"linux/amd64": {
-				URL:             "https://github.com/anchore/grype/releases/download/v0.118.0/grype_0.118.0_linux_amd64.tar.gz",
+				URL:             "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_amd64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_linux_amd64.tar.gz",
-				SHA256:          "1d444c5e7360471815f7158f71935fcecc68a3c417d85c7344f770854300bba2",
+				SHA256:          "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe",
 				BinaryInArchive: "grype",
 			},
 			"linux/arm64": {
-				URL:             "https://github.com/anchore/grype/releases/download/v0.118.0/grype_0.118.0_linux_arm64.tar.gz",
+				URL:             "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_arm64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_linux_arm64.tar.gz",
-				SHA256:          "32aceeb8ee837244775fcb522372c8b3a47914986385f3148f4ee2c930482a84",
+				SHA256:          "aa47fcf12b17facbb55c7d620ce2eb819e2bc4a2fd3f1b5a67c416532cb5f145",
 				BinaryInArchive: "grype",
 			},
 			"darwin/amd64": {
-				URL:             "https://github.com/anchore/grype/releases/download/v0.118.0/grype_0.118.0_darwin_amd64.tar.gz",
+				URL:             "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_darwin_amd64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_darwin_amd64.tar.gz",
-				SHA256:          "cfeecf3462321c37ec4bd37dcd8a7f6630cc6c0c9997a07ff34002c5d7ef9bb3",
+				SHA256:          "99d9e657523dd7299c7ec382ce1ee42749bbd8a1dce9f04dc4fcd4d35b83422e",
 				BinaryInArchive: "grype",
 			},
 			"darwin/arm64": {
-				URL:             "https://github.com/anchore/grype/releases/download/v0.118.0/grype_0.118.0_darwin_arm64.tar.gz",
+				URL:             "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_darwin_arm64.tar.gz",
 				URLTemplate:     "https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_darwin_arm64.tar.gz",
-				SHA256:          "938f050bb5076c8aa761867b39843abad2414dfe4cc82b7d36886e634f49c640",
+				SHA256:          "0b7a3ebc5060c8b5d45c3f888c8d51c7d07b722326618c4bd3b1cfcffc5ed2e8",
 				BinaryInArchive: "grype",
+			},
+		},
+	},
+	// OSV-Scanner ships bare release binaries, a SHA256SUMS file listing them and SLSA provenance
+	// (multiple.intoto.jsonl), and signs nothing cosign can check, so it is pinned by SHA-256. Each
+	// value below is the hash of the downloaded bytes, and each matched osv-scanner_SHA256SUMS of the
+	// same release. The checksums file is what checks a version other than the pinned one.
+	"osv-scanner": {
+		Binary:               "osv-scanner",
+		Version:              "2.8.1",
+		ChecksumsURLTemplate: "https://github.com/google/osv-scanner/releases/download/v{version}/osv-scanner_SHA256SUMS",
+		Assets: map[string]Asset{
+			"linux/amd64": {
+				URL:         "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64",
+				URLTemplate: "https://github.com/google/osv-scanner/releases/download/v{version}/osv-scanner_linux_amd64",
+				SHA256:      "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f",
+			},
+			"linux/arm64": {
+				URL:         "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_arm64",
+				URLTemplate: "https://github.com/google/osv-scanner/releases/download/v{version}/osv-scanner_linux_arm64",
+				SHA256:      "883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc",
+			},
+			"darwin/amd64": {
+				URL:         "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_darwin_amd64",
+				URLTemplate: "https://github.com/google/osv-scanner/releases/download/v{version}/osv-scanner_darwin_amd64",
+				SHA256:      "a4c9f489224ef5e0696fb7bb4d85bacdf24b668107af0c072f91298d68662c45",
+			},
+			"darwin/arm64": {
+				URL:         "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_darwin_arm64",
+				URLTemplate: "https://github.com/google/osv-scanner/releases/download/v{version}/osv-scanner_darwin_arm64",
+				SHA256:      "93c32a5854767fe0d99a5065ee082d9d9f62a20499b3dae2d0d7d21e62d84fe5",
 			},
 		},
 	},
@@ -420,20 +456,63 @@ var installable = map[string]InstallSpec{
 	},
 }
 
+// The checks an install can make, named as the plan's Verify column names them. One vocabulary
+// for the plan and the result, so the line printed after an install says the same thing the plan
+// said before it, or says why it differs.
+const (
+	// CheckPinned is a release archive matched against a SHA-256 recorded in this build.
+	CheckPinned = "sha256"
+	// CheckPinnedSigned is CheckPinned and the upstream's cosign signature over its checksums.
+	CheckPinnedSigned = "sha256 + cosign"
+	// CheckSigned is another version, listed in checksums the upstream signed with cosign.
+	CheckSigned = "upstream cosign"
+	// CheckChecksum is another version, listed in an unsigned checksums file the upstream publishes.
+	CheckChecksum = "upstream sha256"
+	// CheckPyPI is every artifact of a Python package and its dependencies matched against a
+	// SHA-256 recorded in this build.
+	CheckPyPI = "sha256 (+deps)"
+	// CheckNPM is every package in an npm tree matched against a SHA-512 integrity digest in the
+	// lockfile recorded in this build.
+	CheckNPM = "sha512 (+deps)"
+	// CheckGoSumDB is a Go module and every module it builds with, verified against the Go
+	// checksum database.
+	CheckGoSumDB = "checksum db (+deps)"
+	// CheckNone is an install nothing verified.
+	CheckNone = "unverified"
+)
+
 // Installed describes a successfully provisioned tool.
 type Installed struct {
 	Name    string
 	Version string
 	Path    string
-	// SignatureVerified is true when an upstream cosign signature was verified (in addition
-	// to the always-checked SHA-256 pin).
+	// Verified is the level recorded for this install, the one a scan's attestation reports.
+	Verified Level
+	// Checked names the check the install passed, one of the Check constants. CheckNone when
+	// nothing verified it.
+	Checked string
+	// SignatureVerified is true when an upstream cosign signature was verified.
 	SignatureVerified bool
-	// ProvenanceNote summarizes the signature outcome for reporting (e.g. why it was skipped);
-	// empty when the tool has no cosign provenance configured.
+	// ProvenanceNote says why the install was checked less strongly than the plan expected, such as
+	// cosign being absent or the pinned set not applying. Empty when the plan's check was made.
 	ProvenanceNote string
-	// AlreadyPresent is true when the pinned build was already installed and left untouched.
+	// AlreadyPresent is true when the requested build was already installed and left untouched.
 	AlreadyPresent bool
+	// Toolchain is the Go release a Go-built tool was built with, as goX.Y.Z. Empty for every other
+	// tool.
+	Toolchain string
 }
+
+// Notes for an install checked less strongly than its plan.
+const (
+	noteNoCosign         = "cosign not installed, skipped signature check"
+	noteNothingPublished = "nothing published to check this version against"
+	noteChecksumsFetch   = "could not fetch the upstream checksums"
+	noteNoPinsForVersion = "no digests recorded in this build for this version"
+	notePythonFallback   = "the hash-pinned set did not install cleanly on this Python or platform, so pip resolved the package without hashes"
+	noteNodeFallback     = "npm could not install from the pinned lockfile, so it resolved the package unchecked"
+	noteGoFallback       = "the Go checksum database could not be enforced, so the ambient Go settings were used"
+)
 
 // cosignLookPath finds the cosign CLI; overridable in tests. A missing cosign is not an error,
 // provenance verification degrades to the SHA-256 pin with a note.
@@ -482,73 +561,94 @@ func SemgrepVersion() string { return semgrepVersion }
 // installPythonTool provisions a tool that ships as a Python package, and reports it the way an
 // installed binary is reported.
 func installPythonTool(ctx context.Context, name, version, destDir string, spec PythonSpec) (Installed, error) {
-	if version == "" {
-		version = pythonVersions[name]
-	}
+	version = managedVersion(name, version)
 	root := filepath.Dir(destDir)
 	path, level, err := installPython(ctx, root, name, spec, version)
-	if err != nil {
-		return Installed{}, err
-	}
-	// The shim is what ends up on PATH, so it is the file the attestation is about, the same rule
-	// the binary path follows.
-	sum, err := fileSHA256(path)
 	if err != nil {
 		return Installed{}, err
 	}
 	// LevelPinned when the embedded set applied: every artifact in the resolved tree matched a
 	// digest recorded in this binary, which is the same claim a pinned release archive makes and
 	// covers more, the dependencies as well as the tool.
-	recordInstall(destDir, name, installRecord{
-		Version: version, BinarySHA256: sum, Verified: level,
+	res := Installed{Name: name, Version: version, Path: path, Verified: level, Checked: CheckPyPI}
+	if level != LevelPinned {
+		res.Checked, res.ProvenanceNote = CheckNone, unpinnedNote(name, version, notePythonFallback)
+	}
+	return recordManaged(destDir, res)
+}
+
+// managedVersion is the version a language-package install fetches: the one asked for without a
+// leading "v", or the pinned one when none was.
+func managedVersion(name, version string) string {
+	if v := strings.TrimPrefix(strings.TrimSpace(version), "v"); v != "" {
+		return v
+	}
+	return ManagedVersion(name)
+}
+
+// unpinnedNote says why a language-package install is unverified: the version has no digests
+// recorded in this build, or it does and installing from them failed.
+func unpinnedNote(name, version, fallback string) string {
+	if version != ManagedVersion(name) {
+		return noteNoPinsForVersion
+	}
+	return fallback
+}
+
+// recordManaged writes the install record for a language-package tool and returns res.
+//
+// The shim or binary on PATH is the file the record describes, because it is the file a scan
+// executes and the one Current compares on the next run.
+func recordManaged(destDir string, res Installed) (Installed, error) {
+	sum, err := fileSHA256(res.Path)
+	if err != nil {
+		return Installed{}, err
+	}
+	recordInstall(destDir, res.Name, installRecord{
+		Version: res.Version, BinarySHA256: sum, Verified: res.Verified, Toolchain: res.Toolchain,
 	})
-	return Installed{Name: name, Version: version, Path: path}, nil
+	return res, nil
 }
 
 // installNodeTool provisions a tool that ships as an npm package, and reports it the way an
 // installed binary is reported.
 func installNodeTool(ctx context.Context, name, version, destDir string, spec NodeSpec) (Installed, error) {
-	if version == "" {
-		version = nodeVersions[name]
-	}
+	version = managedVersion(name, version)
 	root := filepath.Dir(destDir)
 	path, level, err := installNode(ctx, root, name, spec, version)
 	if err != nil {
 		return Installed{}, err
 	}
-	// The shim is what ends up on PATH, so it is the file the attestation is about, the same rule
-	// the binary and Python paths follow.
-	sum, err := fileSHA256(path)
-	if err != nil {
-		return Installed{}, err
+	res := Installed{Name: name, Version: version, Path: path, Verified: level, Checked: CheckNPM}
+	if level != LevelPinned {
+		res.Checked, res.ProvenanceNote = CheckNone, unpinnedNote(name, version, noteNodeFallback)
 	}
-	recordInstall(destDir, name, installRecord{
-		Version: version, BinarySHA256: sum, Verified: level,
-	})
-	return Installed{Name: name, Version: version, Path: path}, nil
+	return recordManaged(destDir, res)
 }
 
 // installGoTool provisions a tool built with the Go toolchain, and reports it the way an
 // installed binary is reported.
 func installGoTool(ctx context.Context, name, version, destDir string, spec GoSpec) (Installed, error) {
-	if version == "" {
-		version = goVersions[name]
-	}
+	version = managedVersion(name, version)
 	root := filepath.Dir(destDir)
-	path, level, err := installGo(ctx, root, name, spec, version)
+	built, err := installGo(ctx, root, name, spec, version)
 	if err != nil {
 		return Installed{}, err
 	}
-	sum, err := fileSHA256(path)
-	if err != nil {
-		return Installed{}, err
+	res := Installed{
+		Name: name, Version: version, Path: built.path, Verified: built.level, Checked: CheckGoSumDB,
+		Toolchain: built.toolchain,
 	}
-	// LevelPinned when the checksum database verified the module and everything it builds with,
-	// which is the same claim a pinned release archive makes and covers more.
-	recordInstall(destDir, name, installRecord{
-		Version: version, BinarySHA256: sum, Verified: level,
-	})
-	return Installed{Name: name, Version: version, Path: path}, nil
+	switch {
+	case built.level != LevelPinned:
+		res.Checked, res.ProvenanceNote = CheckNone, noteGoFallback
+	case version != ManagedVersion(name):
+		// The checksum database answers for any version, so the check is the same one. The level is
+		// not: pinned means the version Draugr ships, and the database's signed log is what vouches
+		// for this one.
+		res.Verified = LevelSigned
+	}
+	return recordManaged(destDir, res)
 }
 
 // pythonVersions pins each Python-packaged tool.
@@ -572,13 +672,17 @@ func ManagedVersion(name string) string {
 // PythonVersion is the pinned version of a tool obtained as a Python package.
 func PythonVersion(name string) string { return pythonVersions[name] }
 
-// BinDir is Draugr's managed tool directory, ~/.draugr/bin.
+// BinDir is Draugr's managed tool directory: bin/ under $DRAUGR_HOME when it is set, and
+// ~/.draugr/bin otherwise.
+//
+// The Python and Node environments sit beside it, under the same directory, because the install
+// derives their place from this one.
 func BinDir() (string, error) {
-	home, err := os.UserHomeDir()
+	root, err := draugrhome.Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".draugr", "bin"), nil
+	return filepath.Join(root, "bin"), nil
 }
 
 // DataRoot is where tools that need more than a binary keep it, one directory per tool.
@@ -587,11 +691,11 @@ func BinDir() (string, error) {
 // has a different lifetime from its binary. Reinstalling one should not silently orphan the other
 // somewhere a reader has to guess at.
 func DataRoot() (string, error) {
-	home, err := os.UserHomeDir()
+	root, err := draugrhome.Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".draugr", "data"), nil
+	return filepath.Join(root, "data"), nil
 }
 
 // DataDirFor returns where a tool's supporting files live, or "" when it has none.
@@ -627,8 +731,18 @@ func Install(ctx context.Context, name, destDir string, client *http.Client, for
 //
 //nolint:gocyclo // one linear sequence: resolve, download, verify, extract, record. Splitting it
 func InstallVersion(ctx context.Context, name, version, destDir string, client *http.Client, force bool) (Installed, error) {
-	// A tool that ships as a Python package is obtained differently and verified the same way.
-	// Handled first so the release-archive path below stays one linear sequence.
+	// A tool that ships as a language package is obtained differently and verified the same way.
+	// Handled first so the release-archive path below stays one linear sequence. Current first, on
+	// the same terms as a release binary: a rebuild of something already in place costs minutes and
+	// a network round, and changes nothing.
+	if managed(name) && !force {
+		if rec, path, ok := currentManaged(destDir, name, version); ok {
+			return Installed{
+				Name: name, Version: rec.Version, Path: path, Verified: rec.Verified, AlreadyPresent: true,
+				Toolchain: rec.Toolchain,
+			}, nil
+		}
+	}
 	if pySpec, ok := PythonTool(name); ok {
 		return installPythonTool(ctx, name, version, destDir, pySpec)
 	}
@@ -671,29 +785,32 @@ func InstallVersion(ctx context.Context, name, version, destDir string, client *
 
 	// A recorded SHA is the strongest thing available and needs no network. It exists only for
 	// the version Draugr ships.
-	level := LevelPinned
+	level, checked, provenanceNote := LevelPinned, CheckPinned, ""
+	signatureVerified := false
 	if asset.SHA256 != "" {
 		if gotSHA != asset.SHA256 {
 			return Installed{}, fmt.Errorf("%s: checksum mismatch for %s: got %s, want %s",
 				name, asset.URL, gotSHA, asset.SHA256)
 		}
+		// Optional provenance layer: verify the upstream's cosign signature over the checksums
+		// file (where published), before anything is written. The SHA-256 pin above is the
+		// mandatory floor; this adds signed-by-the-expected-identity assurance on top.
+		if spec.Cosign != nil {
+			signatureVerified, provenanceNote, err = verifyCosignProvenance(ctx, client, spec.Cosign, asset.URL, gotSHA)
+			if err != nil {
+				return Installed{}, fmt.Errorf("%s: provenance verification failed: %w", name, err)
+			}
+			if signatureVerified {
+				level, checked, provenanceNote = LevelSigned, CheckPinnedSigned, ""
+			}
+		}
 	} else {
-		level, err = verifyByPublishedChecksums(ctx, client, spec, asset, gotSHA)
+		level, provenanceNote, err = verifyByPublishedChecksums(ctx, client, spec, asset, gotSHA)
 		if err != nil {
 			return Installed{}, err
 		}
-	}
-
-	// Optional provenance layer: verify the upstream's cosign signature over the checksums
-	// file (where published), before anything is written. The SHA-256 pin above is the
-	// mandatory floor; this adds signed-by-the-expected-identity assurance on top.
-	signatureVerified := false
-	provenanceNote := ""
-	if spec.Cosign != nil && level == LevelPinned {
-		signatureVerified, provenanceNote, err = verifyCosignProvenance(ctx, client, spec.Cosign, asset.URL, gotSHA)
-		if err != nil {
-			return Installed{}, fmt.Errorf("%s: provenance verification failed: %w", name, err)
-		}
+		checked = checkFor(level)
+		signatureVerified = level == LevelSigned
 	}
 
 	// A bare binary (BinaryInArchive == "") is the downloaded file itself; otherwise extract it
@@ -730,9 +847,6 @@ func InstallVersion(ctx context.Context, name, version, destDir string, client *
 	}
 
 	binSum := sha256.Sum256(bin)
-	if signatureVerified && level == LevelPinned {
-		level = LevelSigned
-	}
 	recordInstall(destDir, name, installRecord{
 		Version:      spec.Version,
 		AssetSHA256:  gotSHA,
@@ -743,9 +857,23 @@ func InstallVersion(ctx context.Context, name, version, destDir string, client *
 		Name:              name,
 		Version:           spec.Version,
 		Path:              dest,
+		Verified:          level,
+		Checked:           checked,
 		SignatureVerified: signatureVerified,
 		ProvenanceNote:    provenanceNote,
 	}, nil
+}
+
+// checkFor names the check a download of another version passed, from the level it earned.
+func checkFor(level Level) string {
+	switch level {
+	case LevelSigned:
+		return CheckSigned
+	case LevelChecksum:
+		return CheckChecksum
+	default:
+		return CheckNone
+	}
 }
 
 // verifyCosignProvenance verifies an upstream's cosign signature over its checksums file, then
@@ -755,7 +883,7 @@ func InstallVersion(ctx context.Context, name, version, destDir string, client *
 func verifyCosignProvenance(ctx context.Context, client *http.Client, cs *CosignSpec, assetURL, wantSHA string) (bool, string, error) {
 	cosignPath, err := cosignLookPath()
 	if err != nil {
-		return false, "cosign not installed, skipped signature check", nil
+		return false, noteNoCosign, nil
 	}
 
 	checksums, err := download(ctx, client, cs.ChecksumsURL)
@@ -812,20 +940,136 @@ func checksumsContain(checksums []byte, file, sha string) bool {
 	return false
 }
 
+// downloadBackoff is the wait before each retry of a download refused for a reason that may pass:
+// three retries over seven seconds. Tests shorten it.
+var downloadBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+// download fetches url, retrying a refusal that may pass on its own (a server error, a rate
+// limit, or a status no RFC defines, which comes from a proxy or limiter between here and the
+// upstream). A 403 or 404 says the same thing every time and fails at once.
+//
+// Only the transfer is retried. Every caller verifies the bytes it gets back once, and a checksum,
+// signature or provenance mismatch on a complete body is an error, never a reason to fetch again
+// until a file happens to match. Each retry logs one warning, which the default log level shows,
+// so an install that pauses says why.
 func download(ctx context.Context, client *http.Client, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // pinned manifest URL
+	for attempt := 0; ; attempt++ {
+		data, retry, err := downloadOnce(ctx, client, url)
+		if err == nil || !retry || attempt >= len(downloadBackoff) {
+			if err != nil && attempt > 0 {
+				err = fmt.Errorf("%w (after %d attempts)", err, attempt+1)
+			}
+			return data, err
+		}
+		slog.Warn(fmt.Sprintf("download failed, retrying in %s (attempt %d of %d)",
+			downloadBackoff[attempt], attempt+2, len(downloadBackoff)+1), "url", url, "reason", err)
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w (retry interrupted: %w)", err, ctx.Err())
+		case <-time.After(downloadBackoff[attempt]):
+		}
+	}
+}
+
+// downloadOnce makes one request and says whether a failure is worth another.
+func downloadOnce(ctx context.Context, client *http.Client, url string) ([]byte, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, ctx.Err() == nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %s", resp.Status)
+		return nil, mayPass(resp.StatusCode), refusedDownload(resp)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes))
+	return data, err != nil && ctx.Err() == nil, err
+}
+
+// mayPass reports whether a refusal with this status is worth retrying: a server error, a rate
+// limit, or a status no RFC defines. Every other client error describes the request, and repeating
+// the request repeats the answer.
+func mayPass(code int) bool {
+	return code >= 500 || code == http.StatusTooManyRequests || http.StatusText(code) == ""
+}
+
+// refusedBodyBytes caps how much of a refusal's body is quoted. A proxy or rate limiter that
+// answers with a status of its own usually says why in its first line, or in the title of an
+// error page, which refusedPageBytes leaves room to find.
+const (
+	refusedBodyBytes = 200
+	refusedPageBytes = 4096
+)
+
+// refusedDownload describes a non-200 answer by who gave it: the host that answered after
+// redirects (a release download passes through more than one), the Server and Via headers that
+// name a proxy, and the start of the body. A bare status leaves an operator unable to tell an
+// upstream outage from a proxy or rate limiter between them and the upstream.
+func refusedDownload(resp *http.Response) error {
+	host := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		host = resp.Request.URL.Host
+	}
+	msg := fmt.Sprintf("unexpected status %s", resp.Status)
+	if host != "" {
+		msg += " from " + host
+	}
+	var via []string
+	for _, h := range []string{"Server", "Via"} {
+		if v := printable(resp.Header.Get(h)); v != "" {
+			via = append(via, strings.ToLower(h)+" "+v)
+		}
+	}
+	if len(via) > 0 {
+		msg += " (" + strings.Join(via, ", ") + ")"
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, refusedPageBytes))
+	if text := refusalText(body); text != "" {
+		msg += ": " + text
+	}
+	return errors.New(msg)
+}
+
+// refusalText is what a refusal's body says, cut short: an error page's title when it has one,
+// since an HTML page spends its first bytes on a doctype, and otherwise its first bytes.
+func refusalText(body []byte) string {
+	lower := bytes.ToLower(body)
+	if start := bytes.Index(lower, []byte("<title>")); start >= 0 {
+		start += len("<title>")
+		if end := bytes.Index(lower[start:], []byte("</title>")); end >= 0 {
+			if title := printable(string(body[start : start+end])); title != "" {
+				return clip(title)
+			}
+		}
+	}
+	return clip(printable(string(body)))
+}
+
+// clip cuts s to refusedBodyBytes, at a rune boundary.
+func clip(s string) string {
+	if len(s) <= refusedBodyBytes {
+		return s
+	}
+	cut := refusedBodyBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// printable keeps a remote answer safe to print in a terminal: control characters, escape
+// sequences included, become spaces, and runs of whitespace collapse to one.
+func printable(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // zipMagic is the local-file-header signature at the start of every .zip archive ("PK\x03\x04").
@@ -900,7 +1144,7 @@ func writeExecutable(dest string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o755); err != nil { //nolint:gosec // scanner binaries must be executable
+	if err := tmp.Chmod(0o755); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -933,13 +1177,17 @@ type installRecord struct {
 	// the evidence exists: the checksums file and the signature are not kept, so a later reader
 	// asking "how well do we know this binary" has nothing else to go on.
 	Verified Level `json:"verified,omitempty"`
+	// Toolchain is the Go release a Go-built tool was built with, as goX.Y.Z. Apart from Version,
+	// which names the tool's own release, because the two move independently and a reader of either
+	// needs the other unchanged.
+	Toolchain string `json:"toolchain,omitempty"`
 }
 
 func manifestPath(destDir string) string { return filepath.Join(destDir, manifestName) }
 
 func loadManifest(destDir string) map[string]installRecord {
 	out := map[string]installRecord{}
-	data, err := os.ReadFile(manifestPath(destDir)) //nolint:gosec // path is ours, under destDir
+	data, err := os.ReadFile(manifestPath(destDir))
 	if err != nil {
 		return out
 	}
@@ -972,10 +1220,14 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// alreadyInstalled reports whether the tool is present at exactly the pinned build, unmodified.
+// alreadyInstalled reports whether the tool is present at exactly the requested build, unmodified.
+//
+// The asset digest is compared only where this build records one, which is the version Draugr
+// ships. Another version has none to compare, and its record's own digest is the evidence that it
+// was installed and not changed since.
 func alreadyInstalled(destDir, name string, spec InstallSpec, asset Asset) (string, bool) {
 	rec, ok := loadManifest(destDir)[name]
-	if !ok || rec.Version != spec.Version || rec.AssetSHA256 != asset.SHA256 {
+	if !ok || rec.Version != spec.Version || (asset.SHA256 != "" && rec.AssetSHA256 != asset.SHA256) {
 		return "", false
 	}
 	dest := filepath.Join(destDir, spec.Binary)
@@ -983,7 +1235,150 @@ func alreadyInstalled(destDir, name string, spec InstallSpec, asset Asset) (stri
 	if err != nil || got != rec.BinarySHA256 {
 		return "", false
 	}
+	// A binary whose data is missing cannot run. kube-bench without its cfg/ tree is the case, and
+	// calling it current would skip the install that restores the tree.
+	if asset.DataInArchive != "" && spec.DataDir != "" {
+		root, err := DataRoot()
+		if err != nil {
+			return "", false
+		}
+		if _, err := os.Stat(filepath.Join(root, spec.DataDir)); err != nil {
+			return "", false
+		}
+	}
 	return dest, true
+}
+
+// managed reports whether a tool is obtained as a language package rather than a release archive.
+func managed(name string) bool { return ManagedVersion(name) != "" }
+
+// currentManaged reports whether a language-package tool is installed at the requested version
+// and unchanged since, with its record and the path on PATH.
+//
+// The file compared is the one on PATH, the shim or the built binary, because it is the one the
+// record describes. The entry point a shim runs is checked as well: a shim whose environment was
+// removed matches its record and runs nothing. A Go-built tool is also held to the toolchain it is
+// built with, so a build from an older Go is replaced when the pin moves past it.
+func currentManaged(destDir, name, version string) (installRecord, string, bool) {
+	rec, ok := loadManifest(destDir)[name]
+	if !ok || rec.Version != managedVersion(name, version) || rec.BinarySHA256 == "" ||
+		!toolchainCurrent(name, rec.Toolchain) {
+		return installRecord{}, "", false
+	}
+	root := filepath.Dir(destDir)
+	path := filepath.Join(root, "bin", name)
+	got, err := fileSHA256(path)
+	if err != nil || got != rec.BinarySHA256 {
+		return installRecord{}, "", false
+	}
+	var entry string
+	_, python := PythonTool(name)
+	if python {
+		entry = filepath.Join(pythonEnvDir(root, name), "bin", name)
+	}
+	if spec, ok := NodeTool(name); ok {
+		entry = filepath.Join(nodeEnvDir(root, name), "node_modules", ".bin", spec.Command)
+	}
+	if entry != "" {
+		if _, err := os.Stat(entry); err != nil {
+			return installRecord{}, "", false
+		}
+	}
+	// A virtual environment holds a link to the interpreter that built it, which can need what only
+	// the installing job had.
+	if python && !startsAlone(path, name) {
+		return installRecord{}, "", false
+	}
+	return rec, path, true
+}
+
+// Current reports whether a tool is installed in destDir at the version an install of version
+// would fetch, unchanged since Draugr wrote it, and returns that version. An empty version means
+// the one Draugr ships.
+//
+// It is the test InstallVersion applies before leaving a tool alone, so a plan built from it and
+// the install that follows agree about what is current. A copy on PATH that Draugr did not install
+// is not current by this test, whatever version it reports, because nothing recorded what it is.
+func Current(destDir, name, version string) (string, bool) {
+	if managed(name) {
+		rec, _, ok := currentManaged(destDir, name, version)
+		return rec.Version, ok
+	}
+	spec, err := SpecFor(name, version)
+	if err != nil {
+		return "", false
+	}
+	asset, ok := spec.Assets[platformKey()]
+	if !ok {
+		return "", false
+	}
+	if _, ok := alreadyInstalled(destDir, name, spec, asset); !ok {
+		return "", false
+	}
+	return spec.Version, true
+}
+
+// PlannedVersion is the version an install of version would fetch, and false when Draugr cannot
+// install that tool at that version on this platform. An empty version means the one Draugr ships.
+func PlannedVersion(name, version string) (string, bool) {
+	if managed(name) {
+		return managedVersion(name, version), true
+	}
+	spec, err := SpecFor(name, version)
+	if err != nil {
+		return "", false
+	}
+	if _, ok := spec.Assets[platformKey()]; !ok {
+		return "", false
+	}
+	return spec.Version, true
+}
+
+// PlannedCheck names the check an install of version will make, before it runs, in the words the
+// install's result uses. Empty when Draugr cannot install the tool.
+func PlannedCheck(name, version string) string {
+	if managed(name) {
+		if _, ok := GoTool(name); ok {
+			// The checksum database answers for every version of a module.
+			return CheckGoSumDB
+		}
+		if managedVersion(name, version) != ManagedVersion(name) {
+			return CheckNone
+		}
+		if _, ok := NodeTool(name); ok {
+			return CheckNPM
+		}
+		return CheckPyPI
+	}
+	spec, err := SpecFor(name, version)
+	if err != nil {
+		return ""
+	}
+	_, cosignErr := cosignLookPath()
+	return releaseCheck(spec, cosignErr == nil)
+}
+
+// releaseCheck is the check a release-archive install of spec makes, given whether the cosign CLI
+// is available to verify a signature.
+//
+// A recorded SHA-256 exists only for the version Draugr ships; any other version is checked against
+// what the upstream publishes, which for some tools is nothing. Without cosign no signature is
+// checked, and the plan says so rather than promising one.
+func releaseCheck(spec InstallSpec, cosign bool) string {
+	if a, ok := spec.Assets[platformKey()]; ok && a.SHA256 != "" {
+		if spec.Cosign != nil && cosign {
+			return CheckPinnedSigned
+		}
+		return CheckPinned
+	}
+	switch {
+	case spec.Cosign != nil && cosign:
+		return CheckSigned
+	case spec.ChecksumsURLTemplate != "", spec.Cosign != nil:
+		return CheckChecksum
+	default:
+		return CheckNone
+	}
 }
 
 // extractTree writes every file under prefix in a .tar.gz to dest, preserving the layout below
@@ -1047,27 +1442,29 @@ func extractTree(data []byte, prefix, dest string) (int, error) {
 }
 
 // verifyByPublishedChecksums checks a download Draugr has no recorded hash for, and reports how
-// strongly it managed to.
+// strongly it managed to, with a note when that is less than the spec allows.
 //
 // It never refuses for want of evidence, a version somebody asked for is installed even when
 // nothing is published to check it against, because refusing would block an operator who knows
 // something Draugr does not. It does refuse a **mismatch**: a published checksum that disagrees
 // is not missing information, it is information saying the download is wrong, and installing past
 // it would be ignoring evidence rather than lacking it.
-func verifyByPublishedChecksums(ctx context.Context, client *http.Client, spec InstallSpec, asset Asset, gotSHA string) (Level, error) {
+func verifyByPublishedChecksums(ctx context.Context, client *http.Client, spec InstallSpec, asset Asset, gotSHA string) (Level, string, error) {
 	file := assetFileName(asset.URL)
 
+	note := ""
 	if spec.Cosign != nil {
 		ok, _, err := verifyCosignProvenance(ctx, client, spec.Cosign, asset.URL, gotSHA)
 		switch {
 		case err != nil:
 			// The signature or the checksums say something is wrong. That is evidence, not a gap.
-			return "", fmt.Errorf("%s %s: %w", spec.Binary, spec.Version, err)
+			return "", "", fmt.Errorf("%s %s: %w", spec.Binary, spec.Version, err)
 		case ok:
-			return LevelSigned, nil
+			return LevelSigned, "", nil
 		}
 		// cosign is not installed, so the signature could not be checked. Fall through to the
 		// checksums file on its own rather than treating an absent verifier as a failure.
+		note = noteNoCosign
 	}
 
 	url := spec.ChecksumsURLTemplate
@@ -1075,18 +1472,18 @@ func verifyByPublishedChecksums(ctx context.Context, client *http.Client, spec I
 		url = spec.Cosign.ChecksumsURL
 	}
 	if url == "" {
-		return LevelUnverified, nil
+		return LevelUnverified, noteNothingPublished, nil
 	}
 	checksums, err := download(ctx, client, url)
 	if err != nil {
 		// Could not fetch them. Unknown, not wrong.
-		return LevelUnverified, nil
+		return LevelUnverified, noteChecksumsFetch, nil
 	}
 	if !checksumsContain(checksums, file, gotSHA) {
-		return "", fmt.Errorf("%s %s: %s is not listed with checksum %s in %s, the download does "+
+		return "", "", fmt.Errorf("%s %s: %s is not listed with checksum %s in %s, the download does "+
 			"not match what the upstream published", spec.Binary, spec.Version, file, gotSHA, url)
 	}
-	return LevelChecksum, nil
+	return LevelChecksum, note, nil
 }
 
 // assetFileName is the last path segment of a download URL, which is how a checksums file names

@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "automationDetails": {
+        "id": "negative-iac-module-cap/"
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "unread-files"
+              },
+              "level": "warning",
+              "locations": [
+                {
+                  "physicalLocation": {
+                    "artifactLocation": {
+                      "uri": "infra",
+                      "uriBaseId": "%SRCROOT%"
+                    }
+                  },
+                  "properties": {
+                    "repository": "./negative-iac-module-cap"
+                  }
+                }
+              ],
+              "message": {
+                "text": "infra: 32 of 33 module calls checked; \"zbad\" skipped"
+              },
+              "properties": {
+                "component": "negative-iac-module-cap",
+                "controls": [
+                  "iac"
+                ],
+                "kind": "unread-files"
+              }
+            }
+          ]
+        }
+      ],
+      "originalUriBaseIds": {
+        "%SRCROOT%": {
+          "description": {
+            "text": "The root of the scanned source tree."
+          }
+        }
+      },
+      "properties": {
+        "draugr/provenance": [
+          {
+            "component": "negative-iac-module-cap",
+            "fields": {
+              "controls": "[\"iac\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-iac-module-cap\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-iac-module-cap\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "repository": "./negative-iac-module-cap",
+              "revision": "<cleared>"
+            },
+            "tool": "trivy-config",
+            "version": "<cleared>"
+          }
+        ]
+      },
+      "results": [],
+      "tool": {
+        "driver": {
+          "name": "Draugr",
+          "version": "<cleared>"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

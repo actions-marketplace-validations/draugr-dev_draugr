@@ -1,7 +1,8 @@
-// Package tooladapter turns an external command-line security tool into a Draugr
-// Scanner declaratively: describe how to build the command for a target, and the adapter
-// runs it and parses its SARIF output. This covers the majority of scanners (many emit
-// SARIF natively) with no bespoke code.
+// Package tooladapter turns an external command-line security tool into a Draugr Scanner. A
+// Config gives the tool's ScannerInfo fields and a Go function that builds the command for a
+// target, and the Adapter runs that command and decodes its stdout as SARIF, or through the
+// Config's own parser for a tool that reports in another format. The result is an ordinary
+// plugin.Scanner, registered in-tree like any other; nothing reads a Config from a file.
 package tooladapter
 
 import (
@@ -51,6 +52,9 @@ type Config struct {
 	// Prewarm, when set, warms shared tool state once before a run's fan-out (see
 	// plugin.Prewarmer). Optional.
 	Prewarm func(ctx context.Context) error
+	// DataState, when set, reports the state of the data the tool reads (see plugin.DataStater).
+	// Optional.
+	DataState func(ctx context.Context) []plugin.DataState
 	// Refine, when set, adjusts the parsed report before it is returned. Tools describe a
 	// finding's location in their own terms, which aren't always meaningful outside the tool;
 	// this is where a scanner restates them in the target's terms. Optional.
@@ -101,6 +105,15 @@ func (a *Adapter) Prewarm(ctx context.Context) error {
 		return nil
 	}
 	return a.cfg.Prewarm(ctx)
+}
+
+// DataState reports the state of the tool's data, when the adapter was configured with a reader
+// (implements plugin.DataStater). Nil otherwise.
+func (a *Adapter) DataState(ctx context.Context) []plugin.DataState {
+	if a.cfg.DataState == nil {
+		return nil
+	}
+	return a.cfg.DataState(ctx)
 }
 
 // Scan builds and runs the command for target, then decodes its output. The tool name is

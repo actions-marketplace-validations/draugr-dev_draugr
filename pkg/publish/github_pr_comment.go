@@ -41,10 +41,13 @@ type githubPRCommentPublisher struct {
 var prRefPattern = regexp.MustCompile(`^refs/pull/(\d+)/`)
 
 func newGithubPRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
-	tokenEnv := firstNonEmpty(cfg.TokenEnv, "GITHUB_TOKEN")
+	tokenEnv, token, err := tokenFor(cfg)
+	if err != nil {
+		return nil, err
+	}
 	p := githubPRCommentPublisher{
 		repo:   firstNonEmpty(cfg.Repo, os.Getenv("GITHUB_REPOSITORY")),
-		token:  os.Getenv(tokenEnv),
+		token:  token,
 		apiURL: firstNonEmpty(os.Getenv("GITHUB_API_URL"), "https://api.github.com"),
 		marker: firstNonEmpty(cfg.Marker, defaultPRMarker),
 		pr:     cfg.PR,
@@ -58,7 +61,7 @@ func newGithubPRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
 	// No PR to comment on (push build, local run, or non-PR event) → no-op, so a Saga that
 	// carries this publisher still runs cleanly outside a pull request.
 	if p.pr == 0 && os.Getenv("GITHUB_ACTIONS") != "true" {
-		return skipPublisher{kind: "github-pr-comment", reason: "not a GitHub Actions environment"}, nil
+		return skipPublisher{kind: "github-pr-comment", reason: reasonNotGitHubActions}, nil
 	}
 	if p.pr == 0 {
 		return skipPublisher{kind: "github-pr-comment", reason: "no pull request in context"}, nil
@@ -124,7 +127,7 @@ func (p githubPRCommentPublisher) findExisting(ctx context.Context) (int64, erro
 // commentsPage reads one page of comments, returning the marked comment's id and the next page's
 // URL. An empty next URL means this was the last page.
 func (p githubPRCommentPublisher) commentsPage(ctx context.Context, url string) (int64, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // API URL from env
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -174,7 +177,7 @@ func (p githubPRCommentPublisher) send(ctx context.Context, method, url, body st
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(payload)) //nolint:gosec // API URL from env
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}

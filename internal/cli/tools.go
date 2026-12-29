@@ -9,18 +9,19 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/internal/needs"
 	"github.com/draugr-dev/draugr/internal/netpolicy"
+	"github.com/draugr-dev/draugr/internal/suggest"
 	"github.com/draugr-dev/draugr/internal/tools"
-	"github.com/draugr-dev/draugr/pkg/config"
 
 	"github.com/draugr-dev/draugr/internal/english"
+	"github.com/draugr-dev/draugr/pkg/config"
 	"github.com/draugr-dev/draugr/pkg/tui"
 )
 
@@ -32,6 +33,7 @@ func newToolsCommand() *cobra.Command {
 			"Installs are opt-in and checksum-verified. A scan never downloads anything.",
 	}
 	cmd.AddCommand(newToolsInstallCommand())
+	cmd.AddCommand(newToolsUninstallCommand())
 	cmd.AddCommand(newToolsListCommand())
 	cmd.AddCommand(newToolsOutdatedCommand())
 	return cmd
@@ -49,7 +51,7 @@ func newToolsOutdatedCommand() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if netpolicy.Offline() {
-				return netpolicy.Refuse("draugr tools outdated",
+				return netpolicy.Refuse("tools outdated",
 					"the release listings each tool publishes")
 			}
 			return runToolsOutdated(cmd.Context(), cmd.OutOrStdout(), asJSON, nil)
@@ -77,13 +79,24 @@ func runToolsOutdated(ctx context.Context, w io.Writer, asJSON bool, client *htt
 			Tool   string `json:"tool"`
 			Pinned string `json:"pinned"`
 			Latest string `json:"latest,omitempty"`
-			Behind bool   `json:"behind"`
-			Error  string `json:"error,omitempty"`
+			// PinnedGo and LatestGo are the Go a Go-built tool is built with and the newest stable
+			// Go, for the one tool whose build Go decides what it can read.
+			PinnedGo string `json:"pinnedGo,omitempty"`
+			LatestGo string `json:"latestGo,omitempty"`
+			// PinnedDigest and LatestDigest are the KICS image's digests: the one pinned, and the
+			// one its registry serves for the newest release's tag.
+			PinnedDigest string `json:"pinnedDigest,omitempty"`
+			LatestDigest string `json:"latestDigest,omitempty"`
+			Behind       bool   `json:"behind"`
+			Error        string `json:"error,omitempty"`
 		}
 		out := make([]row, 0, len(drift))
 		var unreachable int
 		for _, d := range drift {
-			r := row{Tool: d.Tool, Pinned: d.Pinned, Latest: d.Latest, Behind: d.Behind()}
+			r := row{
+				Tool: d.Tool, Pinned: d.Pinned, Latest: d.Latest, PinnedGo: d.PinnedGo, LatestGo: d.LatestGo,
+				PinnedDigest: d.PinnedDigest, LatestDigest: d.LatestDigest, Behind: d.Behind(),
+			}
 			if d.Err != nil {
 				r.Error = d.Err.Error()
 				unreachable++
@@ -100,7 +113,7 @@ func runToolsOutdated(ctx context.Context, w io.Writer, asJSON bool, client *htt
 		// reads "could not reach npm" as "current", which is the confusion `Drift.Err` is shaped
 		// to prevent and the table mode already avoids.
 		if unreachable > 0 {
-			return fmt.Errorf("%d tool(s) could not be compared", unreachable)
+			return fmt.Errorf("%s could not be compared", english.Count(unreachable, "tool"))
 		}
 		return nil
 	}
@@ -109,20 +122,22 @@ func runToolsOutdated(ctx context.Context, w io.Writer, asJSON bool, client *htt
 	table := tui.NewTable(col, "Tool", "Pinned", "Upstream", "")
 	var behind, unknown int
 	for _, d := range drift {
+		pinned, latest := withDigest(withGo(d.Pinned, d.PinnedGo), d.PinnedDigest),
+			withDigest(withGo(d.Latest, d.LatestGo), d.LatestDigest)
 		switch {
 		case d.Err != nil:
 			unknown++
-			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(d.Pinned),
+			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(pinned),
 				tui.Styled(tui.StyleMuted, "?"),
 				tui.Styled(tui.StyleMuted, "could not ask: "+d.Err.Error()))
 		case d.Behind():
 			behind++
-			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(d.Pinned),
-				tui.Styled(tui.StyleAccent, d.Latest),
-				tui.Styled(tui.StyleMuted, "draugr tools install "+d.Tool))
+			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(pinned),
+				tui.Styled(tui.StyleAccent, latest),
+				tui.Styled(tui.StyleMuted, outdatedInstall(d)))
 		default:
-			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(d.Pinned),
-				tui.Styled(tui.StyleMuted, d.Latest), tui.Styled(tui.StyleMuted, "current"))
+			table.Row(tui.Styled(tui.StyleStrong, d.Tool), tui.PlainCell(pinned),
+				tui.Styled(tui.StyleMuted, latest), tui.Styled(tui.StyleMuted, "current"))
 		}
 	}
 	table.Render(w)
@@ -138,9 +153,51 @@ func runToolsOutdated(ctx context.Context, w io.Writer, asJSON bool, client *htt
 	}
 	_, _ = fmt.Fprintf(w, "\n%s\n", col.Paint(tui.StyleMuted, line))
 	if unknown > 0 {
-		return fmt.Errorf("%d tool(s) could not be compared", unknown)
+		return fmt.Errorf("%s could not be compared", english.Count(unknown, "tool"))
 	}
 	return nil
+}
+
+// withGo is a version and, for a Go-built tool, the Go it is built with, as "1.9.0 · go1.27.3".
+func withGo(v, goRelease string) string {
+	if goRelease == "" {
+		return v
+	}
+	return v + " · " + goRelease
+}
+
+// withDigest is a version and, for an image, the start of the digest it is pinned by, as
+// "2.2.1 · sha256:49ccc54b6ae7". Enough of it to tell two digests apart, which is what a reader
+// comparing the two cells needs; the JSON carries the whole of each.
+func withDigest(v, digest string) string {
+	if digest == "" {
+		return v
+	}
+	return v + " · " + digest[:min(len(digest), len("sha256:")+12)]
+}
+
+// outdatedInstall is the command that installs what the upstream publishes for a tool that is
+// behind. Without --version the command installs the pin, which is the version the row says is
+// behind. A newer Go minor release is named as GOTOOLCHAIN, which the install builds with, and
+// needs --force when the tool's own version has not moved, because the build in place is current
+// by the pin. A newer Go patch release is not named, because it loads the same modules.
+func outdatedInstall(d tools.Drift) string {
+	// Neither is something a user installs. Draugr runs the KICS image it pins and is built with the
+	// Go it pins, so there is nothing to run: a newer one reaches a user in a Draugr release.
+	switch d.Tool {
+	case tools.KICSRow, tools.GoRow:
+		return "comes with a Draugr release"
+	}
+	cmd := "draugr tools install " + d.Tool
+	if d.Latest != d.Pinned {
+		cmd += " --version " + d.Latest
+	} else {
+		cmd += " --force"
+	}
+	if d.GoBehind() {
+		cmd = "GOTOOLCHAIN=" + d.LatestGo + " " + cmd
+	}
+	return cmd
 }
 
 type toolsInstallOptions struct {
@@ -162,12 +219,17 @@ func newToolsInstallCommand() *cobra.Command {
 	opts := &toolsInstallOptions{}
 	cmd := &cobra.Command{
 		Use:   "install [tool...]",
-		Short: "Download pinned, checksum-verified tools into ~/.draugr/bin",
+		Short: "Download pinned, checksum-verified tools into ~/.draugr/bin, or DRAUGR_HOME's bin/",
 		Long: "Download pinned scanner/utility binaries, verify each against a SHA-256 recorded in\n" +
 			"Draugr, and install them into ~/.draugr/bin (which Draugr adds to PATH automatically).\n" +
-			"With --saga, installs only the tools that descriptor's scan will run; with --all or no\n" +
-			"arguments, every tool Draugr can provision. Prints the plan first; when run\n" +
-			"interactively it asks for confirmation. Never downloads without being asked.",
+			"Set DRAUGR_HOME to an absolute path to install into its bin/ instead, with the tools'\n" +
+			"data beside it, and every command then looks there. What the tools write as they run,\n" +
+			"such as Trivy's database, goes under it too.\n" +
+			"With no arguments, installs what a scan of this directory runs: its descriptor's\n" +
+			"scanners, or with no descriptor, what `draugr init` would enable for the tree. With\n" +
+			"--saga, what that descriptor runs; with --all, every tool Draugr can provision. Prints\n" +
+			"the plan first; when run interactively it asks for confirmation. Never downloads\n" +
+			"without being asked.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir, err := tools.BinDir()
@@ -194,7 +256,7 @@ func newToolsInstallCommand() *cobra.Command {
 				if len(wanted) == 0 {
 					return nil
 				}
-				return netpolicy.Refuse("draugr tools install",
+				return netpolicy.Refuse("tools install",
 					"the pinned release archive for: "+strings.Join(wanted, ", "))
 			}
 			return runToolsInstall(cmd.OutOrStdout(), cmd.InOrStdin(), names, all, *opts, install)
@@ -207,7 +269,7 @@ func newToolsInstallCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.force, "force", false,
 		"reinstall even when the pinned version is already present (repairs a modified binary)")
 	cmd.Flags().StringVar(&opts.saga, "saga", "",
-		"install only the tools this descriptor's scan will run")
+		"a descriptor, or a directory read as draugr scan reads it; install only the tools that scan will run")
 	cmd.Flags().BoolVar(&opts.all, "all", false,
 		"install every tool Draugr can provision, rather than what a descriptor here needs")
 	return cmd
@@ -242,23 +304,43 @@ func installNames(w io.Writer, args []string, opts toolsInstallOptions) ([]strin
 		}
 		return nil, true, nil
 	}
-	if opts.saga == "" {
-		if len(args) == 0 {
-			// A descriptor beside you is the answer to which scanners this machine needs, and
-			// taking it is the whole reason the file exists. Named out loud, because a command
-			// that reads a file nobody pointed it at has to say which one.
-			if n := narrowerSetInWorkingDir(); n != nil {
-				_, _ = fmt.Fprintf(w, "Installing what %s runs. `--all` for every tool Draugr provisions.\n\n",
-					n.descriptor)
-				return n.tools, false, nil
-			}
-			return nil, false, errors.New(
-				"nothing here says which scanners you need.\n" +
-					"  draugr init                 describe this project, then run this again\n" +
-					"  draugr tools install --all  every tool Draugr can provision\n" +
-					"  draugr tools install trivy  one by one")
-		}
+	if opts.saga == "" && len(args) > 0 {
 		return args, false, nil
+	}
+	if opts.saga == "" || isDirectory(opts.saga) {
+		// The directory answers which scanners this machine needs, the same way `draugr scan` reads
+		// it: the descriptor there, or with none, the model a scan there synthesizes from the tree.
+		// Named out loud, because a command that reads a file nobody pointed it at has to say which
+		// one. A directory given to --saga is read the same way, so a pipeline with no descriptor
+		// installs what `draugr scan <dir>` will run.
+		dir := opts.saga
+		if dir == "" {
+			dir = "."
+		}
+		path, found, err := resolveDescriptor(dir, "tools install --saga")
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			if len(args) > 0 {
+				return nil, false, fmt.Errorf(
+					"--saga and an explicit tool list ask for different things: one installs what a scan of %s runs, "+
+						"the other installs %s. Pick one", dir, strings.Join(quoteAll(args), ", "))
+			}
+			model, err := syntheticSaga(dir)
+			if err != nil {
+				return nil, false, err
+			}
+			if dir == "." {
+				_, _ = fmt.Fprint(w, "No *.saga.yaml here, installing what `draugr scan` runs without one, ")
+			} else {
+				_, _ = fmt.Fprintf(w, "No *.saga.yaml in %s, installing what `draugr scan %s` runs without one, ", dir, dir)
+			}
+			_, _ = fmt.Fprint(w, "the scanners `draugr init` would enable for this tree. `--all` for every tool Draugr provisions.\n\n")
+			return provisionable(needs.Tools(builtins.Registry(), model)), false, nil
+		}
+		_, _ = fmt.Fprintf(w, "Installing what %s runs. `--all` for every tool Draugr provisions.\n\n", path)
+		opts.saga = path
 	}
 	if len(args) > 0 {
 		return nil, false, fmt.Errorf(
@@ -270,26 +352,27 @@ func installNames(w io.Writer, args []string, opts toolsInstallOptions) ([]strin
 	if err != nil {
 		return nil, false, err
 	}
-	required := requiredTools(builtins.Registry(), model)
+	required := needs.Tools(builtins.Registry(), model)
 
-	var names, unprovisionable []string
-	installable := tools.Installable()
+	names := provisionable(required)
+	var unprovisionable []string
 	for _, t := range required {
-		if slices.Contains(installable, t.Binary) {
-			names = appendUnique(names, t.Binary)
-			continue
+		// Found the way `draugr doctor` finds it, so the two commands cannot disagree about
+		// what is missing.
+		if !tools.Provisionable(t.Binary) && !detectTool(context.Background(), t).Found {
+			unprovisionable = appendUnique(unprovisionable, t.Binary)
 		}
-		unprovisionable = appendUnique(unprovisionable, t.Binary)
 	}
-	sort.Strings(names)
 
 	// The gap is the interesting part. Installing three of five and reporting success leaves
-	// someone one failed scan away from discovering the other two.
+	// someone one failed scan away from discovering the other two. Only what is absent: telling
+	// somebody to install a tool they already have sends them looking for a problem that is not
+	// there, and teaches them to skip the line on the day it names one that is.
 	if len(unprovisionable) > 0 {
 		sort.Strings(unprovisionable)
-		_, _ = fmt.Fprintf(w, "%s needs %s, which Draugr cannot provision. Install %s separately (`draugr doctor %s` says where from).\n\n",
+		_, _ = fmt.Fprintf(w, "%s needs %s, which Draugr cannot provision. Install %s separately (`draugr doctor %s` says where from)%s.\n\n",
 			opts.saga, strings.Join(quoteAll(unprovisionable), ", "),
-			english.Choose(len(unprovisionable), "it", "them"), opts.saga)
+			english.Choose(len(unprovisionable), "it", "them"), opts.saga, pullAdvice(unprovisionable))
 	}
 	if len(names) == 0 {
 		_, _ = fmt.Fprintf(w, "Nothing to install: %s needs no tool Draugr provisions.\n", opts.saga)
@@ -297,48 +380,23 @@ func installNames(w io.Writer, args []string, opts toolsInstallOptions) ([]strin
 	return names, false, nil
 }
 
-// narrowing is the smaller install a descriptor in the working directory would ask for.
-type narrowing struct {
-	descriptor string   // the file it was read from, named in the question
-	tools      []string // what its scan actually runs, a subset of the catalog
-	catalog    int      // how many there are altogether, for the comparison
+// isDirectory reports whether path names a directory. A path that does not exist is not one, and
+// is left to the descriptor loader to report.
+func isDirectory(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
-// narrowerSetInWorkingDir reports the smaller install a descriptor beside you would ask for, or
-// nothing where there is no single obvious descriptor and no saving to be had.
-func narrowerSetInWorkingDir() *narrowing {
-	// Every name a scan would find, not just the one `draugr init` writes. A project whose
-	// descriptor is called anything else got no note at all, which is the project least likely to
-	// know the flag exists.
-	//
-	// Exactly one, because the question names a path. With several beside each other there is no
-	// way to tell which one this host is being prepared for, and picking the first alphabetically
-	// would put a specific number against a guess.
-	found, err := descriptorsIn(".")
-	if err != nil || len(found) != 1 {
-		return nil
-	}
-	model, err := loadSaga(found[0])
-	if err != nil {
-		return nil // not our problem here; scan and doctor will say so properly
-	}
-	// Only what --saga would actually install. Counting tools Draugr cannot provision would
-	// promise a number the flag does not deliver.
-	installable := tools.Installable()
-	var needed []string
-	for _, t := range requiredTools(builtins.Registry(), model) {
-		if slices.Contains(installable, t.Binary) && !slices.Contains(needed, t.Binary) {
-			needed = append(needed, t.Binary)
+// provisionable is the tools in required that `draugr tools install` fetches, sorted, each once.
+func provisionable(required []tools.Tool) []string {
+	var names []string
+	for _, t := range required {
+		if tools.Provisionable(t.Binary) {
+			names = appendUnique(names, t.Binary)
 		}
 	}
-	// No saving is nothing worth saying. Not reachable through any descriptor today, because
-	// cosign and gosec are never *required* by a control: cosign verifies downloads and gosec is
-	// opt-in, so a Saga cannot demand the whole catalog.
-	if len(needed) == 0 || len(needed) >= len(installable) {
-		return nil
-	}
-	slices.Sort(needed)
-	return &narrowing{descriptor: found[0], tools: needed, catalog: len(installable)}
+	sort.Strings(names)
+	return names
 }
 
 func newToolsListCommand() *cobra.Command {
@@ -347,42 +405,55 @@ func newToolsListCommand() *cobra.Command {
 		Short: "List the scanner tools Draugr knows about and their install status",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runToolsList(cmd.Context(), cmd.OutOrStdout())
+			// With no home directory there is no Draugr directory, and every copy found was put
+			// there some other way, which is what the table then says.
+			dir, _ := tools.BinDir()
+			return runToolsList(cmd.Context(), cmd.OutOrStdout(), dir)
 		},
 	}
 }
 
-// runToolsInstall provisions the named tools (all installable ones when names is empty) via
-// install, which is injectable for tests. Returns an error if any install fails, after
-// attempting them all.
-// provenanceLabel summarizes how a provisioned tool was verified: the SHA-256 pin always
-// applies; cosign adds signed provenance when the upstream publishes it.
+// provenanceLabel names the check an install passed, in the words of the plan's Verify column, and
+// why it was weaker than the plan expected when it was.
 func provenanceLabel(res tools.Installed) string {
-	switch {
-	case res.SignatureVerified:
-		return "sha256 + cosign verified"
-	case res.ProvenanceNote != "":
-		return "sha256 verified; " + res.ProvenanceNote
-	default:
-		return "sha256 verified"
+	label := tools.CheckNone
+	if res.Checked != "" && res.Checked != tools.CheckNone {
+		label = res.Checked + " verified"
 	}
+	if res.ProvenanceNote != "" {
+		label += "; " + res.ProvenanceNote
+	}
+	return label
 }
 
 // checkInstallable reports any names Draugr cannot provision, suggesting the closest match.
+//
+// A tool Draugr runs and does not provision, kubectl or git, is refused with its own reason. Planned
+// like an installable one, it would take a row and could count as current, for a command that can
+// never install it.
 func checkInstallable(names []string) error {
 	known := tools.Installable()
 	set := make(map[string]bool, len(known))
 	for _, k := range known {
 		set[k] = true
 	}
-	for _, t := range tools.All() {
-		set[t.Binary] = true
-	}
-	var unknown []string
+	catalog := tools.Catalog()
+	var unknown, external []string
 	for _, n := range names {
-		if !set[n] {
+		switch {
+		case set[n]:
+		case catalog[n].Binary != "":
+			external = append(external, n)
+		default:
 			unknown = append(unknown, n)
 		}
+	}
+	if len(external) > 0 {
+		them := english.Choose(len(external), "it", "them")
+		return fmt.Errorf("cannot install %s: Draugr runs %s and does not provision %s. "+
+			"Run `draugr doctor` to see where to get %s%s\ninstallable: %s",
+			strings.Join(quoteAll(external), ", "), them, them, them, pullAdvice(external),
+			strings.Join(known, ", "))
 	}
 	if len(unknown) == 0 {
 		return nil
@@ -394,6 +465,25 @@ func checkInstallable(names []string) error {
 		}
 	}
 	return fmt.Errorf("%s\ninstallable: %s", msg, strings.Join(known, ", "))
+}
+
+// pullAdvice is, for the tools among names that run from a container image, the sentence naming
+// the image and the command that pulls it, each as ". kics runs from its image; pull it with
+// `docker pull …`". Empty where none does.
+//
+// `draugr tools install` downloads releases it verifies, and an image is not one, so the command
+// does not pull it. The digest in the command is the one a scan runs, so the image pulled is the
+// image used.
+func pullAdvice(names []string) string {
+	catalog := tools.Catalog()
+	var out strings.Builder
+	for _, n := range names {
+		if t := catalog[n]; t.Image != "" {
+			fmt.Fprintf(&out, ". %s runs from its image, which `draugr tools install` does not pull; "+
+				"pull it with `%s`", n, tools.PullCommand(t))
+		}
+	}
+	return out.String()
 }
 
 func quoteAll(names []string) []string {
@@ -409,32 +499,11 @@ func quoteAll(names []string) []string {
 func closestName(want string, known []string) string {
 	best, bestDist := "", 3 // suggest only for near-misses
 	for _, k := range known {
-		if d := editDistance(want, k); d < bestDist {
+		if d := suggest.Distance(want, k); d < bestDist {
 			best, bestDist = k, d
 		}
 	}
 	return best
-}
-
-// editDistance is Levenshtein, enough for "did you mean" on short tool names.
-func editDistance(a, b string) int {
-	prev := make([]int, len(b)+1)
-	cur := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(min(cur[j-1]+1, prev[j]+1), prev[j-1]+cost)
-		}
-		prev, cur = cur, prev
-	}
-	return prev[len(b)]
 }
 
 func runToolsInstall(w io.Writer, in io.Reader, names []string, all bool, opts toolsInstallOptions, install func(name string) (tools.Installed, error)) error {
@@ -456,7 +525,7 @@ func runToolsInstall(w io.Writer, in io.Reader, names []string, all bool, opts t
 
 	// Show the plan before doing anything, with what is already satisfied marked as such.
 	planned := names
-	have := present(context.Background(), planned, opts)
+	have := present(planned, opts)
 	writeInstallPlan(w, names, all, have, opts)
 
 	if opts.dryRun {
@@ -486,7 +555,7 @@ func runToolsInstall(w io.Writer, in io.Reader, names []string, all bool, opts t
 	for _, name := range names {
 		res, err := install(name)
 		if err != nil {
-			// With no arguments the request was "everything this host can have", so a tool whose
+			// With --all the request was "everything this host can have", so a tool whose
 			// runtime is not here is not something this command was asked for and failed to do.
 			// Refusing the batch over it fails nine installs to report a tenth, and the tenth is
 			// usually a scanner the descriptor never names.
@@ -531,7 +600,7 @@ func runToolsInstall(w io.Writer, in io.Reader, names []string, all bool, opts t
 	}
 
 	if failed > 0 {
-		return fmt.Errorf("%d tool(s) failed to install", failed)
+		return fmt.Errorf("%s failed to install", english.Count(failed, "tool"))
 	}
 	return nil
 }
@@ -550,58 +619,46 @@ func pronounFor(n int) string {
 // downloads none of it. The confirmation gate means *this* number, because a prompt is about what
 // the command is going to do to the machine.
 
-// writeInstallPlan prints what `tools install` will do, before doing it.
-// present reports which of names are already installed at the pinned version.
-//
-// Resolved before the plan is rendered rather than discovered inside the install loop. The plan is
-// the moment someone decides whether to let a security tool write to their machine, and it was
-// describing work it would not do, six rows for one download. detectTool resolves one tool. A var
-// so a test can decide what is installed without arranging binaries on PATH.
+// detectTool finds one tool on PATH the way `draugr doctor` does. A var so a test can decide what
+// is on PATH without arranging binaries there.
 var detectTool = func(ctx context.Context, t tools.Tool) tools.Status {
 	return tools.Detect(ctx, t, nil, nil)
 }
 
-func present(ctx context.Context, names []string, opts toolsInstallOptions) map[string]string {
+// currentTool reports the version a tool is current at in Draugr's own directory, by the record and
+// checksum `tools install` compares before leaving a tool alone. A var so a test can decide what is
+// installed without writing a manifest under the home directory.
+var currentTool = func(name, version string) (string, bool) {
+	dir, err := tools.BinDir()
+	if err != nil {
+		return "", false
+	}
+	return tools.Current(dir, name, version)
+}
+
+// present reports which of names are current at the version the install would fetch: the pin from
+// the config or --version when there is one, and otherwise the version Draugr ships.
+//
+// The same test the install applies, so a tool the plan calls current is one the install leaves
+// alone and a tool it plans is one the install fetches.
+func present(names []string, opts toolsInstallOptions) map[string]string {
 	found := map[string]string{}
 	if opts.force {
 		return found // --force reinstalls regardless, so nothing counts as satisfied
 	}
-	catalog := tools.Catalog()
 	for _, name := range names {
-		t, ok := catalog[name]
-		if !ok {
-			continue
+		if v, ok := currentTool(name, opts.want(name)); ok {
+			found[name] = v
 		}
-		st := detectTool(ctx, t)
-		if !st.Found {
-			continue
-		}
-		// A current binary whose data is missing is not current. kube-bench at the pinned version with
-		// no cfg/ tree cannot run, and reporting it as satisfied is how an install that would have fixed
-		// it gets skipped. Which is this same mistake one layer up.
-		if st.DataChecked && !st.DataFound {
-			continue
-		}
-		// A different version is still work to do, so only the requested one counts. Which is the pin
-		// from the config when there is one, and otherwise the version Draugr ships.
-		if want := opts.want(name); want != "" {
-			if st.Version != strings.TrimPrefix(want, "v") {
-				continue
-			}
-		} else if spec, ok := tools.Spec(name); ok && st.Version != spec.Version {
-			continue
-		}
-		// The language-package paths have no release spec, so their pinned version comes from
-		// their own map. Named individually this became a list of special cases that a fourth
-		// install path would silently not join.
-		if pinned := tools.ManagedVersion(name); pinned != "" && st.Version != pinned {
-			continue
-		}
-		found[name] = st.Version
 	}
 	return found
 }
 
+// writeInstallPlan prints what `tools install` will do, before doing it.
+//
+// Built from present, resolved before the plan is rendered rather than discovered inside the
+// install loop. The plan is the moment someone decides whether to let a security tool write to
+// their machine, so it describes the work the install will do and no other.
 func writeInstallPlan(w io.Writer, names []string, _ bool, have map[string]string, opts toolsInstallOptions) {
 	dir, _ := tools.BinDir()
 	catalog := tools.Catalog()
@@ -615,78 +672,33 @@ func writeInstallPlan(w io.Writer, names []string, _ bool, have map[string]strin
 	col := tui.For(w)
 	table := tui.NewTable(col, "Tool", "Version", "Category", "Verify", "Destination").Indent("  ")
 
-	// A satisfied tool keeps its row. Dropping it would read as forgetting it, and "nothing to do" is
-	// information. But it says so, and it is not counted as work.
-	satisfied := func(name string) bool { _, ok := have[name]; return ok }
 	todo := 0
-
 	for _, name := range names {
-		// A tool obtained as a Python package has no release asset to describe, so its row is
-		// built from what it does have: the pinned version, and the environment it lands in.
-		if pySpec, isPython := tools.PythonTool(name); isPython {
-			if satisfied(name) {
-				table.Row(tui.Styled(tui.StyleMuted, name), tui.PlainCell(tools.PythonVersion(name)),
-					tui.PlainCell(category(name)), tui.PlainCell("-"),
-					tui.Styled(tui.StyleMuted, "already at "+have[name]))
-				continue
-			}
-			todo++
-			table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell(tools.PythonVersion(name)),
-				tui.PlainCell(category(name)), tui.PlainCell("sha256 (+deps)"),
-				tui.Styled(tui.StyleMuted, filepath.Join(dir, pySpec.Package)))
-			continue
-		}
-		// Same for an npm package: no release asset, so the row is the pinned version and the
-		// tree it lands in. Without this the plan says "(not installable)" and then installs it,
-		// which is a preflight contradicting the thing it is a preflight for.
-		if nodeSpec, isNode := tools.NodeTool(name); isNode {
-			if satisfied(name) {
-				table.Row(tui.Styled(tui.StyleMuted, name), tui.PlainCell(tools.NodeVersion(name)),
-					tui.PlainCell(category(name)), tui.PlainCell("-"),
-					tui.Styled(tui.StyleMuted, "already at "+have[name]))
-				continue
-			}
-			todo++
-			table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell(tools.NodeVersion(name)),
-				tui.PlainCell(category(name)), tui.PlainCell("sha512 (+deps)"),
-				tui.Styled(tui.StyleMuted, filepath.Join(dir, nodeSpec.Command)))
-			continue
-		}
-		// And a tool built from its module: no release asset either, so the row is the pinned
-		// version and the binary it produces. Without this the plan says "(not installable)" and
-		// then installs it, which is a preflight contradicting the thing it is a preflight for.
-		if _, isGo := tools.GoTool(name); isGo {
-			if satisfied(name) {
-				table.Row(tui.Styled(tui.StyleMuted, name), tui.PlainCell(tools.GoVersion(name)),
-					tui.PlainCell(category(name)), tui.PlainCell("-"),
-					tui.Styled(tui.StyleMuted, "already at "+have[name]))
-				continue
-			}
-			todo++
-			table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell(tools.GoVersion(name)),
-				tui.PlainCell(category(name)), tui.PlainCell("checksum db (+deps)"),
-				tui.Styled(tui.StyleMuted, filepath.Join(dir, name)))
-			continue
-		}
-		spec, err := tools.SpecFor(name, opts.want(name))
-		ok := err == nil
+		// One row shape for every install method. The version is the one this install fetches,
+		// --version or the config's pin included, and the check is the one it makes for that version.
+		version, ok := tools.PlannedVersion(name, opts.want(name))
 		if !ok {
 			table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell("-"),
 				tui.PlainCell(category(name)), tui.PlainCell("-"),
 				tui.Styled(tui.StyleMuted, "(not installable)"))
 			continue
 		}
-		if satisfied(name) {
-			table.Row(tui.Styled(tui.StyleMuted, name), tui.PlainCell(spec.Version),
+		// A satisfied tool keeps its row. Dropping it would read as forgetting it, and "nothing to
+		// do" is information. But it says so, and it is not counted as work.
+		if current, ok := have[name]; ok {
+			table.Row(tui.Styled(tui.StyleMuted, name), tui.PlainCell(version),
 				tui.PlainCell(category(name)), tui.PlainCell("-"),
-				tui.Styled(tui.StyleMuted, "already at "+have[name]))
+				tui.Styled(tui.StyleMuted, "already at "+current))
 			continue
 		}
 		todo++
-		verify := planVerify(spec)
-		table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell(spec.Version),
-			tui.PlainCell(category(name)), tui.PlainCell(verify),
-			tui.Styled(tui.StyleMuted, filepath.Join(dir, spec.Binary)))
+		binary := name
+		if spec, ok := tools.Spec(name); ok {
+			binary = spec.Binary
+		}
+		table.Row(tui.Styled(tui.StyleAccent, name), tui.PlainCell(version),
+			tui.PlainCell(category(name)), tui.PlainCell(tools.PlannedCheck(name, opts.want(name))),
+			tui.Styled(tui.StyleMuted, filepath.Join(dir, binary)))
 	}
 	table.Render(w)
 
@@ -708,7 +720,9 @@ func writeInstallPlan(w io.Writer, names []string, _ bool, have map[string]strin
 // (interactive) or proceed automatically (CI/pipes). A var so tests can force it.
 var isTTY = func(r io.Reader) bool { return tui.IsTerminal(r) }
 
-func runToolsList(ctx context.Context, w io.Writer) error {
+// runToolsList prints every tool Draugr knows about. binDir is Draugr's own directory, a parameter
+// so a test can stand one in without writing under the home directory.
+func runToolsList(ctx context.Context, w io.Writer, binDir string) error {
 	// Map each tool binary to the controls it backs (a binary like trivy serves several).
 	controlsFor := map[string][]string{}
 	for _, s := range builtins.Registry().Scanners() {
@@ -719,7 +733,7 @@ func runToolsList(ctx context.Context, w io.Writer) error {
 	}
 
 	col := tui.For(w)
-	table := tui.NewTable(col, "Tool", "Category", "Controls", "Pinned", "Source", "Status")
+	table := tui.NewTable(col, "Tool", "Category", "Controls", "Pinned", "Install with", "Status")
 	for _, t := range tools.All() {
 		category := t.Category
 		if category == "" {
@@ -734,7 +748,7 @@ func runToolsList(ctx context.Context, w io.Writer) error {
 		// advice that does not work on a host without it, and nothing else in this table says a
 		// prerequisite exists. Three of these tools publish no release binary at all and are built
 		// here from source, which is not a fact a reader can infer from anything else on the row.
-		pinned, source := "-", "system PATH"
+		pinned, source := "-", "-"
 		if spec, ok := tools.Spec(t.Binary); ok {
 			pinned, source = spec.Version, "draugr tools install"
 		} else if _, ok := tools.PythonTool(t.Binary); ok {
@@ -743,6 +757,10 @@ func runToolsList(ctx context.Context, w io.Writer) error {
 			pinned, source = tools.NodeVersion(t.Binary), "draugr tools install · needs Node"
 		} else if _, ok := tools.GoTool(t.Binary); ok {
 			pinned, source = tools.GoVersion(t.Binary), "draugr tools install · needs Go"
+		} else if t.Image != "" {
+			// The command with its digest is too long for a column; `doctor` and `tools install kics`
+			// print it whole.
+			pinned, source = t.ImageVersion, "docker pull · needs Docker"
 		}
 
 		status, statusStyle := "✗ not found", tui.StyleFail
@@ -750,18 +768,10 @@ func runToolsList(ctx context.Context, w io.Writer) error {
 		// machine the test happened to run on, so the one command whose whole output is a table of
 		// what is on this machine was the one nothing could pin.
 		if st := detectTool(ctx, t); st.Found {
-			version := st.Version
-			if version == "" {
-				version = "?"
-			}
-			status, statusStyle = fmt.Sprintf("✓ %s (%s)", version, st.Path), tui.StylePass
-			// Present is not the same answer as present at the version this build pins, and a
-			// tick said both. `tools install` already knew the difference and would have replaced
-			// it, so the two commands disagreed about one machine.
-			if pinned != "-" && version != "?" && version != pinned {
-				status = fmt.Sprintf("~ %s (%s)", version, st.Path)
-				statusStyle = tui.StyleAccent
-			}
+			// Only for a tool `tools install` provisions. Draugr never installs kubectl or git, so
+			// the mark would be true of every copy of them and tell a reader nothing.
+			foreign := source != "-" && !tools.InstalledCopy(binDir, t.Binary, st.Path)
+			status, statusStyle = foundStatus(st, pinned, foreign)
 		}
 		table.Row(
 			tui.Styled(tui.StyleAccent, t.Binary),
@@ -776,6 +786,36 @@ func runToolsList(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
+// foundStatus is the Status cell for a tool found on PATH: its version against the pin, and where
+// the copy is. foreign marks a copy `draugr tools install` did not put in Draugr's directory, in
+// the words `draugr tools uninstall` refuses it with.
+func foundStatus(st tools.Status, pinned string, foreign bool) (string, tui.Style) {
+	where := st.Path
+	if foreign {
+		where += ", not installed by Draugr"
+	}
+	switch {
+	case st.Version == "":
+		status, style := versionUnknown()
+		return fmt.Sprintf("%s (%s)", status, where), style
+	// Present is not the same answer as present at the version this build pins, and a tick said
+	// both. `tools install` already knew the difference and would have replaced it, so the two
+	// commands disagreed about one machine.
+	case pinned != "-" && st.Version != pinned:
+		return fmt.Sprintf("~ %s (%s)", st.Version, where), tui.StyleAccent
+	}
+	return fmt.Sprintf("✓ %s (%s)", st.Version, where), tui.StylePass
+}
+
+// versionUnknown is the status, and its style, of a found tool whose version Draugr cannot read:
+// a probe that failed, or output with no version in it, such as a build that reports `dev`.
+// `tools list` and `doctor` both draw it, so one copy reads alike in either.
+//
+// No tick. A tick is a claim about the version, and this is the row where there is none to make.
+func versionUnknown() (string, tui.Style) {
+	return "? version unknown", tui.StyleAccent
+}
+
 // appendUnique appends s to xs if not already present.
 func appendUnique(xs []string, s string) []string {
 	for _, x := range xs {
@@ -784,29 +824,6 @@ func appendUnique(xs []string, s string) []string {
 		}
 	}
 	return append(xs, s)
-}
-
-// planVerify says how strongly the install will be able to verify this download, before it runs.
-//
-// The plan is where someone decides whether to let Draugr write a security tool to their machine,
-// so the strength of the check belongs there rather than in the result afterwards. A recorded
-// SHA-256 exists only for the version Draugr ships; any other version is checked against what the
-// upstream publishes, which for some tools is nothing.
-func planVerify(spec tools.InstallSpec) string {
-	if a, ok := spec.Assets[tools.PlatformKey()]; ok && a.SHA256 != "" {
-		if spec.Cosign != nil {
-			return "sha256 + cosign"
-		}
-		return "sha256"
-	}
-	switch {
-	case spec.Cosign != nil:
-		return "upstream cosign"
-	case spec.ChecksumsURLTemplate != "":
-		return "upstream sha256"
-	default:
-		return "unverified"
-	}
 }
 
 // wantedVersions resolves the version to install per tool: the pins in draugr.config.yaml, then
@@ -818,14 +835,12 @@ func wantedVersions(args []string, flag string) (map[string]string, error) {
 	wanted := map[string]string{}
 	wd, err := os.Getwd()
 	if err == nil {
-		res, err := config.Load(rootConfigPath, wd)
+		res, err := loadConfig(wd)
 		if err != nil {
 			return nil, err
 		}
-		for name, t := range res.File.Tools {
-			if t.Version != "" {
-				wanted[name] = t.Version
-			}
+		for name, p := range toolPins(res) {
+			wanted[name] = p.Version
 		}
 	}
 	if flag == "" {
@@ -837,4 +852,46 @@ func wantedVersions(args []string, flag string) (map[string]string, error) {
 	}
 	wanted[args[0]] = flag
 	return wanted, nil
+}
+
+// toolPin is one tools.<name>.version in effect, and the file it came from.
+type toolPin struct {
+	Version string
+	// Path is the file that set it: the most specific one, the file `config show` names for it.
+	Path string
+}
+
+// toolPins lists the pins in effect by tool name. `tools install` installs these and `doctor`
+// holds an installed tool to them, so the two read one answer.
+//
+// The value is the merged one, and the file is the most specific source holding that value, the
+// rule `config show` applies to every key.
+func toolPins(res config.Resolved) map[string]toolPin {
+	out := map[string]toolPin{}
+	for name, t := range res.File.Tools {
+		if t.Version == "" {
+			continue
+		}
+		pin := toolPin{Version: t.Version}
+		for _, s := range res.Sources {
+			if s.File.Tools[name].Version == t.Version {
+				pin.Path = s.Path
+			}
+		}
+		out[name] = pin
+	}
+	return out
+}
+
+// configuredToolPins reads the pins in effect for a command run from the working directory.
+func configuredToolPins() (map[string]toolPin, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	res, err := loadConfig(wd)
+	if err != nil {
+		return nil, err
+	}
+	return toolPins(res), nil
 }

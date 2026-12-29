@@ -18,6 +18,8 @@ applies without a human reading it.
 draugr scan draugr.saga.yaml -o out/ --report vex     # out/openvex.json
 ```
 
+Video: [Saga: writing your own VEX, and keeping a supplier's claim theirs](https://youtu.be/Bu2rFd5gC7Q) (1:28).
+
 ## What comes out
 
 ```json
@@ -34,7 +36,7 @@ draugr scan draugr.saga.yaml -o out/ --report vex     # out/openvex.json
       "products": [ { "@id": "pkg:oci/acme/api@2.4.0" } ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "status_notes": "accepted by security@acme.example; expires 2026-12-31"
+      "status_notes": "expires 2026-12-31"
     }
   ]
 }
@@ -42,10 +44,10 @@ draugr scan draugr.saga.yaml -o out/ --report vex     # out/openvex.json
 
 ## Where the statements come from
 
-**Your exclusions, mostly.** A suppression in Draugr is not a delete. It keeps the reason, who
-accepted it and when the acceptance lapses, because those are what an auditor asks for. They are
-also most of a VEX statement, so a project that has been suppressing findings properly already has
-the document.
+**Your exclusions, mostly.** A suppression in Draugr is not a delete. It keeps the reason and when
+the acceptance lapses, because those are what an auditor asks for. They are also most of a VEX
+statement, so a project that has been suppressing findings properly already has the document. The
+expiry is published as `status_notes`.
 
 | The finding | Becomes | Carrying |
 |---|---|---|
@@ -54,6 +56,7 @@ the document.
 | `vex: {status: not_affected}` | `not_affected` | the vocabulary term, or your `reason` as prose |
 | `vex: {status: affected}` | `affected` | your `reason` as the action statement |
 | `vex: {status: fixed}` | `fixed` |, |
+| Excused by a supplier's claim | `under_investigation` | whose claim it is, in `status_notes` ([below](#in-the-document-you-publish)) |
 
 Only vulnerabilities appear. A hardcoded secret and an open security group are real findings with
 no CVE to be unaffected by, and listing them here would describe them as something they are not.
@@ -75,7 +78,6 @@ config:
   exclude:
     - rules: ["CVE-2018-18074"]
       reason: "The redirect path that leaks the header is never taken; we pin the host."
-      acceptedBy: "security@acme.example"
       expires: "2026-12-31"
       vex:
         status: not_affected
@@ -174,6 +176,8 @@ identifier cannot serve superseded claims.
 The other direction. A supplier ships a component and a document saying which of its CVEs do not
 affect it; point at the document and their analysis is applied to your findings.
 
+Video: [Saga VEX: apply a supplier's analysis, and keep it theirs](https://youtu.be/dUt3dp3Wpj0) (1:40).
+
 The value is not that findings disappear. `config.exclude` already does that, but that the analysis
 stays **theirs**. Retyping a supplier's `not_affected` into your own descriptor makes it
 indistinguishable from a decision you made and are answerable for; read as a claim, the report says
@@ -269,14 +273,43 @@ UNMATCHED
   VEX  CVE-2023-45803 · pkg:pypi/urllib3
 ```
 
+Run without `--controls` or `--components` to check every statement. **Unmatched** lists a
+statement only when everything it could match was scanned:
+
+- a statement from a component's own source: that component, with every control it enables
+- a statement from `config.vexSources`: every component
+
 ### What you are accepting
 
 Naming a source is the opt-in. There is no separate trust setting, because pointing at a document is
 the decision. What Draugr does is make that decision visible afterwards: every finding a claim
-excused carries the author, the document, and the date the claim was asserted, so a year-old
-`not_affected` about a package that has moved on reads as old rather than as current.
+excused carries the author, the document and the date the claim was asserted, with the statement's
+id and the document's digest ([Suppressions](../reference/report-schema.md#suppressions)), so a
+year-old `not_affected` about a package that has moved on reads as old rather than as current.
 
 Draugr does not judge whether a claim is true. It records whose it was.
+
+### In the document you publish
+
+A supplier's claim excuses the finding in your run, and your gate honors it. The VEX document you
+write with `--report vex` is published over your name, though, and a consumer's tooling acts on a
+statement's `status` without reading its notes. Repeating the supplier's `not_affected` there would
+make it your claim.
+
+So the statement for that vulnerability is `under_investigation`, which is what your project itself
+knows, and `status_notes` says whose claim excused it:
+
+```json
+{
+  "vulnerability": {"name": "CVE-2016-2781"},
+  "status": "under_investigation",
+  "status_notes": "Example Base Images asserts not_affected (vulnerable_code_not_in_execute_path) in vendor/base-image.openvex.json, 2026-03-01; not this project's analysis"
+}
+```
+
+A reader who wants the supplier's analysis goes to the document the note names. To publish
+`not_affected` as your own, make the decision yourself with a `vex:` block on an exclusion, which
+wins over the supplier's claim.
 
 ## What this does not do yet
 

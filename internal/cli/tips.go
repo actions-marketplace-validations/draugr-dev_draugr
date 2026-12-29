@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/draugr-dev/draugr/internal/builtins"
 	"github.com/draugr-dev/draugr/internal/english"
 	"github.com/draugr-dev/draugr/internal/surfaces"
 	"github.com/draugr-dev/draugr/internal/tools"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/norn"
+	"github.com/draugr-dev/draugr/pkg/publish"
 	"github.com/draugr-dev/draugr/pkg/report"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/tui"
@@ -33,6 +35,9 @@ type tipContext struct {
 	// a scanner runs is the registry's answer, and two derivations of it are two answers waiting
 	// to disagree.
 	tools []report.ToolBuild
+	// noDescriptor says the run read no descriptor. Its controls are what the tree called for, and
+	// a row offering to turn one on names a key in a file the reader does not have.
+	noDescriptor bool
 }
 
 // gatesOnSeverity reports whether this run was judged on a finding's own severity rather than on
@@ -135,7 +140,11 @@ var scanTips = []scanTip{
 		// are. Gated on Draugr being able to provision it, so nobody is sent to a command that
 		// cannot help them.
 		name: "unverified-tool",
-		when: func(c tipContext) bool { return len(provisionableExternals(c.tools)) > 0 },
+		// Not while a tool is missing: the controls block already ends in the command that installs
+		// it, and a second install command here reads as a different instruction.
+		when: func(c tipContext) bool {
+			return len(provisionableExternals(c.tools)) > 0 && !missingInstallable(c.run)
+		},
 		what: func(c tipContext) string {
 			return "draugr tools install " + strings.Join(provisionableExternals(c.tools), " ")
 		},
@@ -143,6 +152,16 @@ var scanTips = []scanTip{
 		// currently wrong. The row above each of these says what to type and this says why.
 		why: func(tipContext) string { return "scan on builds Draugr fetched and checked" },
 	},
+}
+
+// missingInstallable reports whether a control failed for a tool `draugr tools install` fetches.
+func missingInstallable(run engine.Result) bool {
+	for _, m := range run.MissingTools {
+		if m.Provisionable {
+			return true
+		}
+	}
+	return false
 }
 
 // provisionableExternals names the scanners this run used that Draugr did not install and could
@@ -185,6 +204,22 @@ func printUncoveredSurfaceNote(w io.Writer, model *saga.Model) {
 	t.Render(w)
 }
 
+// printUntrackedNote lists the components no issue publisher covers. Their findings still fail
+// the gate, and open no issue.
+func printUntrackedNote(w io.Writer, model *saga.Model) {
+	names := publish.Untracked(model)
+	if len(names) == 0 {
+		return
+	}
+	col := tui.For(w)
+	_, _ = fmt.Fprintf(w, "\n%s\n", col.Paint(tui.StyleMuted, "UNTRACKED"))
+	for _, n := range names {
+		_, _ = fmt.Fprintf(w, "  %s\n", col.Paint(tui.StyleStrong, n))
+	}
+	_, _ = fmt.Fprintf(w, "  %s\n", col.Paint(tui.StyleMuted,
+		english.Choose(len(names), "No issue publisher selects this component.", "No issue publisher selects these components.")))
+}
+
 // uncoveredFor is what the descriptor declares and no enabled control examines, in the report's
 // own terms.
 func uncoveredFor(model *saga.Model) []report.Gap {
@@ -206,10 +241,10 @@ func uncoveredFor(model *saga.Model) []report.Gap {
 // for something to type had to read all of them to find out which applied. The report has a place
 // for this now, and one place beats two.
 //
-// Suppressed by --no-tips or DRAUGR_NO_TIPS, which is what those have always meant: the advisory
-// rows go and the ones describing the report itself stay.
+// Suppressed by --no-tips, DRAUGR_NO_TIPS or output.tips: false, which is what those mean: the
+// advisory rows go and the ones describing the report itself stay.
 func scanSuggestions(c tipContext) []report.Suggestion {
-	if c.opts.noTips || tipsDisabled() || c.model == nil {
+	if c.opts.tipsOff() || c.model == nil {
 		return nil
 	}
 	out := make([]report.Suggestion, 0, maxTipsPerRun)
@@ -222,7 +257,46 @@ func scanSuggestions(c tipContext) []report.Suggestion {
 		}
 		out = append(out, report.Suggestion{What: tip.what(c), Why: tip.why(c)})
 	}
+	if c.noDescriptor {
+		return out
+	}
+	return append(out, offControlSuggestions(c.model)...)
+}
+
+// offControlSuggestions is a row for each control that is off for a surface the descriptor
+// declares, beside another control that examines it: the key that turns it on, and what the control
+// finds, in the words `draugr controls` uses. Where some of the components that declare the surface
+// have the control on already, the row names the ones that do not.
+//
+// Outside maxTipsPerRun, because each is about this descriptor rather than a general habit, and a
+// control the cap dropped would be one the reader is never told is off. A surface nothing examines
+// is a caveat instead, and has no row here.
+func offControlSuggestions(model *saga.Model) []report.Suggestion {
+	offs := surfaces.OffControls(model)
+	out := make([]report.Suggestion, 0, len(offs))
+	for _, o := range offs {
+		why := o.Control
+		if ctrl, ok := builtins.Registry().Controller(o.Control); ok && ctrl.Info().Summary != "" {
+			why = strings.TrimSuffix(ctrl.Info().Summary, ".")
+			why = strings.ToLower(why[:1]) + why[1:]
+		}
+		if len(o.Components) < declaring(model, o.Surface) {
+			why += ", for " + english.And(o.Components)
+		}
+		out = append(out, report.Suggestion{What: "config.controls." + o.Control + ".enabled: true", Why: why})
+	}
 	return out
+}
+
+// declaring counts the components that declare a surface.
+func declaring(model *saga.Model, surface string) int {
+	n := 0
+	for i := range model.Components {
+		if surfaces.ComponentHas(&model.Components[i], surface) {
+			n++
+		}
+	}
+	return n
 }
 
 // countAtOrAbove counts findings whose priority is at or above a band.

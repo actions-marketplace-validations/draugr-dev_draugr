@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/draugr-dev/draugr/internal/draugrhome"
 )
 
 // Name identifies a feed.
@@ -64,7 +66,11 @@ type source struct {
 	zipped bool
 	// check, when set, is run over a freshly extracted feed before it replaces the cached copy, so
 	// a download that is not what it should be never displaces one that is.
-	check      func(path string) error
+	check func(path string) error
+	// index, when set, reads the downloaded archive at path and returns what the cache keeps in
+	// its place. The archive is written to a temporary file rather than held in memory, and only
+	// the index is kept.
+	index      func(path string) ([]byte, error)
 	describe   string
 	publisher  string
 	licenseURL string
@@ -127,13 +133,16 @@ func (r Record) Stale(now time.Time, maxAge time.Duration) bool {
 // manifestName records what has been fetched, alongside the feeds themselves.
 const manifestName = ".draugr-feeds.json"
 
-// Dir is the feed cache, ~/.draugr/feeds.
+// Dir is the feed cache: feeds/ under $DRAUGR_HOME when it is set, and ~/.draugr/feeds otherwise.
+// Beside the tools rather than apart from them, because a machine that moves where Draugr writes,
+// a container whose home is read-only or a runner with one shared cache, needs the datasets moved
+// with the scanners that read them.
 func Dir() (string, error) {
-	home, err := os.UserHomeDir()
+	root, err := draugrhome.Dir()
 	if err != nil {
-		return "", fmt.Errorf("locate home directory: %w", err)
+		return "", err
 	}
-	return filepath.Join(home, ".draugr", "feeds"), nil
+	return filepath.Join(root, "feeds"), nil
 }
 
 // Path is where a feed's data lives inside dir, decompressed and ready to parse.
@@ -167,13 +176,16 @@ func Load(dir string) map[Name]Record {
 func Fetch(ctx context.Context, dir string, n Name, client *http.Client) (Record, error) {
 	src, ok := sources[n]
 	if !ok {
-		return Record{}, fmt.Errorf("unknown feed %q; known feeds are %s", n, list(Names()))
+		return Record{}, fmt.Errorf("unknown feed %q; known feeds are %s", n, list(append(Names(), AdvisoryNames()...)))
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 3 * time.Minute}
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return Record{}, fmt.Errorf("create feed cache: %w", err)
+	}
+	if src.index != nil {
+		return fetchIndexed(ctx, client, dir, n, src)
 	}
 
 	data, err := get(ctx, client, src.url)
@@ -210,7 +222,7 @@ func Fetch(ctx context.Context, dir string, n Name, client *http.Client) (Record
 
 // get retrieves a URL, refusing anything but 200 and reading at most maxFeedBytes.
 func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // pinned feed URL
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}

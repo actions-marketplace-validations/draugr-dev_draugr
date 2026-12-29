@@ -1,4 +1,110 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "npm",
+      "control": "sca",
+      "ecosystem": "npm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "e1bcccb9baf7e44b",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 23,
+          "path": "npm/package-lock.json",
+          "repository": "./monorepo-js-workspaces"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "npm/package-lock.json:23"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "pnpm",
+      "control": "sca",
+      "ecosystem": "pnpm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "a9ed603552bcf332",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 179,
+          "path": "pnpm/pnpm-lock.yaml",
+          "repository": "./monorepo-js-workspaces"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "pnpm/pnpm-lock.yaml:179"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "yarn",
+      "control": "sca",
+      "ecosystem": "yarn",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "c7d779bc33139b5e",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 22,
+          "path": "yarn/yarn.lock",
+          "repository": "./monorepo-js-workspaces"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "yarn/yarn.lock:22"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "npm": {},
+    "pnpm": {},
+    "yarn": {}
+  },
   "controls": [
     {
       "errors": 3,
@@ -50,10 +156,16 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
+    "distinct": 1,
     "p1": 3,
     "p2": 0,
     "p3": 0,
@@ -67,6 +179,15 @@
     {
       "revision": "<cleared>",
       "url": "./monorepo-js-workspaces"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -86,7 +207,20 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 3,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 3
   },
+  "targets": [
+    {
+      "components": [
+        "npm",
+        "pnpm",
+        "yarn"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-js-workspaces"
+    }
+  ],
   "verdict": "fail"
 }

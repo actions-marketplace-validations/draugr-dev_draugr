@@ -3,6 +3,18 @@
 //
 //	go run ./internal/tools/cmd/pinbump trivy            # to whatever its upstream publishes now
 //	go run ./internal/tools/cmd/pinbump trivy 0.74.0     # to a version you name
+//	go run ./internal/tools/cmd/pinbump govulncheck 1.9.0 go1.27.4   # and the Go that builds it
+//
+// Two pins `tools install` does not fetch move the same way, each with every copy of it a reader
+// reads as current:
+//
+//	go run ./internal/tools/cmd/pinbump kics [2.2.3 [sha256:…]]   # the KICS image, by the digest named or its tag's
+//	go run ./internal/tools/cmd/pinbump go [1.27.6]               # the Go that builds Draugr
+//
+// Two more forms print what the bump workflow writes about a bump, and change nothing:
+//
+//	go run ./internal/tools/cmd/pinbump entry <tool> <from> <fromGo> <to> <toGo>     # its changelog line
+//	go run ./internal/tools/cmd/pinbump heading <tool> <from> <fromGo> <to> <toGo>   # its proof's heading
 //
 // Only the manifest. Whether the new version still works is a different question, answered by
 // installing it and scanning with it, which is what the workflow around this does and what a
@@ -17,6 +29,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,36 +44,74 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 || len(os.Args) > 3 {
-		fail("usage: pinbump <tool> [version]")
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "pinbump: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// run is the command, with its arguments after the program's name.
+func run(args []string, out io.Writer) error {
+	if text, ok := describe(args); ok {
+		_, err := fmt.Fprintln(out, text)
+		return err
+	}
+	if len(args) < 1 || len(args) > 3 {
+		return errors.New("usage: pinbump <tool> [version [go]]")
 	}
 	// Both arguments reach a file path, a URL and a subprocess, so both are checked against what
 	// they are allowed to be before anything uses them. A tool has to be one this build pins,
 	// which is a closed set, and a version has to look like one. Cheaper than reasoning about
 	// where each value ends up, and it turns a confusing failure deep in a rewrite into one
 	// sentence here.
-	tool := os.Args[1]
+	tool := args[0]
+	if tool == tools.KICSRow || tool == tools.GoRow {
+		// The workflow passes a third argument for every tool, the Go a Go-built tool is built
+		// with, which for these two is the KICS image's digest or nothing.
+		if len(args) > 3 {
+			return fmt.Errorf("usage: pinbump %s [version [digest]]", tool)
+		}
+		named, extra := "", ""
+		if len(args) >= 2 {
+			named = args[1]
+		}
+		if len(args) == 3 {
+			extra = args[2]
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		root, err := repoRoot()
+		if err != nil {
+			return err
+		}
+		said, err := bumpPin(ctx, root, tool, named, extra, upstreamLatest)
+		if err != nil {
+			return fmt.Errorf("%s: %w", tool, err)
+		}
+		_, err = fmt.Fprintln(out, said)
+		return err
+	}
 	if !known(tool) {
-		fail("%q is not a tool this build pins; one of %s", tool, strings.Join(tools.Installable(), " "))
+		return fmt.Errorf("%q is not a tool this build pins; one of %s", tool, strings.Join(tools.Installable(), " "))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	version := ""
-	if len(os.Args) == 3 {
-		version = strings.TrimPrefix(os.Args[2], "v")
+	if len(args) >= 2 {
+		version = strings.TrimPrefix(args[1], "v")
 		if !versionLike.MatchString(version) {
-			fail("%q is not a version; expected digits and dots, as 1.2.3", version)
+			return fmt.Errorf("%q is not a version; expected digits and dots, as 1.2.3", version)
 		}
 	} else {
-		latest, err := tools.Latest(ctx, nil, tool)
+		latest, err := latestOf(ctx, nil, tool)
 		if err != nil {
-			fail("%s: %v", tool, err)
+			return fmt.Errorf("%s: %w", tool, err)
 		}
 		// Held to the same shape as one typed by hand. It arrived over the network from a service
 		// naming its own tags, and a tag is a string somebody upstream chose.
 		if !versionLike.MatchString(latest) {
-			fail("%s publishes %q as its newest version, which is not a shape this writes into a "+
+			return fmt.Errorf("%s publishes %q as its newest version, which is not a shape this writes into a "+
 				"manifest", tool, latest)
 		}
 		version = latest
@@ -68,24 +119,40 @@ func main() {
 
 	was := tools.PinnedVersion(tool)
 	if was == "" {
-		fail("%s: not a tool this build pins", tool)
+		return fmt.Errorf("%s: not a tool this build pins", tool)
 	}
-	if was == version {
-		fmt.Printf("%s is already at %s\n", tool, version)
-		return
+	// A Go-built tool has a second pin, the Go it is built with. A new Go minor release is a bump
+	// whether or not the tool's own release has moved, because it decides which modules the tool can
+	// load, and a bump that held it back would leave every module on a newer Go unanalyzed. Whatever
+	// the reason for a bump, the Go moves with it. The test for whether there is a bump is the one
+	// `tools outdated` applies, so the two agree.
+	namedGo := ""
+	if len(args) == 3 {
+		namedGo = args[2]
+	}
+	goWas := ""
+	if isGo(tool) {
+		goWas = tools.GoToolchain(tool)
+	}
+	goNext, err := nextGo(ctx, isGo(tool), namedGo, latestGo)
+	if err != nil {
+		return fmt.Errorf("%s: %w", tool, err)
+	}
+	if !(tools.Drift{Pinned: was, Latest: version, PinnedGo: goWas, LatestGo: goNext}).Behind() {
+		_, err := fmt.Fprintf(out, "%s is already at %s\n", tool, withGo(was, goWas))
+		return err
 	}
 
 	root, err := repoRoot()
 	if err != nil {
-		fail("%v", err)
+		return err
 	}
 
 	switch {
 	case isBinary(tool):
 		err = bumpBinary(ctx, root, tool, was, version)
 	case isGo(tool):
-		err = bumpConst(filepath.Join(root, "internal/tools/gotool.go"),
-			"govulncheckVersion", was, version)
+		err = bumpGo(filepath.Join(root, "internal/tools/gotool.go"), was, version, goWas, goNext)
 	case isPython(tool):
 		err = bumpPython(root, tool, was, version)
 	case isNode(tool):
@@ -94,14 +161,173 @@ func main() {
 		err = fmt.Errorf("%s: nothing here knows how it is packaged", tool)
 	}
 	if err != nil {
-		fail("%v", err)
+		return err
 	}
-	fmt.Printf("%s: %s to %s\n", tool, was, version)
+	_, err = fmt.Fprintf(out, "%s: %s to %s\n", tool, withGo(was, goWas), withGo(version, goNext))
+	return err
+}
+
+// upstreamLatest is what each of the two pins outside the manifest is published at now, replaced in
+// tests.
+var upstreamLatest = func(ctx context.Context, pin string) (string, error) {
+	if pin == tools.KICSRow {
+		return tools.LatestKICS(ctx, nil)
+	}
+	g, err := latestGo(ctx, nil)
+	return strings.TrimPrefix(g, "go"), err
+}
+
+// bumpPin moves the KICS image or the build Go to named, or to what its upstream publishes now, and
+// says what it did. For KICS, digest names the image the proof ran; without it, the digest is the
+// one the registry serves for the tag now. The Go takes none.
+func bumpPin(ctx context.Context, root, pin, named, digest string,
+	latest func(context.Context, string) (string, error)) (string, error) {
+	was := tools.KICSVersion
+	if pin == tools.GoRow {
+		was = strings.TrimPrefix(tools.BuildGo, "go")
+	}
+	version := strings.TrimPrefix(strings.TrimPrefix(named, "go"), "v")
+	if named == "" {
+		v, err := latest(ctx, pin)
+		if err != nil {
+			return "", err
+		}
+		version = v
+	}
+	// Held to the shape of a version whether typed or read off the network, because it is written
+	// into files and an image reference.
+	if !versionLike.MatchString(version) {
+		return "", fmt.Errorf("%q is not a version; expected digits and dots, as 1.2.3", version)
+	}
+	if pin == tools.GoRow {
+		if digest != "" {
+			return "", fmt.Errorf("the Go is a release, not an image, so %q cannot be its digest", digest)
+		}
+		if version == was {
+			return fmt.Sprintf("go is already at %s", was), nil
+		}
+		if err := bumpBuildGo(ctx, root, was, version); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("go: %s to %s", was, version), nil
+	}
+	b := liveKICS
+	if digest != "" {
+		// Named because a tag can be pushed again, and the proof ran one build: the image the pull
+		// request pins is that build, whatever the tag names by the time it is opened.
+		if !digestLike.MatchString(digest) {
+			return "", fmt.Errorf("%q is not an image digest; expected sha256:<64 hex>", digest)
+		}
+		b.digest = func(context.Context, string) (string, error) { return digest, nil }
+	}
+	image, err := bumpKICS(ctx, root, was, version, b)
+	if err != nil {
+		return "", err
+	}
+	if image == tools.KICSImage {
+		return fmt.Sprintf("kics is already at %s", image), nil
+	}
+	return fmt.Sprintf("kics: %s to %s", tools.KICSImage, image), nil
+}
+
+// nextGo is the Go a bump moves a tool to: the one named, which is the one a proof ran, and otherwise
+// the newest stable patch. Empty for a tool Draugr does not build with Go, which cannot be given one. An empty
+// name is no name, because the workflow passes each tool's Go whether it has one or not.
+func nextGo(ctx context.Context, goBuilt bool, named string,
+	latest func(context.Context, *http.Client) (string, error)) (string, error) {
+	if !goBuilt {
+		if named != "" {
+			return "", fmt.Errorf("draugr does not build this tool with Go, so %q cannot be its Go", named)
+		}
+		return "", nil
+	}
+	if named != "" {
+		if !goLike.MatchString(named) {
+			return "", fmt.Errorf("%q is not a Go release; expected the shape go1.27.4", named)
+		}
+		return named, nil
+	}
+	newest, err := latest(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("the newest Go: %w", err)
+	}
+	return newest, nil
+}
+
+// describe is the text of the `entry` and `heading` forms, and false for any other arguments.
+func describe(args []string) (string, bool) {
+	if len(args) != 6 {
+		return "", false
+	}
+	tool, from, fromGo, to, toGo := args[1], args[2], args[3], args[4], args[5]
+	switch args[0] {
+	case "entry":
+		return changelogEntry(tool, from, fromGo, to, toGo), true
+	case "heading":
+		return proofHeading(tool, from, fromGo, to, toGo), true
+	}
+	return "", false
+}
+
+// changelogEntry is a bump's line in the release notes. It names the Go only where the Go moved, so a
+// bump of the Go alone does not read as a version that moved to itself.
+func changelogEntry(tool, from, fromGo, to, toGo string) string {
+	switch {
+	case tool == tools.KICSRow && from == to:
+		return fmt.Sprintf("- **The `kics` scanner runs KICS %s from the image its tag names now**, "+
+			"which Checkmarx published again under the same tag.", to)
+	case tool == tools.KICSRow:
+		return fmt.Sprintf("- **The `kics` scanner runs KICS %s**, which was pinned at %s.", to, from)
+	case tool == tools.GoRow:
+		return fmt.Sprintf("- **Draugr is built with Go %s**, which was built with %s.", to, from)
+	case fromGo == toGo:
+		return fmt.Sprintf("- **`draugr tools install` fetches %s %s**, which was pinned at %s.", tool, to, from)
+	case from == to:
+		return fmt.Sprintf("- **`draugr tools install` builds %s %s with %s**, which was built with %s.", tool, to, toGo, fromGo)
+	}
+	return fmt.Sprintf("- **`draugr tools install` builds %s %s with %s**, which was pinned at %s and built with %s.",
+		tool, to, toGo, from, fromGo)
+}
+
+// proofHeading is the heading over a bump's proof in the pull request, naming the Go where it moved.
+func proofHeading(tool, from, fromGo, to, toGo string) string {
+	if fromGo == toGo {
+		return fmt.Sprintf("### `%s` %s → %s", tool, from, to)
+	}
+	return fmt.Sprintf("### `%s` %s → %s", tool, withGo(from, fromGo), withGo(to, toGo))
+}
+
+// withGo is a version and, for a Go-built tool, the Go it is built with.
+func withGo(v, goRelease string) string {
+	if goRelease == "" {
+		return v
+	}
+	return v + " built with " + goRelease
+}
+
+// bumpGo moves a Go-built tool's two pins in gotool.go, each only where it moved: the tool's
+// release and the Go it is built with.
+func bumpGo(path, was, version, goWas, goNext string) error {
+	if was != version {
+		if err := bumpConst(path, "govulncheckVersion", was, version); err != nil {
+			return err
+		}
+	}
+	if goWas != goNext {
+		return bumpConst(path, "govulncheckToolchain", goWas, goNext)
+	}
+	return nil
 }
 
 // versionLike is what a pinned version may look like. Every upstream here publishes dotted
 // numbers, and anything else is either a mistake or an attempt to reach somewhere else.
 var versionLike = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+
+// digestLike is what a named image digest may look like.
+var digestLike = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+// goLike is what a named Go release may look like, as go.dev names one.
+var goLike = regexp.MustCompile(`^go[0-9]+(\.[0-9]+)*$`)
 
 // known reports whether this is a tool the manifest pins.
 func known(name string) bool {
@@ -118,14 +344,18 @@ func isGo(name string) bool     { _, ok := tools.GoTool(name); return ok }
 func isPython(name string) bool { _, ok := tools.PythonTool(name); return ok }
 func isNode(name string) bool   { _, ok := tools.NodeTool(name); return ok }
 
-func fail(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "pinbump: "+format+"\n", args...)
-	os.Exit(1)
-}
+// command and commandContext start the tools pinbump runs, replaced in tests. latestOf and latestGo
+// ask the upstreams, as `tools outdated` does.
+var (
+	command        = exec.Command
+	commandContext = exec.CommandContext
+	latestOf       = tools.Latest
+	latestGo       = tools.LatestGo
+)
 
 // repoRoot is the checkout this is running inside.
 func repoRoot() (string, error) {
-	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	out, err := command("git", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return "", fmt.Errorf("finding the repository root: %w", err)
 	}
@@ -139,8 +369,9 @@ var (
 	templateAt = regexp.MustCompile(`URLTemplate:(\s+)"([^"]+)"`)
 	// digestAt finds a recorded hash.
 	digestAt = regexp.MustCompile(`SHA256:(\s+)"([a-f0-9]{64})"`)
-	// versionAt finds the pinned version.
-	versionAt = regexp.MustCompile(`Version: "([^"]+)"`)
+	// versionAt finds the pinned version. gofmt aligns the key under a longer one beside it, so the
+	// spacing after the colon varies from block to block, and the rewrite keeps whatever it found.
+	versionAt = regexp.MustCompile(`(?m)^(\t\tVersion:\s+)"([^"]+)"`)
 )
 
 // bumpBinary rewrites one tool's block in the manifest.
@@ -180,7 +411,7 @@ func bumpBinary(ctx context.Context, root, tool, was, version string) error {
 		fmt.Printf("  %s %s\n", name, sum)
 	}
 
-	body = versionAt.ReplaceAllString(body, `Version: "`+version+`"`)
+	body = versionAt.ReplaceAllString(body, `${1}"`+version+`"`)
 	// URLs are rebuilt from the template rather than string-replaced on the old version, which
 	// would also rewrite a version that happens to appear inside a path.
 	for _, m := range templateAt.FindAllStringSubmatch(body, -1) {
@@ -327,7 +558,7 @@ func bumpPython(root, tool, was, version string) error {
 		return err
 	}
 	gen := filepath.Join(root, "internal/tools/pythonpins/generate.py")
-	cmd := exec.Command("python3", gen, tool, version) // #nosec G204 G702 -- the generator is this checkout's, and both arguments are validated above
+	cmd := command("python3", gen, tool, version) // #nosec G204 G702 -- the generator is this checkout's, and both arguments are validated above
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("regenerating the %s pins: %w", tool, err)
@@ -366,7 +597,7 @@ func bumpNode(root, tool, was, version string) error {
 	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(next), 0o600); err != nil {
 		return err
 	}
-	cmd := exec.Command("npm", "install", "--package-lock-only", "--ignore-scripts")
+	cmd := command("npm", "install", "--package-lock-only", "--ignore-scripts")
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("resolving %s@%s: %w", tool, version, err)

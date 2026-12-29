@@ -1,4 +1,43 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "default",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "882668f7802802b6",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 1,
+          "path": "default/requirements.txt",
+          "repository": "./options-trivy-fs"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "default/requirements.txt:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "default": {},
+    "os-only": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -49,6 +88,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -68,6 +112,15 @@
       "url": "./options-trivy-fs"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "trivy-fs",
@@ -85,7 +138,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "default",
+        "os-only"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./options-trivy-fs"
+    }
+  ],
   "verdict": "fail"
 }

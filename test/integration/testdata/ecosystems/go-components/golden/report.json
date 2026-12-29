@@ -1,4 +1,90 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v1.6.6"
+      ],
+      "from": "v1.6.5",
+      "id": "01c84d0b58250645",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "go.mod",
+          "repository": "./go-components"
+        },
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "tools/go.mod",
+          "repository": "./go-components"
+        }
+      ],
+      "package": "github.com/tidwall/gjson",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-36067"
+      ],
+      "severity": "high",
+      "target": "v1.6.6",
+      "title": "Upgrade github.com/tidwall/gjson v1.6.5",
+      "versioning": "go",
+      "where": [
+        "go.mod:5",
+        "tools/go.mod:5"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "worker",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v1.6.6"
+      ],
+      "from": "v1.6.5",
+      "id": "f640645902f4c3e5",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "tools/go.mod",
+          "repository": "./go-components"
+        },
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "go.mod",
+          "repository": "./go-components"
+        }
+      ],
+      "package": "github.com/tidwall/gjson",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-36067"
+      ],
+      "severity": "high",
+      "target": "v1.6.6",
+      "title": "Upgrade github.com/tidwall/gjson v1.6.5",
+      "versioning": "go",
+      "where": [
+        "tools/go.mod:5",
+        "go.mod:5"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "worker": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -52,12 +138,18 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
-    "p1": 1,
-    "p2": 1,
+    "distinct": 1,
+    "p1": 2,
+    "p2": 0,
     "p3": 0,
     "p4": 0
   },
@@ -68,12 +160,12 @@
         "analyzer": "govulncheck",
         "reachable": 2,
         "unknown": 0,
-        "unreachable": 2
+        "unreachable": 0
       }
     ],
     "reachable": 2,
     "unknown": 0,
-    "unreachable": 2
+    "unreachable": 0
   },
   "release": {
     "version": "1.0"
@@ -82,6 +174,15 @@
     {
       "revision": "<cleared>",
       "url": "./go-components"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -113,7 +214,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 8,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 8
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "worker"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./go-components"
+    }
+  ],
   "verdict": "fail"
 }

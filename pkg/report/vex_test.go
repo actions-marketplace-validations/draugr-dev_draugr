@@ -69,7 +69,6 @@ func TestVEXUndeclaredSuppressionIsAffectedNotNotAffected(t *testing.T) {
 	doc := buildVEX(vexData(vexResult("CVE-2024-0001", &sarif.Suppression{
 		Kind:          "external",
 		Justification: "Not reachable in our configuration.",
-		AcceptedBy:    "sec@acme.example",
 		Expires:       "2026-12-31",
 	})))
 
@@ -84,8 +83,14 @@ func TestVEXUndeclaredSuppressionIsAffectedNotNotAffected(t *testing.T) {
 		t.Errorf("affected must carry neither justification nor impact_statement, got %q / %q",
 			st.Justification, st.ImpactStatement)
 	}
-	if want := "accepted by sec@acme.example; expires 2026-12-31"; st.StatusNotes != want {
+	if want := "expires 2026-12-31"; st.StatusNotes != want {
 		t.Errorf("status_notes = %q, want %q", st.StatusNotes, want)
+	}
+	plain := buildVEX(vexData(vexResult("CVE-2024-0002", &sarif.Suppression{
+		Kind: "external", Justification: "x",
+	})))
+	if got := plain.Statements[0].StatusNotes; got != "" {
+		t.Errorf("status_notes = %q, want none without an expiry", got)
 	}
 }
 
@@ -193,10 +198,15 @@ func TestVEXOnlyVulnerabilityFindingsBecomeStatements(t *testing.T) {
 	for _, id := range []string{
 		"CVE-2024-0001", "CVE-2024-12345", "GHSA-jfh8-c2jp-5v3q",
 		"OSV-2023-1", "RUSTSEC-2021-0079", "GO-2024-1234",
+		"NSWG-ECO-408", "retirejs:jquery:11974",
 	} {
 		doc := buildVEX(vexData(vexResult(id, nil)))
 		if len(doc.Statements) != 1 {
 			t.Errorf("%q produced no statement; it is a vulnerability identifier", id)
+			continue
+		}
+		if name := doc.Statements[0].Vulnerability.Name; name != id {
+			t.Errorf("%q became a statement about %q, want the rule id", id, name)
 		}
 	}
 }
@@ -349,5 +359,64 @@ func TestVEXProductLeavesANonPurlAlone(t *testing.T) {
 	d.VEX = &saga.VEXConfig{Product: "https://acme.example/products/api"}
 	if got := buildVEX(d).Statements[0].Products[0].ID; got != "https://acme.example/products/api" {
 		t.Errorf("product = %q, want it untouched", got)
+	}
+}
+
+// A supplier's claim excuses a finding in the run, but this document is published over the
+// project's name, so it says what the project itself knows, under_investigation, and names whose
+// claim it is. The project's own not_affected on another CVE stays its own statement.
+func TestVEXAnImportedClaimIsNotRepublishedAsTheProjectsOwn(t *testing.T) {
+	doc := buildVEX(vexData(
+		vexResult("CVE-2016-2781", &sarif.Suppression{
+			Kind:             "external",
+			Origin:           sarif.OriginVEX,
+			Author:           "Example Base Images",
+			Asserted:         "2026-03-01T12:00:00Z",
+			Source:           "vendor/base-image.openvex.json",
+			VEXStatus:        saga.VEXNotAffected,
+			VEXJustification: "vulnerable_code_not_in_execute_path",
+		}),
+		vexResult("CVE-2018-1000656", &sarif.Suppression{
+			Kind:             "external",
+			Origin:           sarif.OriginSaga,
+			Justification:    "Flask's JSON decoding is never reached with untrusted input.",
+			Expires:          "2027-01-01",
+			VEXStatus:        saga.VEXNotAffected,
+			VEXJustification: "vulnerable_code_not_in_execute_path",
+		}),
+	))
+	got := map[string]vexStatement{}
+	for _, st := range doc.Statements {
+		got[st.Vulnerability.Name] = st
+	}
+
+	imported := got["CVE-2016-2781"]
+	if imported.Status != saga.VEXUnderInvestigation || imported.Justification != "" {
+		t.Errorf("imported claim = %+v, want under_investigation with no justification of ours", imported)
+	}
+	const want = "Example Base Images asserts not_affected (vulnerable_code_not_in_execute_path) in " +
+		"vendor/base-image.openvex.json, 2026-03-01; not this project's analysis"
+	if imported.StatusNotes != want {
+		t.Errorf("status_notes = %q\nwant          %q", imported.StatusNotes, want)
+	}
+
+	own := got["CVE-2018-1000656"]
+	if own.Status != saga.VEXNotAffected || own.Justification != "vulnerable_code_not_in_execute_path" || own.StatusNotes != "expires 2027-01-01" {
+		t.Errorf("own decision = %+v, want its not_affected kept", own)
+	}
+}
+
+// A claim whose document gives no author, no source or a date that is not a timestamp still says
+// whose it is not, and never invents the missing parts.
+func TestVEXAnImportedClaimNamesOnlyWhatItsDocumentSaid(t *testing.T) {
+	doc := buildVEX(vexData(vexResult("CVE-2024-0001", &sarif.Suppression{
+		Kind: "external", Origin: sarif.OriginVEX, Asserted: "spring 2026", VEXStatus: saga.VEXFixed,
+	})))
+	st := doc.Statements[0]
+	if st.Status != saga.VEXUnderInvestigation {
+		t.Errorf("status = %q, want under_investigation", st.Status)
+	}
+	if want := "A supplier asserts fixed, spring 2026; not this project's analysis"; st.StatusNotes != want {
+		t.Errorf("status_notes = %q, want %q", st.StatusNotes, want)
 	}
 }

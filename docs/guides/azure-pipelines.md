@@ -33,14 +33,18 @@ steps:
 That installs Draugr, provisions the scanners, scans, gates a pull request on what it introduced,
 and publishes findings to the Tests tab.
 
+A pull request that adds the repository's first descriptor has none on the target branch, and is
+compared against no findings instead: every finding is new and the gate applies to them.
+
 | Parameter | Default | |
 |---|---|---|
 | `saga` | `draugr.saga.yaml` | the descriptor to scan |
 | `mode` | `auto` | `auto` (scan on push, diff on a pull request), `scan`, or `diff` |
 | `version` | latest | pin a release. **do this for real pipelines** |
 | `tools` | `true` | provision the scanners the controls need |
-| `failOnNewPriority` | `P1` | fail a pull request on a new finding at or above this priority |
+| `failOnNewPriority` | `P1` | fail a pull request on a new finding at or above this priority. Set it empty to apply the descriptor's [`config.gate.failOnNew`](../reference/saga-schema.md#configgate) instead, which a release without `draugr diff --saga` ignores |
 | `diffView` | `findings` | what the pull-request comment says: a row per finding, or `actions` grouped into the things somebody would do |
+| `trustDescriptorChange` | | the digest a failing diff printed for the pull request's descriptor, which then decides the gate in place of the base's. See [when a pull request changes its own descriptor](pr-diff.md#when-a-pull-request-changes-its-own-descriptor) |
 | `publishResults` | `true` | Tests tab and build artifacts |
 
 **Copy it rather than referencing it remotely.** Azure can pull a template from a GitHub
@@ -61,6 +65,8 @@ a pull request. Skip them and everything else still works.
 
 Draugr names both in its error messages, so a failure points at the fix.
 
+To scan an image before pushing it, see [Scanning an image before it is pushed](../../internal/controllers/images.md#scanning-an-image-before-it-is-pushed).
+
 ## Pull requests
 
 **Azure Repos ignores `pr:` in YAML.** Silently, no build, no warning. Pull-request builds come from
@@ -69,8 +75,12 @@ Bitbucket, which is why the key exists.)
 
 ### A sticky comment
 
-Add the publisher to the Saga and the Markdown report goes on the pull request, updated in place
-on each push rather than stacking a copy per run:
+The template posts one for you: `Gate on new findings` puts what the pull request introduced on it,
+updated in place on each push rather than stacking a copy per run. Its scans run with `--no-publish`
+on a pull-request build, so a publisher in the descriptor posts nothing there.
+
+In a pipeline you write yourself, add the publisher to the Saga and the Markdown report goes on the
+pull request:
 
 ```yaml
 config:
@@ -80,7 +90,7 @@ config:
 
 Everything else defaults from the pipeline environment, and off a pull request it does nothing, so
 the same descriptor works on push builds and on a laptop. `SYSTEM_ACCESSTOKEN` must be mapped into
-the step (the template does this); Azure does not expose it to scripts by default.
+the step; Azure does not expose it to scripts by default.
 
 `config.publishers` is what a destination delivers; `--report` is what gets written to disk. Different
 destinations, so the `markdown` entry above is what the comment needs regardless of `--report`.
@@ -98,10 +108,10 @@ thread. It is created active, like any other.
       target="${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
 
       git checkout -q --detach "origin/$target"
-      draugr scan draugr.saga.yaml --no-gate --report sarif -o "$(Pipeline.Workspace)/base"
+      draugr scan draugr.saga.yaml --no-gate --no-publish --report sarif -o "$(Pipeline.Workspace)/base"
 
       git checkout -q --detach "$BUILD_SOURCEVERSION"
-      draugr scan draugr.saga.yaml --no-gate --report sarif -o "$(Pipeline.Workspace)/head"
+      draugr scan draugr.saga.yaml --no-gate --no-publish --report sarif -o "$(Pipeline.Workspace)/head"
 
       draugr diff "$(Pipeline.Workspace)/base/results.sarif" \
                   "$(Pipeline.Workspace)/head/results.sarif" \
@@ -117,12 +127,14 @@ do, so six advisories in one library are one upgrade; drop it for a row per find
 template takes it as `diffView`, which also handles an older pinned `version` that does not have
 the flag.
 
-Three details that are easy to get wrong:
+Four details that are easy to get wrong:
 
 - **`--no-gate` on both scans.** A scan exits non-zero on `FAIL`, which under `set -e` kills the
   step before the diff runs, and the base scan fails on any repository with a backlog. `--no-gate`
   suppresses the verdict's exit code only; a scan that could not *run* still fails. `|| true`
   cannot tell those apart.
+- **`--no-publish` on both scans.** Without it each scan runs the descriptor's publishers on code
+  that has not merged, beside the comment the diff posts.
 - **`$BUILD_SOURCEVERSION` to get back.** A pull-request build checks out `refs/pull/N/merge`,
   which is on no branch, so `git checkout -` cannot find its way home.
 - **Priority, not severity.** `--fail-on-new` takes a band, which folds in the component's exposure and
@@ -136,7 +148,10 @@ the delta. See [gate PRs on new findings](pr-diff.md) for how findings are match
 
 `--report junit` writes `report.junit.xml`, and `PublishTestResults@2` renders each finding as a
 failed test, control and scanner as the suite, rule and location as the name. Each failure carries
-the description and a link to the advisory, so a CVE number is something you can follow.
+the description, the upgrade that clears every failing finding on that package, and a link to the
+advisory, so a CVE number is something you can follow. With `--base` and a [gate on new
+findings](../reference/cli.md#gating-on-new-findings), only the new findings that met the gate fail,
+which are the ones the exit code fails on.
 
 Two conditions matter:
 
@@ -158,9 +173,62 @@ readable and commented; the two things worth knowing are that `install.sh` puts 
 `prependpath` on a hosted agent, and that `fetchDepth: 0` is required, since a diff needs the base
 branch's commit.
 
+## Server
+
+The [`draugr-api` publisher](reports-and-publishers.md#a-server-that-keeps-your-runs) sends each run
+to a Draugr server, which keeps it with the runs before it. Without a server, the scan still decides
+the verdict and the gate.
+
+Create an ingest token for the project on your server. It is write-only and scoped to that project.
+
+[Publish runs to a Draugr server](publish-to-a-draugr-server.md) goes from creating the token to the
+first run in the console. The hosted server, [app.draugr.dev](https://app.draugr.dev), takes sign-ups
+by invitation for now, and you can [ask for one](https://draugr.dev/contact/?about=early-access). A
+server you run yourself works the same way at its own address.
+
+Keep it as a secret variable named `DRAUGR_API_TOKEN`, on the pipeline or in a variable group under
+*Pipelines → Library*. A group reaches the pipeline once it is linked:
+
+```yaml
+# azure-pipelines.yml
+variables:
+  - group: draugr-server   # holds DRAUGR_API_TOKEN, marked secret
+```
+
+Azure gives a script a secret variable only when the step maps it, so add both variables to the
+`Scan` step's `env:` in your copy of `.azure/draugr.yml`:
+
+```yaml
+# .azure/draugr.yml, the Scan step
+env:
+  SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+  DRAUGR_API_URL: https://draugr.acme.example
+  DRAUGR_API_TOKEN: $(DRAUGR_API_TOKEN)
+```
+
+Put the address on that step with the token, rather than in a pipeline variable: a pipeline variable
+reaches every step, and a scan that publishes with one and not the other fails.
+
+The template publishes from push builds only, as the GitHub Action and the GitLab template do. On a
+pull-request build every scan runs with `--no-publish`, so a pull request's run never reaches the
+server.
+
+Add the publisher to the descriptor, beside any it already has:
+
+```yaml
+# draugr.saga.yaml
+config:
+  publishers:
+    - kind: draugr-api
+```
+
 ## Several repositories
 
-A Saga's `url` takes a local path, so let the agent check them out:
+A Saga's `url` takes a local path, so let the agent check them out. With more than one
+`checkout`, Azure puts each repository in a directory named after it under
+`$(Build.SourcesDirectory)`, and steps run in `$(Build.SourcesDirectory)`. A relative `url`
+resolves against where Draugr runs, so each one names its checkout's directory. Here the pipeline's
+own repository is `storefront`:
 
 ```yaml
 # azure-pipelines.yml
@@ -170,17 +238,27 @@ resources:
       type: git
       name: integration/payments
 steps:
-  - checkout: self
-  - checkout: payments
+  - checkout: self                      # $(Build.SourcesDirectory)/storefront
+  - checkout: payments                  # $(Build.SourcesDirectory)/payments
+  - template: .azure/draugr.yml
+    parameters:
+      saga: storefront/draugr.saga.yaml
+      mode: scan
 ```
 
 ```yaml
-# draugr.saga.yaml
+# storefront/draugr.saga.yaml
 components:
+  - name: storefront
+    repositories:
+      - url: storefront
   - name: payments
     repositories:
-      - url: ../payments        # relative to the descriptor, not the working directory
+      - url: payments
 ```
+
+`mode: scan`, because the pull-request diff checks out the base branch in the working directory,
+which here is no repository.
 
 A remote `url:` also works, Draugr shells out to `git`, so it behaves exactly as `git clone` would
 on that agent. Letting `checkout:` do it is simpler and keeps Azure's credentials in play.

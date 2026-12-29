@@ -27,7 +27,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/draugr-dev/draugr/internal/version"
+	"github.com/draugr-dev/draugr/pkg/config"
 	"github.com/draugr-dev/draugr/pkg/engine"
+	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/surveyor"
 )
 
@@ -82,6 +84,28 @@ type Options struct {
 	// Surveyors supplies the discovery plugins. Empty disables survey and list_surveyors, so a
 	// caller embedding this server chooses whether it may reach a cluster or a forge at all.
 	Surveyors *surveyor.Registry
+	// Config merges Draugr's configuration into each descriptor scan and check_tools read, and
+	// gives scan its scan.* settings. `draugr mcp` passes the function `draugr scan` calls. Nil
+	// reads no configuration.
+	Config ConfigLoader
+}
+
+// ConfigLoader merges the configuration in effect into a descriptor, the way `draugr scan` merges
+// it: draugr.config.yaml in the process's working directory over ~/.draugr/config.yaml, or the one
+// file --config or $DRAUGR_CONFIG names. It returns the scan.* settings those files resolve to, and
+// the error `draugr scan` would refuse a file with.
+//
+// A function rather than a call into the CLI's loader because the CLI imports this package. The
+// function is the loader itself, so a scan from an assistant and one from a terminal in the same
+// directory read the same files and refuse the same mistakes.
+type ConfigLoader func(ctx context.Context, model *saga.Model) (config.ScanSettings, error)
+
+// apply runs the loader, when there is one. Without one every scan.* setting is unset.
+func (c ConfigLoader) apply(ctx context.Context, model *saga.Model) (config.ScanSettings, error) {
+	if c == nil {
+		return config.ScanSettings{}, nil
+	}
+	return c(ctx, model)
 }
 
 // serverName is how Draugr identifies itself to a client.
@@ -148,11 +172,15 @@ func NewServer(opts Options) (*mcp.Server, error) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "get_saga_schema",
-		Description: "Return the JSON Schema for the Saga descriptor (*.saga.yaml) that this " +
-			"build of Draugr enforces. Use it to write or correct a descriptor rather than " +
-			"guessing at field names, the schema is the authority, and it rejects unknown keys.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, SchemaOutput, error) {
-		out, err := GetSchema()
+		Description: "Describe a field of the Saga descriptor (*.saga.yaml) as this build of " +
+			"Draugr enforces it: its JSON Schema, what it means and the values it accepts. " +
+			"Call it with no field for an outline of every field, then with the one you need, " +
+			"such as components.exposure. Paths run through lists and maps without an index: " +
+			"components.exposure, accounts.provider. Use it to write or correct a descriptor rather than " +
+			"guessing at field names or values: the schema is the authority, and it rejects " +
+			"unknown keys.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in SchemaInput) (*mcp.CallToolResult, SchemaOutput, error) {
+		out, err := GetSchema(in.Field)
 		return nil, out, err
 	})
 
@@ -167,10 +195,12 @@ func NewServer(opts Options) (*mcp.Server, error) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "check_tools",
 		Description: "Report which external scanners Draugr can find on this machine, and what " +
-			"to run if any are missing. Call this when a scan fails or before suggesting one: a " +
+			"to run if any are missing. Pass the path of the Saga descriptor to check only the " +
+			"tools a scan of it runs, the ones `draugr doctor` requires; without a path, every " +
+			"tool Draugr knows about is checked. Call this when a scan fails or before suggesting one: a " +
 			"control whose scanner is absent cannot run, and Draugr reports that as a failure " +
 			"rather than a pass. This only looks, it will not install anything.",
-	}, CheckToolsTool)
+	}, checkToolsTool(reg, opts.Config))
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "feeds_status",
@@ -191,11 +221,18 @@ func NewServer(opts Options) (*mcp.Server, error) {
 	}, ExplainRuleTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "fix_list",
-		Description: "Turn a report into the things to do about it, most urgent first, each " +
-			"saying how many findings it clears. Ask this rather than summarize_report when " +
-			"the question is what to change: one upgrade usually clears many findings, and an " +
-			"image somebody else publishes is one action however many packages are wrong " +
-			"inside it.",
+		Description: "Turn a report into the things to do about it, one list per kind of work " +
+			"(bump a dependency, change the code, change the infrastructure, rotate a credential, " +
+			"wait for a release, decide), each most urgent first, each action saying how many " +
+			"findings it clears and what it ranks by. Every action is returned unless limit is set. " +
+			"Name the head of each list that applies: the lists are in a fixed order of kind, only " +
+			"priority compares an action in one list with an action in another, and which list to " +
+			"work from is the reader's choice. Name every action tied with the head of a list, not " +
+			"only the first. Actions tie when they have the same priority, exploitation, severity " +
+			"and number of findings cleared, and their order among themselves carries no meaning. Ask " +
+			"this rather than summarize_report when the question is what to change: one upgrade " +
+			"usually clears many findings, and an image somebody else publishes is one action " +
+			"however many packages are wrong inside it.",
 	}, FixListTool)
 	if opts.Surveyors != nil {
 		mcp.AddTool(s, &mcp.Tool{
@@ -220,18 +257,24 @@ func NewServer(opts Options) (*mcp.Server, error) {
 			"resolved. Ask this rather than summarize_report when the question is whether a " +
 			"change made things worse: a project with inherited findings answers 'what is " +
 			"wrong' the same way before and after, which says nothing about the change. Give " +
-			"failOnNew to learn whether a pull request gate would fail.",
+			"failOnNew to learn whether a pull request gate would fail. A severity in failOnNew " +
+			"is compared with each new finding's rankedSeverity, not its severity.",
 	}, DiffReportsTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "summarize_report",
-		Description: "Read an existing Draugr report (results.sarif or report.json) and return " +
+		Description: "Read the results.sarif an earlier draugr scan wrote and return " +
 			"its findings ranked by priority, deduplicated, with the rule documentation link " +
-			"for each. This is the cheap way to answer 'what should I fix first?', it reads a " +
-			"scan that already happened rather than starting a new one. A finding the project " +
-			"accepted comes back in accepted, with who decided, why and until when; report it as " +
-			"a decision and do not propose fixing it. It covers the controls " +
+			"for each. Answers 'what should I fix first?' from a scan that already ran, without " +
+			"starting a new one. A severity gate such as --fail-on high judges each finding's " +
+			"rankedSeverity, not its severity, which is the scanner's rating. A finding the project " +
+			"accepted comes back in accepted, with why, until when and the file and line that " +
+			"record the decision; report it as a decision and do not propose fixing it. The " +
+			"git history of a descriptor rule's line records who wrote it, and report.json " +
+			"carries that history in descriptor.exclusions[].gitHistory. It covers the controls " +
 			"that scan ran and nothing else, so treat it as a floor to build on rather than a " +
-			"complete account of a codebase's security.",
+			"complete account of a codebase's security. Given a report.json, read the " +
+			"results.sarif in the same directory, since report.json holds the verdict and the fix list " +
+			"and names each finding only by its fingerprint.",
 	}, SummarizeReportTool)
 
 	if opts.Scan != ScanOff {
@@ -251,7 +294,11 @@ func NewServer(opts Options) (*mcp.Server, error) {
 		desc := "Run a scan for a Saga descriptor and return the verdict with findings " +
 			"ranked by priority. This is expensive and has side effects: it clones " +
 			"repositories, executes external scanners and reaches the network. Prefer " +
-			"summarize_report when a recent report already exists.\n\n" +
+			"summarize_report when a recent report already exists. A severity gate in the " +
+			"verdict judges each finding's rankedSeverity, not its severity. The scan merges " +
+			"draugr.config.yaml from the server's working directory, as `draugr scan` does. " +
+			"This tool has no flags: set scan.jobs, scan.limitToolThreads or scan.shareWorkers " +
+			"in that file instead.\n\n" +
 			"Scope: this runs the controls the descriptor declares over the components it " +
 			"declares, and nothing else. It is a reproducible floor, not a substitute for " +
 			"reading the code. It does not reason about trust boundaries, whether a build " +
@@ -268,7 +315,7 @@ func NewServer(opts Options) (*mcp.Server, error) {
 				"sending data to a third party, or whose results are delivered off this machine, " +
 				"asks the user to approve it first."
 		}
-		mcp.AddTool(s, &mcp.Tool{Name: "scan", Description: desc}, scanTool(reg, opts.Scan))
+		mcp.AddTool(s, &mcp.Tool{Name: "scan", Description: desc}, scanTool(reg, opts.Scan, opts.Config))
 	}
 	return s, nil
 }

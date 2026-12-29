@@ -1,7 +1,71 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "go-submodule",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v1.6.6"
+      ],
+      "from": "v1.6.5",
+      "id": "e4cbc1c97a5a08c4",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "service/go.mod",
+          "repository": "./go-submodule"
+        }
+      ],
+      "package": "github.com/tidwall/gjson",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-36067"
+      ],
+      "severity": "high",
+      "target": "v1.6.6",
+      "title": "Upgrade github.com/tidwall/gjson v1.6.5",
+      "versioning": "go",
+      "where": [
+        "service/go.mod:5"
+      ]
+    },
+    {
+      "clears": 2,
+      "component": "go-submodule",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "c821463fc43efe7d",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 20,
+          "path": "service/main.go",
+          "repository": "./go-submodule"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "G702",
+        "G204"
+      ],
+      "severity": "high",
+      "title": "Check who can set the command's arguments",
+      "where": [
+        "service/main.go:20"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "go-submodule": {}
+  },
   "controls": [
     {
-      "errors": 2,
+      "errors": 1,
       "highest": "high",
       "highestPriority": "P1",
       "name": "sast",
@@ -9,7 +73,7 @@
       "threshold": "",
       "total": 2,
       "verdict": "fail",
-      "warnings": 0
+      "warnings": 1
     },
     {
       "errors": 1,
@@ -45,12 +109,17 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
-    "p1": 3,
-    "p2": 0,
+    "p1": 2,
+    "p2": 1,
     "p3": 0,
     "p4": 0
   },
@@ -75,6 +144,15 @@
     {
       "revision": "<cleared>",
       "url": "./go-submodule"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -106,7 +184,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 4,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 4
   },
+  "targets": [
+    {
+      "components": [
+        "go-submodule"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./go-submodule"
+    }
+  ],
   "verdict": "fail"
 }

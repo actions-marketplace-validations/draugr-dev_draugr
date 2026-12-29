@@ -10,7 +10,7 @@ import (
 // TestOutputOptionsFromLetsFlagsWin covers the rule that makes a configured default safe: it is a
 // default, and typing a flag overrides it.
 func TestOutputOptionsFromLetsFlagsWin(t *testing.T) {
-	cfg := config.OutputSettings{View: "findings", Evidence: true, Top: 25}
+	cfg := config.OutputSettings{View: "findings", Evidence: new(true), Top: 25}
 
 	// Nothing typed: the file decides.
 	opts := scanOptions{setFlags: map[string]bool{}}
@@ -101,5 +101,31 @@ func TestResolveViewRefusesWhatItCannotRender(t *testing.T) {
 	old := scanOptions{view: "findings", group: "grouped", setFlags: map[string]bool{}}
 	if err := resolveView(&old); err == nil || !strings.Contains(err.Error(), "--view") {
 		t.Errorf("error = %v, want it to point at --view", err)
+	}
+}
+
+// A flag typed on the command line beats draugr.config.yaml, whichever flag it is. The record of
+// what was typed comes from the command itself here, as it does in a real run, rather than being
+// written by hand.
+func TestATypedOutputFlagBeatsTheConfiguration(t *testing.T) {
+	cmd := newScanCommand()
+	if err := cmd.ParseFlags([]string{"--view", "actions", "--top", "0", "--evidence=false"}); err != nil {
+		t.Fatal(err)
+	}
+	opts := scanOptions{view: "actions", setFlags: changedFlags(cmd)}
+	outputOptionsFrom(&opts, config.OutputSettings{View: "compact", Top: 20, Evidence: new(true)})
+	if opts.view != "actions" || opts.top != 0 || opts.evidence {
+		t.Errorf("view %q, top %d, evidence %v: the configuration overrode what was typed", opts.view, opts.top, opts.evidence)
+	}
+
+	// Nothing typed, and the configuration applies.
+	untyped := newScanCommand()
+	if err := untyped.ParseFlags(nil); err != nil {
+		t.Fatal(err)
+	}
+	opts = scanOptions{view: "findings", setFlags: changedFlags(untyped)}
+	outputOptionsFrom(&opts, config.OutputSettings{View: "compact", Top: 20, Evidence: new(true)})
+	if opts.view != "compact" || opts.top != 20 || !opts.evidence {
+		t.Errorf("view %q, top %d, evidence %v: the configuration was not applied", opts.view, opts.top, opts.evidence)
 	}
 }

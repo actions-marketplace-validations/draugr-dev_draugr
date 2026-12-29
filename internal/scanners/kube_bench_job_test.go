@@ -77,7 +77,7 @@ func TestKubeBenchJobInfo(t *testing.T) {
 func TestKubeBenchJobSpec(t *testing.T) {
 	s := NewKubeBenchJob().(kubeBenchJobScanner)
 	s.now = fixedNow
-	job := s.buildJob(nil)
+	job := s.buildJob(nil, "", jobPlacement{targets: splitTargets(defaultJobTargets)}, false)
 
 	pod := job.Spec.Template.Spec
 	if !pod.HostPID {
@@ -99,7 +99,7 @@ func TestKubeBenchJobSpec(t *testing.T) {
 			t.Errorf("mount %q is writable", m.Name)
 		}
 	}
-	// Pinned by digest. A tag is a mutable pointer. V0.15.6 can be repushed. So a tag alone is a scan
+	// Pinned by digest. A tag is a mutable pointer that can be repushed, so a tag alone is a scan
 	// whose result can change with nothing in the descriptor changing.
 	img := pod.Containers[0].Image
 	if !strings.Contains(img, "@sha256:") {
@@ -122,12 +122,17 @@ func TestKubeBenchJobSpec(t *testing.T) {
 func TestKubeBenchJobHonorsConfig(t *testing.T) {
 	s := NewKubeBenchJob().(kubeBenchJobScanner)
 	s.now = fixedNow
-	job := s.buildJob(plugin.Config{
+	// The benchmark is the cluster's, from its declaration; the rest are this scanner's settings.
+	cfg := plugin.Config{
 		"image":        "registry.example.com/kube-bench:v0.15.6",
 		"targets":      "node",
-		"benchmark":    "cis-1.9",
 		"nodeSelector": "node-role.kubernetes.io/control-plane=, kubernetes.io/os=linux",
-	})
+	}
+	plan := planJobs(context.Background(), twoNodeCluster(), cfg, "cis-1.9")
+	if len(plan.placements) != 1 {
+		t.Fatalf("a nodeSelector is the descriptor choosing the node, so one Job; got %+v", plan.placements)
+	}
+	job := s.buildJob(cfg, "cis-1.9", plan.placements[0], plan.rancher)
 	c := job.Spec.Template.Spec.Containers[0]
 	if c.Image != "registry.example.com/kube-bench:v0.15.6" {
 		t.Errorf("image = %q", c.Image)
@@ -189,7 +194,7 @@ func TestKubeBenchJobScan(t *testing.T) {
 		return raw, nil
 	}
 
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes", Ref: "prod"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{Cluster: "prod", Context: "prod"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +214,7 @@ func TestKubeBenchJobAlwaysCleansUp(t *testing.T) {
 	s.logs = func(context.Context, kubernetes.Interface, string, string) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF // the run failed after the Job was created
 	}
-	if _, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil); err == nil {
+	if _, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil); err == nil {
 		t.Fatal("expected the log failure to surface")
 	}
 	jobs, err := c.BatchV1().Jobs("default").List(context.Background(), metav1.ListOptions{})
@@ -221,7 +226,7 @@ func TestKubeBenchJobAlwaysCleansUp(t *testing.T) {
 	}
 }
 
-func TestKubeBenchJobRejectsNonInfraTargets(t *testing.T) {
+func TestKubeBenchJobRejectsNonKubernetesTargets(t *testing.T) {
 	_, err := NewKubeBenchJob().Scan(context.Background(), plugin.HostTarget{URL: "https://x"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "unsupported target") {
 		t.Errorf("want an unsupported-target error, got %v", err)
@@ -286,7 +291,7 @@ func TestJobLogsWithNoPod(t *testing.T) {
 func TestKubeBenchJobReportsClientFailure(t *testing.T) {
 	s := NewKubeBenchJob().(kubeBenchJobScanner)
 	s.client = func(string) (kubernetes.Interface, error) { return nil, io.ErrUnexpectedEOF }
-	if _, err := s.Scan(context.Background(), plugin.InfraTarget{}, nil); err == nil {
+	if _, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil); err == nil {
 		t.Error("expected the client failure to surface")
 	}
 }
@@ -298,9 +303,9 @@ func TestKubeBenchJobHonorsNamespace(t *testing.T) {
 	var sawNamespace string
 	s.logs = func(_ context.Context, _ kubernetes.Interface, ns, _ string) ([]byte, error) {
 		sawNamespace = ns
-		return []byte(`{"Controls":[]}`), nil
+		return []byte(`{"Controls":[{"id":"4","version":"cis-1.8","text":"Worker Node","tests":[]}]}`), nil
 	}
-	if _, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"},
+	if _, err := s.Scan(context.Background(), plugin.KubernetesTarget{},
 		plugin.Config{"namespace": "security"}); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +323,7 @@ func TestKubeBenchJobFindingsNameTheJobScanner(t *testing.T) {
 	}
 	s := jobScanner(completedCluster())
 	s.logs = func(context.Context, kubernetes.Interface, string, string) ([]byte, error) { return raw, nil }
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

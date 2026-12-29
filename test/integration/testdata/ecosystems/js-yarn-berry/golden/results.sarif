@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "js-yarn-berry",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./js-yarn-berry\"]",
+              "repositoryScopes": "[{\"url\":\"./js-yarn-berry\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./js-yarn-berry",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "js-yarn-berry",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "yarn",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./js-yarn-berry",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"

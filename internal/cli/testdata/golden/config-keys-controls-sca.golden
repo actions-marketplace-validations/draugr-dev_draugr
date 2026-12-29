@@ -1,0 +1,24 @@
+Key                                     Accepts                               Default
+controls.sca.enabled                    true or false                         off unless the descriptor turns it on
+controls.sca.cpeMatches                 suppress or report                    suppress
+controls.sca.devDependencies            suppress or report                    suppress
+controls.sca.nonShippingPaths           report or suppress                    report
+controls.sca.ownPackages                suppress or report                    suppress
+controls.sca.providedDependencies       suppress or report                    suppress
+controls.sca.trivyFs.enabled            true or false                         true
+controls.sca.trivyFs.dbRepository       a list                                -
+controls.sca.trivyFs.detectionPriority  precise or comprehensive              precise
+controls.sca.trivyFs.filePatterns       a list                                -
+controls.sca.trivyFs.includeDevDeps     true or false                         false
+controls.sca.trivyFs.pkgTypes           a list of os, library                 os, library
+controls.sca.trivyFs.resolveMaven       true or false                         false
+controls.sca.grypeFs.enabled            true or false                         false
+controls.sca.grypeFs.byCve              true or false                         true
+controls.sca.mendSca.enabled            true or false                         false
+controls.sca.mendSca.productToken       a string, required                    -
+controls.sca.mendSca.project            a string                              -
+controls.sca.mendSca.resultTimeout      a duration such as 90s, 15m or 1h30m  10m
+controls.sca.mendSca.settings           a mapping                             -
+controls.sca.osvScanner.enabled         true or false                         false
+controls.sca.retirejs.enabled           true or false                         false
+- no default of its own. `draugr controls sca --options` says what each option does.

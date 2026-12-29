@@ -49,17 +49,32 @@ func TestCommandGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"config-keys", func(t *testing.T, w *bytes.Buffer) {
+			if err := runConfigKeys(w, builtins.Registry(), "", false); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"config-keys-controls-sca", func(t *testing.T, w *bytes.Buffer) {
+			if err := runConfigKeys(w, builtins.Registry(), "controls.sca", false); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"tools-list", func(t *testing.T, w *bytes.Buffer) {
-			stubDetect(t, map[string]string{"trivy": "0.74.0", "git": "2.55.0", "gosec": "2.28.0"})
-			if err := runToolsList(context.Background(), w); err != nil {
+			// Every state a found tool can be in, whatever the pins are: trivy in Draugr's directory
+			// at its pin, grype there with a version it did not report, gosec behind the pin in a
+			// directory Draugr did not install it to, and git, which Draugr never installs.
+			bin, _ := listMachine(t,
+				map[string]string{"trivy": tools.PinnedVersion("trivy"), "grype": ""},
+				map[string]string{"git": "2.55.0", "gosec": "2.28.0"})
+			if err := runToolsList(context.Background(), w, bin); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"tools-install-plan", func(t *testing.T, w *bytes.Buffer) {
-			stubDetect(t, map[string]string{"trivy": "0.74.0"})
+			stubDetect(t, map[string]string{"trivy": tools.PinnedVersion("trivy")})
 			names := []string{"trivy", "gitleaks"}
 			writeInstallPlan(w, names, false,
-				present(context.Background(), names, toolsInstallOptions{}), toolsInstallOptions{})
+				present(names, toolsInstallOptions{}), toolsInstallOptions{})
 		}},
 		{"doctor-everything-present", func(t *testing.T, w *bytes.Buffer) {
 			stubDetect(t, allToolsPresent())
@@ -76,7 +91,7 @@ func TestCommandGolden(t *testing.T) {
 		{"feeds-status-empty", func(t *testing.T, w *bytes.Buffer) {
 			// A fixed date, so the golden pins the layout rather than the day it ran.
 			feedsStatus(w, filepath.Join(t.TempDir(), "feeds"),
-				time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC))
+				time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC), defaultFeedLimit())
 		}},
 		{"classify-nobody-answered", func(t *testing.T, w *bytes.Buffer) {
 			path := writeSagaAt(t, t.TempDir(), "draugr.saga.yaml", classifySaga)
@@ -105,6 +120,10 @@ func TestCommandGolden(t *testing.T) {
 			// golden that moved with the window would pin the window.
 			t.Setenv("COLUMNS", "")
 			t.Setenv("NO_COLOR", "1")
+			// doctor names the tool directory, ~ for the home directory. A golden that read the
+			// machine's DRAUGR_HOME or home would pin the machine.
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("DRAUGR_HOME", "")
 			var b bytes.Buffer
 			tc.run(t, &b)
 			compareGolden(t, tc.name, scrub(b.String()))
@@ -119,7 +138,7 @@ func TestCommandGolden(t *testing.T) {
 func runDoctorForGolden(t *testing.T, w *bytes.Buffer, sagaPath string) {
 	t.Helper()
 	err := runDoctor(context.Background(), w, builtins.Registry(), sagaPath, doctorRun{},
-		detectTool, func(context.Context) (string, error) { return "v9.9.9", nil })
+		detectTool, func(context.Context) (string, error) { return "9.9.9", nil })
 	// doctor exits non-zero when something it needs is missing, which is one of the states being
 	// pinned. The output is the subject; the error is not.
 	_ = err
@@ -128,7 +147,8 @@ func runDoctorForGolden(t *testing.T, w *bytes.Buffer, sagaPath string) {
 // allToolsPresent is every tool Draugr knows about, at its pinned version, so the clean state is
 // the one a reader sees after `draugr tools install`.
 func allToolsPresent() map[string]string {
-	out := map[string]string{"git": "2.55.0", "kubectl": "1.31.0"}
+	out := map[string]string{"git": "2.55.0", "kubectl": "1.31.0", "prowler": tools.ProwlerTablesVersion,
+		"docker": "27.3.1", "kics": tools.KICSVersion}
 	for _, name := range tools.Installable() {
 		out[name] = tools.PinnedVersion(name)
 	}

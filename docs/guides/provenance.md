@@ -270,10 +270,28 @@ works wherever the registry is reachable.
 ## What a failure looks like
 
 An image signed by a workload no signer names reports `provenance-unexpected-identity`, at
-critical severity. Its message leads with the identity found and closes with the one expected,
-because that is the comparison a reader is making and the console gives a message 96 characters:
+critical severity. Its message names the identity found and the signer expected, as the reports
+and `results.sarif` carry it:
 
     Signed by acme-forks/payments/.github/workflows/release.yml@refs/heads/main, not our-ci.
+
+The console's row puts the expected signer on the title line and the identity beneath it, under
+the keys a GitHub signer takes, so each value can be compared with the signer, and pasted into it:
+
+    P1  critical  provenance-unexpected-identity · not our-ci
+        repository acme-forks/payments · workflow .github/workflows/release.yml · ref refs/heads/main
+
+Where the line has no room for that, at 80 columns, it gives the workflow's file name and the
+branch alone, `workflow release.yml · ref main`. An identity that is not a GitHub workflow's is
+printed as it is.
+
+Where the identity is the one the signer names and only the issuer differs, the message gives both
+issuers instead:
+
+    Signer our-ci, wrong issuer: accounts.google.com, not token.actions.githubusercontent.com.
+
+The same identity from another issuer is a different signer. Correct `issuer:` if you wrote the wrong
+one. Otherwise do not run the image until you know why another platform vouched for that identity.
 
 An image a signer covers and that carries no signature at all reports `provenance-unsigned`.
 
@@ -292,6 +310,11 @@ config:
     provenance:
       unmatched: fail     # observe (the default) | warn | fail
 ```
+
+An image is covered when a signer covers it, not when it carries a signature. Under `warn` or
+`fail`, an image signed by an identity no signer names reports `provenance-not-covered` like an
+unsigned one, and the finding names the identity found. Anybody can sign an image, so a signature
+from somebody nobody declared shows nothing about where it came from.
 
 Do not start here. Among the two thousand most-downloaded npm packages, the ones publishing from
 GitHub Actions with provenance enabled are a small minority, and container images are no further

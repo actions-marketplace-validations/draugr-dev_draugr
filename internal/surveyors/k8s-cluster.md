@@ -1,21 +1,24 @@
 # Surveyor: `k8s-cluster`
 
-- **Discovers:** the cluster itself, as an `infrastructure` component
+- **Discovers:** the cluster itself, as a component's `kubernetes:` entry
 - **Command:** `draugr survey k8s cluster`
 - **Auth:** ambient kubeconfig (`KUBECONFIG`, `~/.kube/config`, or in-cluster)
 - **License / terms:** Apache-2.0 (Draugr's own). No third-party tool is executed.
 
 ## What it does
 
-Writes the cluster you are pointed at as a component with an `infrastructure` entry, so the
-[`infrastructure`](../controllers/infrastructure.md) control applies to it:
+Declares the cluster you are pointed at under `clusters:`, reached through the context the survey
+used, and writes a component that refers to it, so the
+[`kubernetes`](../controllers/kubernetes.md) control applies to it:
 
 ```yaml
+clusters:
+  prod-cluster:
+    context: prod-cluster
 components:
   - name: prod-cluster
-    infrastructure:
-      - kind: kubernetes
-        ref: prod-cluster
+    kubernetes:
+      - cluster: prod-cluster
 ```
 
 ```bash
@@ -26,7 +29,7 @@ draugr survey k8s cluster --context staging -o draugr.saga.yaml
 ## Why this is not part of `k8s-images`
 
 Both read the same cluster with the same credentials, so folding them together would save a
-connection. It would also mean a surveyor named for images emitting an infrastructure component, a
+connection. It would also mean a surveyor named for images emitting a cluster, a
 surprise to anyone reading `survey k8s images` in a script, and a generated descriptor is only worth
 trusting if the command that produced it predicts its contents.
 
@@ -39,9 +42,8 @@ classification over both.
 `--namespace` makes the component own that namespace rather than the whole cluster:
 
 ```yaml
-    infrastructure:
-      - kind: kubernetes
-        ref: prod-cluster
+    kubernetes:
+      - cluster: prod-cluster
         namespaces: [team-a]
 ```
 
@@ -59,7 +61,7 @@ another.
 ## What it does not write
 
 **`exposure` and `criticality`.** Neither is a property of a cluster. They are judgements about how
-reachable it is and what its failure costs, and no manifest holds them. [`draugr
+reachable the component is and the business impact if it fails, and no manifest holds them. [`draugr
 classify`](../../docs/reference/cli.md#draugr-classify-sagayaml--directory) asks a human. Until both
 are set, [prioritization](../../docs/concepts/prioritization.md) has half its input.
 
@@ -70,5 +72,5 @@ are set, [prioritization](../../docs/concepts/prioritization.md) has half its in
   is watching than at the scan of a cluster they believed had been checked.
 - The component is named after the context, because a descriptor with a component called
   `cluster` says nothing once there are two of them, and the context is what the operator already
-  calls it, the same string the infrastructure scanner resolves back to a kubeconfig entry.
+  calls it, the same string the kubernetes control's scanners resolve back to a kubeconfig entry.
 - No external binary and no `kubectl`: this reads the Kubernetes API directly.

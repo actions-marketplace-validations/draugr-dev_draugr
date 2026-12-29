@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "polyglot-unlocked",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "0dbaa8f39fa89703",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 1,
+          "path": "requirements.txt",
+          "repository": "./polyglot-unlocked"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "requirements.txt:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "polyglot-unlocked": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -26,7 +64,7 @@
     {
       "component": "polyglot-unlocked",
       "control": "licenses",
-      "read": 1,
+      "read": 0,
       "scanners": [
         "trivy-license"
       ],
@@ -54,6 +92,12 @@
         {
           "path": "requirements-dev.txt",
           "reason": "no packages read",
+          "repository": "./polyglot-unlocked"
+        },
+        {
+          "partly": true,
+          "path": "requirements.txt",
+          "reason": "records no license for 1 package",
           "repository": "./polyglot-unlocked"
         },
         {
@@ -136,6 +180,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -153,6 +202,15 @@
     {
       "revision": "<cleared>",
       "url": "./polyglot-unlocked"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -176,7 +234,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "polyglot-unlocked"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./polyglot-unlocked"
+    }
+  ],
   "verdict": "fail"
 }

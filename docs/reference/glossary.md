@@ -30,7 +30,7 @@ transitive trees), so this is where a large share of real risk lives.
    doesn't slip into a proprietary product.
 
 **In Draugr:** the **`sca`** control, backed by [Trivy](https://trivy.dev) (filesystem mode), covers
-the first two. The third is the separate **`licenses`** control, license risk isn't a vulnerability,
+the first two, with opt-in Grype, OSV-Scanner, retire.js and Mend beside it. The third is the separate **`licenses`** control, license risk isn't a vulnerability,
 so it gets its own gate threshold and its own policy.
 
 **Not to be confused with:**
@@ -69,7 +69,7 @@ Scans code/history for **leaked credentials**, API keys, tokens, private keys. I
 
 Finds **misconfigurations** in infrastructure definitions (Terraform, Kubernetes manifests,
 Dockerfiles, CloudFormation), open security groups, privileged containers, etc. In Draugr: **`iac`**
-via Trivy config.
+via Trivy config, with opt-in [KICS](https://kics.io) as a second scanner.
 
 ## Container image scanning
 
@@ -160,7 +160,7 @@ Unlike the other controls this one assesses a *platform* rather than an artifact
 its findings are located at a cluster rather than a file, and why a cluster can sensibly be a
 component with no code of its own.
 
-In Draugr: the **`infrastructure`** control. By default it reads the
+In Draugr: the **`kubernetes`** control. By default it reads the
 benchmark's **policies** section, RBAC, service accounts, Pod Security Standards, network policies,
 secrets usage, straight from the Kubernetes API, which needs no tool installed and takes seconds on
 a large cluster.
@@ -199,19 +199,19 @@ origin, and the answer is worth having on its own terms.
 
 Statements about the world that move a finding's severity before it is ranked. Each is produced
 outside the code being scanned, which is why no scanner can compute one. See
-[how each signal is produced](../concepts/prioritization.md#how-each-signal-is-produced).
+[how each signal is produced](../concepts/prioritization.md#sources).
 
 - **KEV**, Known Exploited Vulnerabilities: CISA's catalog of CVEs with reliable evidence of
   exploitation in the wild. A finding on it is ranked critical.
 - **EPSS**, Exploit Prediction Scoring System: FIRST's daily probability, from 0 to 1, that a CVE is
   exploited in the next 30 days, computed by a model whose inputs include public exploit code. A
-  finding at or above the threshold rises one band.
+  finding at or above the threshold rises one level.
 - **Malicious package**: a package the OSSF Malicious Packages Project has reported as hostile. A
   finding in one is ranked critical.
 - **Deprecated package**: a version its publisher has marked as no longer supported. A finding in
-  one rises one band.
+  one rises one level.
 - **Reachability**: whether any path in the code's call graph leads to the function an advisory
-  names. An analyzer that finds none lowers the band by one.
+  names. An analyzer that finds none lowers the severity one level.
 
 ## Cross-cutting terms
 
@@ -222,3 +222,7 @@ outside the code being scanned, which is why no scanner can compute one. See
   actually exploitable in your context (used to cut false-positive noise).
 - **DevSecOps**, building security into the software delivery pipeline rather than bolting
   it on afterward.
+- **Ingest token**, a credential that lets a pipeline publish its runs to one project on a Draugr
+  server, set as `$DRAUGR_API_TOKEN`. It can write runs and ask for that project's policy verdict; it
+  cannot read runs or reach other projects. Its `drgr_ci_` prefix lets the `secrets` control flag
+  one committed to a repository.

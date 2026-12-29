@@ -15,6 +15,37 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "api",
+            "fields": {
+              "controls": "[\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-secret-history\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-secret-history\",\"paths\":[\"services/api\"]}]",
+              "settings": "{\"secrets\":{\"gitleaks\":\"b37c35c7476e5c22\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "controls": "[\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-secret-history\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-secret-history\",\"paths\":[\"services/web\"]}]",
+              "settings": "{\"secrets\":{\"gitleaks\":\"b37c35c7476e5c22\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./monorepo-secret-history",
               "revision": "<cleared>"
@@ -44,18 +75,23 @@
             "text": "aws-access-token has detected secret for file services/api/old.env at commit <commit>."
           },
           "partialFingerprints": {
-            "author": "Draugr fixture",
-            "commitMessage": "fixture",
-            "commitSha": "<commit>",
-            "date": "2026-01-01T00:00:00Z",
-            "email": "fixture@draugr.dev"
+            "commitSha": "<commit>"
           },
           "properties": {
             "component": "api",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "historical": true,
             "priority": "P1",
             "repository": "./monorepo-secret-history",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -79,18 +115,23 @@
             "text": "aws-access-token has detected secret for file services/web/old.env at commit <commit>."
           },
           "partialFingerprints": {
-            "author": "Draugr fixture",
-            "commitMessage": "fixture",
-            "commitSha": "<commit>",
-            "date": "2026-01-01T00:00:00Z",
-            "email": "fixture@draugr.dev"
+            "commitSha": "<commit>"
           },
           "properties": {
             "component": "web",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "historical": true,
             "priority": "P1",
             "repository": "./monorepo-secret-history",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"

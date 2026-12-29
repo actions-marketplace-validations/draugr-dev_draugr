@@ -8,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
 // `trivy config` drops a misconfiguration `.trivyignore` excludes and has no `--show-suppressed`,
@@ -26,47 +28,194 @@ const trivyConfigExclusionsArg = "--show-suppressed"
 
 // trivyConfigRun wraps the run of a misconfiguration scan. A command asking for what Trivy excluded
 // writes JSON, which is converted to SARIF with the exclusions added; any other command's output is
-// returned as it was.
-func trivyConfigRun(run func(ctx context.Context, dir string, argv []string) ([]byte, error)) func(context.Context, string, []string) ([]byte, error) {
-	return func(ctx context.Context, dir string, argv []string) ([]byte, error) {
-		out, err := run(ctx, dir, argv)
-		if err != nil || !slices.Contains(argv, trivyConfigExclusionsArg) {
-			return out, err
+// returned as Trivy wrote it. Converted SARIF also gives a check of a Dockerfile as a whole the
+// region of the whole file (see withWholeFileRegions). Either way a DS-0002 finding whose entrypoint script drops root carries
+// that line (see withEntrypointDrops), and the Terraform modules Trivy's log says it could not load or did not
+// evaluate, and the Helm charts it could not render, are returned beside it (see
+// trivyUnloadedModules, trivyUnevaluatedModules and trivySkippedCharts).
+func trivyConfigRun(run func(ctx context.Context, dir string, argv []string) (stdout, stderr []byte, err error)) func(context.Context, string, []string) ([]byte, []sarif.Input, error) {
+	return func(ctx context.Context, dir string, argv []string) ([]byte, []sarif.Input, error) {
+		out, stderr, err := run(ctx, dir, argv)
+		if err != nil {
+			return nil, nil, err
 		}
+		unread := mergeUnread(slices.Concat(trivyUnloadedModules(stderr, dir), trivyUnevaluatedModules(stderr, dir),
+			trivySkippedCharts(stderr, dir)))
+		if !slices.Contains(argv, trivyConfigExclusionsArg) {
+			out, err = withEntrypointDrops(out, dir)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, unread, nil
+		}
+		report, excluded, checked, err := trivyConfigReport(out)
+		if err != nil {
+			return nil, nil, err
+		}
+		inputs := slices.Concat(unread, trivyConfigRead(checked, unread))
 		f, err := os.CreateTemp("", "draugr-trivy-config-*.json")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		path := f.Name()
 		defer func() { _ = os.Remove(path) }()
-		if _, err := f.Write(out); err != nil {
+		if _, err := f.Write(report); err != nil {
 			_ = f.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		if err := f.Close(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		sarifOut, err := run(ctx, dir, []string{"trivy", "convert", "--quiet", "--format", "sarif", path})
+		sarifOut, _, err := run(ctx, dir, []string{"trivy", "convert", "--quiet", "--format", "sarif", path})
 		if err != nil {
-			return nil, fmt.Errorf("convert its JSON report to SARIF: %w", err)
+			return nil, nil, fmt.Errorf("convert its JSON report to SARIF: %w", err)
 		}
-		return withTrivyMisconfigExclusions(sarifOut, out)
+		calls, err := trivyDownloadedModuleCalls(report, dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if sarifOut, err = relocateDownloadedModuleFindings(sarifOut, calls); err != nil {
+			return nil, nil, err
+		}
+		out, err = withTrivyMisconfigExclusions(sarifOut, excluded)
+		if err != nil {
+			return nil, nil, err
+		}
+		if out, err = withWholeFileRegions(out, excluded, dir); err != nil {
+			return nil, nil, err
+		}
+		if out, err = withEntrypointDrops(out, dir); err != nil {
+			return nil, nil, err
+		}
+		return out, inputs, nil
 	}
 }
 
-// trivyMisconfigDoc is the slice of Trivy's JSON report that names what it excluded.
+// trivyConfigReport reads Trivy's JSON report once, for what the run needs of it: the report for
+// `trivy convert` with each result's Packages removed, what Trivy excluded, and which Dockerfile
+// checks it reported about the file as a whole.
+//
+// The packages go because `trivy fs` runs the dependency analyzers whatever --scanners says, so a
+// misconfiguration report lists the repository's packages too, and convert rejects the whole
+// document when one of them is malformed: a Swift Package.resolved pin whose location ends in "/"
+// gives a purl with an empty name, and convert stops at `purl is missing name` with every
+// misconfiguration unread. The SARIF convert writes holds no package, so removing them changes
+// nothing it writes. A report whose results list no packages is returned as it was.
+//
+// Read once rather than once per use, because the report grows with the repository: the packages
+// are most of it, and every read of the whole document is another pass over all of them.
+func trivyConfigReport(report []byte) ([]byte, trivyMisconfigDoc, []string, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(report, &doc); err != nil {
+		return nil, trivyMisconfigDoc{}, nil, fmt.Errorf("read its JSON report: %w", err)
+	}
+	var results []map[string]json.RawMessage
+	if raw, ok := doc["Results"]; ok {
+		if err := json.Unmarshal(raw, &results); err != nil {
+			return nil, trivyMisconfigDoc{}, nil, fmt.Errorf("read its JSON report: %w", err)
+		}
+	}
+	var excluded trivyMisconfigDoc
+	var checked []string
+	removed := false
+	for _, res := range results {
+		if target, ok := trivyCheckedTarget(res); ok {
+			checked = append(checked, target)
+		}
+		if _, ok := res["Packages"]; ok {
+			delete(res, "Packages")
+			removed = true
+		}
+		if err := excluded.readWholeFileChecks(res); err != nil {
+			return nil, trivyMisconfigDoc{}, nil, err
+		}
+		// Only a result that lists exclusions is read further, and only the fields that name them.
+		if _, ok := res["ExperimentalModifiedFindings"]; !ok {
+			continue
+		}
+		var r trivyMisconfigResult
+		for _, f := range []struct {
+			name string
+			into any
+		}{{"Target", &r.Target}, {"Type", &r.Type}, {"ExperimentalModifiedFindings", &r.Modified}} {
+			raw := res[f.name]
+			if len(raw) == 0 {
+				continue
+			}
+			if err := json.Unmarshal(raw, f.into); err != nil {
+				return nil, trivyMisconfigDoc{}, nil, fmt.Errorf("read its JSON report: %w", err)
+			}
+		}
+		excluded.Results = append(excluded.Results, r)
+	}
+	if !removed {
+		return report, excluded, checked, nil
+	}
+	raw, err := json.Marshal(results)
+	if err != nil {
+		return nil, trivyMisconfigDoc{}, nil, err
+	}
+	doc["Results"] = raw
+	out, err := json.Marshal(doc)
+	return out, excluded, checked, err
+}
+
+// trivyCheckedTarget is the file a result of Trivy's misconfiguration report checked, and false for
+// a result that is not a misconfiguration check, such as the dependency files `trivy fs` lists
+// whatever --scanners says. Trivy lists every configuration file it checked, the ones where every
+// check passed included, with their counts in MisconfSummary.
+func trivyCheckedTarget(res map[string]json.RawMessage) (string, bool) {
+	var class, target string
+	if json.Unmarshal(res["Class"], &class) != nil || class != "config" {
+		return "", false
+	}
+	if json.Unmarshal(res["Target"], &target) != nil || target == "" {
+		return "", false
+	}
+	return target, true
+}
+
+// trivyConfigRead is the files Trivy checked, as inputs read in full, leaving out any it also could
+// not read all of, such as a Terraform file whose module it could not load, which stays unread.
+//
+// Recorded so a second iac scanner's gap in a file is told from the control's: where KICS skips
+// lines a kics-scan comment marks and Trivy checked the file, the file was checked, and the gap is
+// KICS's alone.
+func trivyConfigRead(checked []string, unread []sarif.Input) []sarif.Input {
+	skip := map[string]bool{}
+	for _, in := range unread {
+		skip[in.Path] = true
+	}
+	var out []sarif.Input
+	for _, path := range checked {
+		if !skip[path] {
+			skip[path] = true
+			out = append(out, sarif.Input{Path: path})
+		}
+	}
+	return out
+}
+
+// trivyMisconfigDoc is the slice of Trivy's JSON report that names what it excluded, and which
+// Dockerfile checks it reported about the file as a whole.
 type trivyMisconfigDoc struct {
-	Results []struct {
-		Target   string `json:"Target"`
-		Type     string `json:"Type"`
-		Modified []struct {
-			Type      string         `json:"Type"`
-			Status    string         `json:"Status"`
-			Statement string         `json:"Statement"`
-			Source    string         `json:"Source"`
-			Finding   trivyMisconfig `json:"Finding"`
-		} `json:"ExperimentalModifiedFindings"`
-	} `json:"Results"`
+	Results []trivyMisconfigResult `json:"Results"`
+	// wholeFile holds, for each check a Dockerfile failed, whether it is about the file as a whole
+	// (see readWholeFileChecks and withWholeFileRegions).
+	wholeFile map[trivyFileCheck]bool
+}
+
+// trivyMisconfigResult is one file's exclusions.
+type trivyMisconfigResult struct {
+	Target   string `json:"Target"`
+	Type     string `json:"Type"`
+	Modified []struct {
+		Type      string         `json:"Type"`
+		Status    string         `json:"Status"`
+		Statement string         `json:"Statement"`
+		Source    string         `json:"Source"`
+		Finding   trivyMisconfig `json:"Finding"`
+	} `json:"ExperimentalModifiedFindings"`
 }
 
 type trivyMisconfig struct {
@@ -85,20 +234,16 @@ type trivyMisconfig struct {
 	} `json:"CauseMetadata"`
 }
 
-// withTrivyMisconfigExclusions adds each misconfiguration Trivy's JSON lists as excluded to its
-// SARIF, as a result carrying a suppression with origin scanner. SARIF with nothing to add is
-// returned unchanged.
+// withTrivyMisconfigExclusions adds each misconfiguration Trivy's JSON lists as excluded, read by
+// trivyConfigReport, to its SARIF, as a result carrying a suppression with origin scanner. SARIF
+// with nothing to add is returned unchanged.
 //
 // Only an exclusion, and only of a misconfiguration, for the reason trivySuppressedResultOf gives:
 // a shape Trivy adds to that section later must not arrive as an acceptance nobody made. And only a
 // check that failed: Trivy applies `.trivyignore` to the checks a file passed too, and lists those,
 // and a passed check marked suppressed would record an acceptance of something that was never
 // found.
-func withTrivyMisconfigExclusions(sarifOut, jsonOut []byte) ([]byte, error) {
-	var doc trivyMisconfigDoc
-	if err := json.Unmarshal(jsonOut, &doc); err != nil {
-		return nil, fmt.Errorf("read its JSON report: %w", err)
-	}
+func withTrivyMisconfigExclusions(sarifOut []byte, doc trivyMisconfigDoc) ([]byte, error) {
 	var results, rules []any
 	seen := map[string]bool{}
 	for _, res := range doc.Results {

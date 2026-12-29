@@ -13,6 +13,7 @@ import (
 	"github.com/draugr-dev/draugr/internal/controllers"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/plugin"
+	"github.com/draugr-dev/draugr/pkg/saga"
 
 	"github.com/draugr-dev/draugr/pkg/tui"
 )
@@ -23,7 +24,7 @@ func newControlsCommand() *cobra.Command {
 		Use:   "controls [control]",
 		Short: "List the security controls Draugr can run, their purpose, and scanners",
 		Long: "List every security control Draugr can run, what it checks, its scope, and which\n" +
-			"scanner(s) implement it (default, plus any opt-in alternatives). Enable a control in\n" +
+			"scanners implement it (default, plus any opt-in alternatives). Enable a control in\n" +
 			"your Saga under config.controls.<name> (or per component).\n\n" +
 			"--options adds what each scanner accepts in its Saga block. A scanner listed with no\n" +
 			"options accepts none, and anything written under its block is rejected before the\n" +
@@ -52,14 +53,7 @@ func runControls(w io.Writer, reg *engine.Registry, showOptions bool, only strin
 			return err
 		}
 	}
-	// Which scanners serve each control (by scanner name).
-	serving := map[string][]string{}
-	for _, s := range reg.Scanners() {
-		info := s.Info()
-		for _, c := range info.Controls {
-			serving[c] = append(serving[c], info.Name)
-		}
-	}
+	serving := servingScanners(reg)
 
 	col := tui.For(w)
 
@@ -93,24 +87,20 @@ func runControls(w io.Writer, reg *engine.Registry, showOptions bool, only strin
 		if only != "" && info.Name != only {
 			continue
 		}
-		isDefault := map[string]bool{}
-		names := make([]string, 0, len(serving[info.Name]))
-		for _, d := range info.DefaultScanners {
-			isDefault[d] = true
-			names = append(names, d)
-		}
-		// Append any registered scanners for this control that aren't defaults, marked opt-in. A
-		// reachability analyzer is opt-in too, but through config.reachability rather than a
-		// scanner block, which the descriptor refuses for it, so it carries its own mark.
-		for _, s := range serving[info.Name] {
+		var names []string
+		// An opt-in scanner is marked. A reachability analyzer is opt-in too, but through
+		// config.reachability rather than a scanner block, which the descriptor refuses for it, so
+		// it carries its own mark.
+		for _, s := range scannersOf(info, serving[info.Name]) {
 			switch {
-			case isDefault[s]:
-			case controllers.IsReachabilityAnalyzer(s):
-				names = append(names, s+"†")
+			case s.analyzer:
+				names = append(names, s.name+"†")
 				analyzer = true
-			default:
-				names = append(names, s+"*")
+			case s.optIn:
+				names = append(names, s.name+"*")
 				optIn = true
+			default:
+				names = append(names, s.name)
 			}
 		}
 		scanners := strings.Join(names, ", ")
@@ -152,6 +142,52 @@ func runControls(w io.Writer, reg *engine.Registry, showOptions bool, only strin
 	return nil
 }
 
+// servingScanners lists the scanners serving each control, by scanner name, in the order the
+// registry holds them.
+func servingScanners(reg *engine.Registry) map[string][]string {
+	serving := map[string][]string{}
+	for _, s := range reg.Scanners() {
+		info := s.Info()
+		for _, c := range info.Controls {
+			serving[c] = append(serving[c], info.Name)
+		}
+	}
+	return serving
+}
+
+// controlScanner is one scanner of a control, as `draugr controls` and `draugr config keys` name it.
+type controlScanner struct {
+	name string
+	// optIn runs only when its block sets enabled: true.
+	optIn bool
+	// analyzer is a reachability analyzer, enabled under config.reachability rather than by a block.
+	analyzer bool
+}
+
+// scannersOf lists one control's scanners: its defaults in their own order, then the others that
+// serve it, in the order serving holds them.
+//
+// One order for both commands, so a control's scanners read the same in `draugr controls` and in
+// `draugr config keys`.
+func scannersOf(info plugin.ControllerInfo, serving []string) []controlScanner {
+	isDefault := map[string]bool{}
+	out := make([]controlScanner, 0, len(serving))
+	for _, d := range info.DefaultScanners {
+		isDefault[d] = true
+		out = append(out, controlScanner{name: d})
+	}
+	for _, s := range serving {
+		switch {
+		case isDefault[s]:
+		case controllers.IsReachabilityAnalyzer(s):
+			out = append(out, controlScanner{name: s, optIn: true, analyzer: true})
+		default:
+			out = append(out, controlScanner{name: s, optIn: true})
+		}
+	}
+	return out
+}
+
 // writeScannerOptions lists what each scanner accepts under its own block in the Saga.
 //
 // Behind a flag because it is reference material and the table above it is an overview; a reader
@@ -173,7 +209,9 @@ func writeScannerOptions(w io.Writer, col tui.Painter, reg *engine.Registry, onl
 	sort.Slice(scanners, func(i, j int) bool { return scanners[i].Info().Name < scanners[j].Info().Name })
 	for _, s := range scanners {
 		info := s.Info()
-		if !serves(info) {
+		// A scanner no control lists has no block to configure: the import scanner is reached through
+		// components[].imports, and listing it here would offer a block validation refuses.
+		if !serves(info) || len(info.Controls) == 0 {
 			continue
 		}
 		opts := plugin.Options(info.ConfigSchema)
@@ -218,7 +256,24 @@ func writeEffects(w io.Writer, col tui.Painter, reg *engine.Registry, only strin
 			continue
 		}
 		for _, e := range info.Effects {
-			rows = append(rows, row{info.Name, string(e.Kind), e.Detail})
+			detail := e.Detail
+			if e.Spec {
+				// A job has it only where its host declares spec, so the row names the field.
+				detail = "with spec on a host, " + detail
+			}
+			if e.Source != "" {
+				// A job has it only where an import names the source, so the row names it.
+				detail = "with source: " + e.Source + " on an import, " + detail
+			}
+			if e.Option != "" {
+				// A job has it only where its block sets the option, so the row names the option.
+				if e.Default {
+					detail = fmt.Sprintf("unless %s: false, %s", e.Option, detail)
+				} else {
+					detail = fmt.Sprintf("with %s: true, %s", e.Option, detail)
+				}
+			}
+			rows = append(rows, row{info.Name, string(e.Kind), detail})
 			needsConsent = needsConsent || e.Kind.RequiresConsent()
 		}
 	}
@@ -324,7 +379,9 @@ func knownControl(reg *engine.Registry, name string) error {
 	}
 	sort.Strings(names)
 	msg := fmt.Sprintf("%q is not a control this build provides", name)
-	if near := nearestName(name, known); near != "" {
+	if now, ok := saga.RenamedControls[name]; ok {
+		msg += fmt.Sprintf(", it is %q now", now)
+	} else if near := nearestName(name, known); near != "" {
 		msg += fmt.Sprintf(", did you mean %q?", near)
 	}
 	return fmt.Errorf("%s\n\nit has: %s", msg, strings.Join(names, ", "))

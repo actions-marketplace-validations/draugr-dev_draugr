@@ -13,12 +13,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/draugr-dev/draugr/internal/ignorehint"
+	"github.com/draugr-dev/draugr/internal/scaffold"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/sbom"
+	"github.com/draugr-dev/draugr/pkg/skald"
+	"github.com/draugr-dev/draugr/pkg/tui"
 	"github.com/draugr-dev/draugr/pkg/vex"
 )
 
@@ -40,24 +44,39 @@ func TestConsoleGolden(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		data Data
+		// columns is the terminal's width, empty for none.
+		columns string
 	}{
-		{"full", goldenFullData()},
-		{"clean", goldenCleanData()},
-		{"enriched", goldenEnrichedData()},
+		{"full", goldenFullData(), ""},
+		{"clean", goldenCleanData(), ""},
+		{"enriched", goldenEnrichedData(), ""},
 		// The default the CLI actually renders. The three above pin `--group none`, which is still
 		// reachable and still worth pinning, but a golden that covers only the path most people never
 		// take is a golden that does not describe the product.
-		{"grouped", goldenGroupedData()},
+		{"grouped", goldenGroupedData(), ""},
 		// --evidence, which is the auditor's view: the same run with what stands behind it.
-		{"evidence", goldenEvidenceData()},
+		{"evidence", goldenEvidenceData(), ""},
 		// --view compact. Nothing pinned it, so it was rewritten and no test noticed.
-		{"compact", goldenCompactData()},
+		{"compact", goldenCompactData(), ""},
+		// --view verdict, what a public repository's Actions log prints: the answer and where the
+		// findings went, and no finding.
+		{"verdict", goldenVerdictData(), ""},
+		// A run with no descriptor: what it read from the tree, and the scanners the tree called for
+		// that could not run here.
+		{"zero-config", goldenZeroConfigData(), ""},
+		// Images named by digest that a registry refused, on an ordinary terminal and a wide one: the
+		// errors block fits the width it is printed on.
+		{"errors-80", goldenErrorsData(), "80"},
+		{"errors-120", goldenErrorsData(), "120"},
+		// The same run as zero-config on an ordinary terminal, its FOUND rows as the demo's tree gives
+		// them: a list too long for its column keeps the paths that fit whole and counts the rest.
+		{"zero-config-80", goldenZeroConfigNarrowData(), "80"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// No terminal width, whatever the shell running the tests thinks. The compact listing
 			// trims itself to the width it is given, and a golden that moved with the window would
 			// pin the window rather than the layout.
-			t.Setenv("COLUMNS", "")
+			t.Setenv("COLUMNS", tc.columns)
 			var b bytes.Buffer
 			if err := (consoleReporter{}).Render(&b, tc.data); err != nil {
 				t.Fatal(err)
@@ -76,7 +95,7 @@ func assertGolden(t *testing.T, path string, got []byte) {
 		t.Logf("wrote %s", path)
 		return
 	}
-	want, err := os.ReadFile(path) //nolint:gosec // a fixed path under testdata/
+	want, err := os.ReadFile(path) // #nosec G304 -- a fixed path under testdata/
 	if err != nil {
 		t.Fatalf("read golden: %v (run: go test ./pkg/report -update)", err)
 	}
@@ -92,22 +111,29 @@ func goldenMismatch(path string) string {
 	return "console output changed, " + path + " is stale.\n\n" +
 		"If the change is intended, regenerate and refresh what copies this layout:\n" +
 		"  1. go test ./pkg/report -update\n" +
-		"  2. make examples          # real output from the demo sandbox, to paste into docs\n" +
-		"  3. make screenshot        # redraws docs/assets/scan.svg, the README's picture of a run\n" +
-		"  4. update what quotes or describes the layout:\n" +
+		goldenPastesSteps()
+}
+
+// goldenPastesSteps is what follows accepting a new golden. The test holding the pastes to the goldens
+// prints it alone, because whoever sees that failure has already run -update.
+func goldenPastesSteps() string {
+	return "  2. make examples          # real output from the demo sandbox, to paste into docs\n" +
+		"  3. update what quotes or describes the layout:\n" +
 		"     pasted, and pinned by TestEveryPasteOfTheConsoleIsTracked:\n" +
 		"       docs/concepts/verdict-and-gating.md,\n" +
 		"       docs/getting-started/first-saga.md, docs/getting-started/quickstart.md,\n" +
-		"       docs/guides/monorepos.md,\n" +
+		"       docs/getting-started/tutorial.md,\n" +
+		"       docs/guides/importing-sarif.md, docs/guides/monorepos.md,\n" +
+		"       docs/guides/pre-commit.md,\n" +
 		"       docs/reference/cli.md,\n" +
-		"       docs/reference/saga-schema.md\n" +
+		"       internal/controllers/iac.md, internal/controllers/cloud.md,\n" +
+		"       internal/controllers/secrets.md, internal/controllers/sast.md\n" +
 		"     described rather than pasted, so only a shape change reaches them:\n" +
 		"       docs/concepts/principles.md, docs/concepts/what-to-fix-first.md,\n" +
 		"       docs/guides/findings-in-your-editor.md, docs/guides/caching-and-performance.md\n" +
-		"  5. update the blog posts in the draugr.dev repo that quote console output:\n" +
-		"     src/content/blog/{security-scan-with-zero-config,what-scanner-output-costs-your-agent,\n" +
-		"                       what-to-fix-first}.md\n" +
-		"     (grep for 'FIX FIRST' there; they are a separate repo, so nothing else will catch them)\n"
+		"  4. make pastes-refreshed  # run last: stores a digest of the goldens as your statement that step 3 is done\n" +
+		"  5. in the draugr.dev repo, when this ships: grep -rlE 'console|WHAT TO DO|FIX FIRST' src/content src/pages\n" +
+		"  6. nothing for docs/assets/scan.svg here: the release pull request redraws it (RELEASE=X.Y.Z make screenshot)\n"
 }
 
 // goldenFullData exercises every element of the frame at once: a failing verdict with a release,
@@ -135,7 +161,7 @@ func goldenFullData() Data {
 		{RuleID: "CVE-2018-1000656", Level: sarif.LevelWarning, Score: 7.5, HasScore: true, Priority: "P2",
 			Tool: "trivy", Component: "internal-tool", Location: sarif.Location{URI: "app/requirements.txt", StartLine: 2},
 			Message: "python-flask: Denial of Service via crafted JSON file"},
-		{RuleID: "CVE-2020-28493", Level: sarif.LevelNote, Priority: "P4", Tool: "trivy",
+		{RuleID: "CVE-2020-28493", Level: sarif.LevelNote, Priority: "P4", Tool: "trivy", Component: "payments",
 			Location: sarif.Location{URI: "app/requirements.txt", StartLine: 5}, Message: "jinja2: ReDoS",
 			// The same library as the P1 above, with a different fix. Two advisories, one upgrade, so the
 			// golden pins that they fold into one row, and that the row keeps the worse of the two bands
@@ -152,9 +178,21 @@ func goldenFullData() Data {
 	}
 	sast := []sarif.Result{
 		{RuleID: "python.flask.security.injection.tainted-sql-string.tainted-sql-string",
-			Level: sarif.LevelError, Priority: "P2", Tool: "semgrep",
+			Level: sarif.LevelError, Priority: "P2", Tool: "Semgrep OSS",
 			Location: sarif.Location{URI: "app/main.py", StartLine: 42},
 			Message:  "Detected user input flowing into a raw SQL string"},
+		// A second scanner on the same line, imported as Bandit's file, so the line is one action
+		// listing both scanners' rules under a title quoting one of them.
+		{RuleID: "B608", Level: sarif.LevelWarning, Priority: "P3", Tool: "Bandit",
+			Location: sarif.Location{URI: "app/main.py", StartLine: 42},
+			Message:  "Possible SQL injection vector through string-based query construction."},
+	}
+	// A rule whose title names it and nothing more, so the scanner's description of the rule is
+	// the line under it.
+	secrets := []sarif.Result{
+		{RuleID: "private-key", Level: sarif.LevelError, Priority: "P2", Tool: "gitleaks", Component: "payments",
+			Location: sarif.Location{URI: "app/config.pem", StartLine: 1},
+			Message:  "private-key has detected secret for file app/config.pem."},
 	}
 	licenses := []sarif.Result{
 		{RuleID: "license/GPL-3.0-only/some-lib", Level: sarif.LevelWarning, Priority: "P3",
@@ -167,11 +205,17 @@ func goldenFullData() Data {
 			"iac": {Control: "iac", Report: sarif.Report{Tool: "trivy", Results: iac,
 				Provenance: []sarif.Provenance{{Tool: "trivy", Version: "0.69.3"}}}},
 			"sast": {Control: "sast", Report: sarif.Report{Tool: "semgrep", Results: sast}},
+			"secrets": {Control: "secrets", Report: sarif.Report{Tool: "gitleaks", Results: secrets,
+				Rules: map[string]sarif.Rule{"private-key": {
+					ShortDescription: "Identified a Private Key, which may compromise cryptographic security."}}}},
 			"licenses": {Control: "licenses", Report: sarif.Report{Tool: "trivy-license", Results: suppressedLicenses(licenses),
 				Provenance: []sarif.Provenance{{Tool: "trivy-license", Version: "0.69.3",
 					Fields: []sarif.Field{{Key: "policy", Value: "deny copyleft"}}}}}},
 		},
 		ScanErrors: map[string][]string{"dast": {"nuclei: executable file not found in $PATH"}},
+		// secrets declares a context floor and ran, so the Signals block has a floor row even with
+		// no feed and no reachability analysis: the most common block a real run prints.
+		ContextFloors: []string{"secrets"},
 		// A run that saved work both ways: some jobs answered from the cache, one shared a scan
 		// with an identical job. Both appear on every real cached run, so the layout the docs
 		// copy has to include them.
@@ -180,16 +224,12 @@ func goldenFullData() Data {
 			Concurrency: 8, Duration: 34500 * time.Millisecond,
 		},
 		Suppressed: 2,
-		// One suppression signed and one not, because the line renders them differently and an
-		// element the fixture omits is an element the golden does not pin. This is the account
-		// of who decided what, which is the half of a suppression an auditor comes for.
-		//
 		// A rule whose date passed and a rule that matched nothing, which are the two ways a
 		// descriptor can claim a decision it is not making. They render in different places and at
 		// different weights, so a fixture carrying neither pins the easy half of the block.
 		LapsedExclusions: []saga.ExcludeRule{{
 			Rules: []string{"CVE-2021-0001"}, Expires: "2026-01-31",
-			AcceptedBy: "a.reviewer@example.com", Reason: "waiting on the upstream release",
+			Reason: "waiting on the upstream release", Source: "draugr.saga.yaml", Line: 31,
 		}},
 		UnmatchedExclusions: []saga.ExcludeRule{{
 			Paths: []string{"tests*"}, Reason: "test files that are not deployed",
@@ -202,29 +242,153 @@ func goldenFullData() Data {
 	verdict := norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
 		{Control: "iac", Verdict: norn.Fail, Counts: sarif.Counts{Error: 1, Warning: 1}},
 		{Control: "licenses", Verdict: norn.Pass, Counts: sarif.Counts{Warning: 1}},
-		{Control: "sast", Verdict: norn.Fail, Counts: sarif.Counts{Error: 1}},
+		{Control: "sast", Verdict: norn.Fail, Counts: sarif.Counts{Error: 1, Warning: 1}},
 		{Control: "sca", Verdict: norn.Fail, Counts: sarif.Counts{Error: 2, Warning: 1, Note: 1}},
+		{Control: "secrets", Verdict: norn.Fail, Counts: sarif.Counts{Error: 1}},
 	}}
 	return Data{
 		Project: "draugr-demo",
 		Release: saga.Release{Version: "0.0.0"},
 		Run:     run,
 		Verdict: verdict,
-		TopN:    5, // fewer than the findings above, so the truncation line is pinned too
+		TopN:    6, // fewer than the findings above, so the truncation line is pinned too
 		// A failing component, a clean one, and findings belonging to neither, the three states the
 		// breakdown has to render, including the clean row, which is the one a reader takes back to their
 		// team.
 		Components: []ComponentVerdict{
 			{Name: "payments", Verdict: norn.Fail, Controls: []string{"sca", "secrets"},
-				Priorities: [4]int{3, 2, 1, 0}, Findings: 6},
+				Priorities: [4]int{3, 3, 1, 0}, Findings: 7},
 			{Name: "internal-tool", Verdict: norn.Pass},
 		},
-		UnattributedFindings: 2,
+		UnattributedFindings: 3,
+		Descriptor:           goldenExclusions(),
 	}
+}
+
+// goldenZeroConfigData is a scan of a directory with no descriptor, of the kind the demo produces
+// with Go off PATH: the FOUND section `draugr init` would print for the tree, worded for the run,
+// with the two Go scanners it called for written off and listed as not-checked caveats.
+func goldenZeroConfigData() Data {
+	sca := []sarif.Result{
+		{RuleID: "CVE-2019-20477", Level: sarif.LevelError, Score: 9.8, HasScore: true, Priority: "P1",
+			Tool: "trivy", Component: "demo", Location: sarif.Location{URI: "app/requirements.txt", StartLine: 4},
+			Message: "PyYAML: command execution through python/object/apply constructor in FullLoader",
+			Package: &sarif.Package{Name: "PyYAML", Version: "5.1", FixedVersion: "5.2", Ecosystem: "pip"}},
+	}
+	iac := []sarif.Result{
+		{RuleID: "DS-0002", Level: sarif.LevelError, Score: 8.0, HasScore: true, Priority: "P1",
+			Tool: "trivy", Component: "demo", Location: sarif.Location{URI: "app/Dockerfile", StartLine: 1},
+			Message: "Image user should not be 'root'"},
+	}
+	return Data{
+		Project: "demo",
+		Run: engine.Result{Controls: map[string]plugin.ControlResult{
+			"sca":     {Control: "sca", Report: sarif.Report{Tool: "trivy", Results: sca}},
+			"iac":     {Control: "iac", Report: sarif.Report{Tool: "trivy", Results: iac}},
+			"sast":    {Control: "sast", Report: sarif.Report{Tool: "semgrep"}},
+			"secrets": {Control: "secrets", Report: sarif.Report{Tool: "gitleaks"}},
+		}},
+		Verdict: norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
+			{Control: "iac", Verdict: norn.Fail}, {Control: "sast", Verdict: norn.Pass},
+			{Control: "sca", Verdict: norn.Fail}, {Control: "secrets", Verdict: norn.Pass},
+		}},
+		Unclassified: true,
+		NoDescriptor: true,
+		Found: []Found{
+			{Kind: "python", Files: "app/requirements.txt", Did: "sca"},
+			{Kind: "go", Files: "checkout/go.mod", Did: "sca · gosec off · govulncheck off"},
+			{Kind: "npm", Files: "web/package-lock.json · web/package.json", Did: "sca"},
+			{Kind: "copied JavaScript", Files: "app/static/js/jquery.min.js · web/static/js/jquery.min.js", Did: "retirejs"},
+			{Kind: "Kubernetes", Files: "deploy/pod.yaml", Did: "iac"},
+			{Kind: "Dockerfile", Files: "app/Dockerfile", Did: "iac · images off"},
+		},
+		Unexamined: []Unexamined{
+			{Component: "demo", Files: "checkout/go.mod", Why: "gosec needs Go"},
+			{Component: "demo", Files: "checkout/go.mod", Why: "govulncheck needs Go"},
+		},
+	}
+}
+
+// goldenZeroConfigNarrowData is goldenZeroConfigData with the FOUND rows a scan of the demo's tree
+// prints, with the full path list on each row. The last row's first path is one cell too long to sit beside
+// its count at 80 columns. Like the demo's tree, it holds two files over Semgrep's size limit, which
+// the caveats count, name and give one reason for.
+func goldenZeroConfigNarrowData() Data {
+	d := goldenZeroConfigData()
+	found := func(kind, did string, paths ...string) Found {
+		return Found{Kind: kind, Files: scaffold.PathList(paths), Paths: paths, Did: did}
+	}
+	d.Found = []Found{
+		found("python", "sca", "app/requirements.txt"),
+		found("go", "sca · gosec · govulncheck", "checkout/go.mod"),
+		found("npm", "sca", "web/package-lock.json", "web/package.json", "worker/package-lock.json", "worker/package.json"),
+		found("copied JavaScript", "retirejs", "app/static/js/jquery.min.js", "web/static/js/jquery.min.js"),
+		found("Kubernetes", "iac", "deploy/pod.yaml"),
+		found("Dockerfile", "iac · images off", "app/Dockerfile"),
+		found("SARIF", "imports off", "reports/bandit.sarif"),
+		found("SARIF from CI", "imports off", ".github/workflows/draugr.yml", ".github/workflows/refresh-demo.yml"),
+	}
+	d.Unexamined = nil
+	const oversize = "over 1 MB, not scanned · split it if it is source" + ignorehint.Or
+	d.Run.Inputs = []engine.InputCoverage{{Component: "demo", Control: "sast", Scanners: []string{"semgrep"},
+		Unread: []engine.UnreadInput{
+			{Repository: "demo", Path: ".draugr/out/report.html", Reason: oversize},
+			{Repository: "demo", Path: ".draugr/out/sbom-project.cdx.json", Reason: oversize},
+		}}}
+	return d
 }
 
 // goldenCleanData pins the other frame users see: nothing found, and the report has to say so
 // without implying more than it checked.
+// goldenErrorsData is a run that could not reach most of what it was given: three images named by
+// digest on a registry that wants a login, one of them declared by two components, an image on a
+// second registry that declines the credential this machine holds, and a repository that does not
+// exist, beside an image that was read.
+func goldenErrorsData() Data {
+	d := refusedRun()
+	d.Project = "mesh-platform"
+	d.Run.Controls = map[string]plugin.ControlResult{
+		"images": {Control: "images", Report: sarif.Report{Tool: "trivy"}},
+		"sca":    {Control: "sca", Report: sarif.Report{Tool: "trivy"}},
+	}
+	d.Run.ScanErrors = map[string][]string{}
+	for _, o := range d.Run.Targets {
+		if o.Status != engine.TargetFailed {
+			continue
+		}
+		control := "images"
+		if o.Kind == "repository" {
+			control = "sca"
+		}
+		d.Run.ScanErrors[control] = append(d.Run.ScanErrors[control], o.Detail)
+		for _, c := range o.Components {
+			d.Run.Stats.Failures = append(d.Run.Stats.Failures,
+				engine.Unscanned{Control: control, Component: c, Kind: o.Kind, Target: o.Target, Detail: o.Detail})
+		}
+	}
+	d.Verdict = norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
+		{Control: "images", Verdict: norn.Pass}, {Control: "sca", Verdict: norn.Pass},
+	}}
+	d.Components = []ComponentVerdict{
+		{Name: "billing", Verdict: norn.Pass, Declared: map[string]int{"image": 1, "repository": 1},
+			Unscanned: failuresOf(d, "billing")},
+		{Name: "ingress", Verdict: norn.Pass, Declared: map[string]int{"image": 2}, Unscanned: failuresOf(d, "ingress")},
+		{Name: "mesh", Verdict: norn.Pass, Declared: map[string]int{"image": 3}, Unscanned: failuresOf(d, "mesh")},
+	}
+	return d
+}
+
+// failuresOf is what the run could not read of one component's targets.
+func failuresOf(d Data, component string) []engine.Unscanned {
+	var out []engine.Unscanned
+	for _, f := range d.Run.Stats.Failures {
+		if f.Component == component {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func goldenCleanData() Data {
 	return Data{
 		Project: "my-app",
@@ -238,18 +402,35 @@ func goldenCleanData() Data {
 	}
 }
 
-// suppressedLicenses appends the two set-aside findings the Suppressed count refers to: one
-// signed, one not, because the line renders them differently and an element the fixture omits is
-// an element the golden does not pin.
+// suppressedLicenses appends the two set-aside findings the Suppressed count refers to, set aside
+// by exclusions at two lines: one whose git history names a commit and one in a shallow clone
+// whose history is unavailable, because the decisions block renders them differently and an
+// element the fixture omits is an element the golden does not pin.
 func suppressedLicenses(base []sarif.Result) []sarif.Result {
 	return append(append([]sarif.Result{}, base...),
 		sarif.Result{RuleID: "license/GPL-3.0-only/x", Level: sarif.LevelWarning,
 			Location: sarif.Location{URI: "go.mod"},
 			Suppression: &sarif.Suppression{Kind: "external",
-				Justification: "legal reviewed; we do not distribute", AcceptedBy: "a.reviewer"}},
+				Justification: "legal reviewed; we do not distribute", Source: "draugr.saga.yaml", Line: 22}},
 		sarif.Result{RuleID: "license/GPL-3.0-only/y", Level: sarif.LevelWarning,
-			Location:    sarif.Location{URI: "go.mod"},
-			Suppression: &sarif.Suppression{Kind: "external", Justification: "same package tree"}})
+			Location: sarif.Location{URI: "go.mod"},
+			Suppression: &sarif.Suppression{Kind: "external", Justification: "same package tree",
+				Source: "draugr.saga.yaml", Line: 26}})
+}
+
+// goldenExclusions is the descriptor block's account of the two exclusions above: git's record of
+// each line, as a scan records it.
+func goldenExclusions() *skald.DescriptorRef {
+	return &skald.DescriptorRef{Exclusions: []skald.Exclusion{
+		{Source: "draugr.saga.yaml", Line: 22, Reason: "legal reviewed; we do not distribute",
+			GitHistory: &saga.LineHistory{Path: "draugr.saga.yaml",
+				Commit: "4f2a9c1e0b3d5f7a9c1e0b3d5f7a9c1e0b3d5f7a", Author: "Ada Lovelace",
+				Date: "2026-09-14T10:02:11+02:00"}},
+		{Source: "draugr.saga.yaml", Line: 26, Reason: "same package tree",
+			GitHistory: &saga.LineHistory{Path: "draugr.saga.yaml",
+				Unavailable: "the line is older than the shallow clone's history; fetch full history"}},
+		{Source: "draugr.saga.yaml", Line: 31, Reason: "waiting on the upstream release"},
+	}}
 }
 
 // goldenEnrichedData is a run whose severities were raised by exploitability data.
@@ -311,6 +492,8 @@ func goldenEnrichedData() Data {
 func goldenGroupedData() Data {
 	d := goldenFullData()
 	d.View = ViewActions
+	// Two per list, fewer than the code list holds, so a list's "and N more" line is pinned too.
+	d.TopN = 2
 	return d
 }
 
@@ -320,6 +503,8 @@ func goldenGroupedData() Data {
 func goldenCompactData() Data {
 	d := goldenGroupedData()
 	d.View = ViewCompact
+	// The findings cut, not the grouped view's per-list one.
+	d.TopN = goldenFullData().TopN
 	return d
 }
 
@@ -334,6 +519,33 @@ func goldenEvidenceData() Data {
 		{Name: "semgrep", Version: "1.169.0", Level: "external",
 			Reason: "found on PATH; Draugr can install a pinned build"},
 	}
+	d.Run.Stats.Data = []engine.ScannerData{
+		{Tool: "trivy", DataState: plugin.DataState{Name: "vulnerability database", Version: "schema 2",
+			Published:  time.Date(2026, 10, 10, 18, 59, 50, 0, time.UTC),
+			Downloaded: time.Date(2026, 10, 11, 0, 2, 0, 0, time.UTC)}},
+		{Tool: "retire", DataState: plugin.DataState{Name: "advisory database",
+			Downloaded: time.Date(2026, 10, 11, 15, 38, 29, 0, time.UTC)}},
+	}
+	// A descriptor of every kind of source: the root, a fragment, and a configuration file at each
+	// level that supplied a control default. The Descriptor section and the evidence row are the
+	// only places a run under --evidence names them, and nothing else pins either.
+	desc := *goldenExclusions()
+	desc.Digest = "sha256:5768228be713b4eb379bbd06d25aab6300d2cdecced48dab21717761f5062e2f"
+	desc.Sources = []skald.DescriptorSource{
+		{Path: "draugr.saga.yaml", Root: true,
+			Digest: "sha256:21f1945335b5ecefd4eb7d7139635e2a047d2e9aefebf26657590734d92e989d"},
+		{Path: "security/exclusions.saga-fragment.yaml",
+			Digest: "sha256:8ba02e9af9a5c0b1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3"},
+		{Path: "~/.draugr/config.yaml", Config: "machine",
+			Digest: "sha256:ada4ea46d4fc76f6faa97f581e88833b0da9a9c97b6505315d6e82a681f30193"},
+		{Path: "./draugr.config.yaml", Config: "project",
+			Digest: "sha256:5053be34ab493cdd9ca2bde27b38e02ce2525aa5779ace5e324ae872abd7572f"},
+	}
+	desc.Contributed = map[string][]string{
+		"secrets.gitleaks.config":  {"~/.draugr/config.yaml"},
+		"secrets.gitleaks.history": {"./draugr.config.yaml"},
+	}
+	d.Descriptor = &desc
 	return d
 }
 
@@ -351,17 +563,24 @@ var pastesConsoleOutput = map[string]bool{
 	"docs/concepts/verdict-and-gating.md": true,
 	"docs/getting-started/first-saga.md":  true,
 	"docs/getting-started/quickstart.md":  true,
+	"docs/getting-started/tutorial.md":    true,
+	"docs/guides/importing-sarif.md":      true,
 	"docs/guides/monorepos.md":            true,
+	"docs/guides/pre-commit.md":           true,
 	"docs/guides/provenance.md":           true,
 	"docs/reference/cli.md":               true,
-	"docs/reference/saga-schema.md":       true,
+	"internal/controllers/iac.md":         true,
+	"internal/controllers/cloud.md":       true,
+	"internal/controllers/secrets.md":     true,
+	"internal/controllers/sast.md":        true,
 }
 
 // consoleShapes are strings only this renderer produces, so a fence carrying one is a paste rather
 // than a shell session or a scanner's own output.
 var consoleShapes = []string{
 	"DRAUGR  ", "FIX FIRST", "WHAT TO DO", "CONTROLS", "COMPONENTS", "MEASURED AGAINST",
-	"NOT MEASURED", "NOT CHECKED", "REACHABILITY", "raised from ", "lowered from ",
+	"CAVEATS  do not fail the run", "targets not reached", "NOT CHECKED", "REACHABILITY",
+	"raised from ", "lowered from ",
 	"suppressed by config.exclude",
 }
 
@@ -437,7 +656,8 @@ func TestEveryPasteOfTheConsoleIsTracked(t *testing.T) {
 // exactly what goes stale.
 var retiredShapes = []string{
 	"Draugr · ", "Priorities:", "Fix first (", "Fix first · ",
-	"↑ ranked as ", "↓ ranked as ", "more finding(s)",
+	"↑ ranked as ", "↓ ranked as ", "more finding(s)", "NOT MEASURED",
+	"UNREAD  dependency files and Terraform modules",
 }
 
 // retiredHeadings are the section labels this renderer used to write, matched on the whole line.
@@ -596,10 +816,19 @@ func fencedConsole(doc string) bool {
 	return inFence && pastesARun(fence, placeholder)
 }
 
+// printedPlaceholders are angle-bracketed words the renderer itself prints, so a real run carries
+// them and they say nothing about whether a block is a schematic.
+var printedPlaceholders = append([]string{"draugr explain <rule>", "--report html -o <dir>", "from a run with -o <dir>"},
+	excludeEntry...)
+
 func pastesARun(fence []string, placeholder *regexp.Regexp) bool {
 	carries := false
 	for _, line := range fence {
-		if placeholder.MatchString(line) {
+		probe := line
+		for _, printed := range printedPlaceholders {
+			probe = strings.ReplaceAll(probe, printed, "")
+		}
+		if placeholder.MatchString(probe) {
 			return false
 		}
 		for _, shape := range consoleShapes {
@@ -609,4 +838,120 @@ func pastesARun(fence []string, placeholder *regexp.Regexp) bool {
 		}
 	}
 	return carries
+}
+
+// explain reads the run's report, so the TRY row offering it says what it needs on a run that wrote
+// none, and says no more on a run that wrote one: the reader's next command must be one that works.
+func TestTryOffersExplainWithTheReportItReads(t *testing.T) {
+	without := renderConsole(t, goldenFullData())
+	if !strings.Contains(without, "what a rule means and how to fix it, from .draugr/out") {
+		t.Errorf("a run that wrote no report offers explain bare:\n%s", without)
+	}
+	with := renderConsole(t, withReports(goldenFullData(), ".draugr/out", "json", "sarif"))
+	if !strings.Contains(with, "what a rule means and how to fix it\n") || strings.Contains(with, "from .draugr/out") {
+		t.Errorf("a run that wrote a report where explain looks asks for one:\n%s", with)
+	}
+	// Written somewhere explain does not look, the row names the file to hand it.
+	elsewhere := renderConsole(t, withReports(goldenFullData(), "out", "json", "sarif"))
+	if !strings.Contains(elsewhere, "draugr explain <rule> -r out/results.sarif") {
+		t.Errorf("a run that wrote its report elsewhere offers explain without it:\n%s", elsewhere)
+	}
+	for _, d := range []Data{withReports(goldenFullData(), ".draugr/out", "json", "sarif"),
+		withReports(goldenFullData(), "out", "json", "sarif"), goldenFullData()} {
+		if got := renderConsole(t, d); strings.Contains(got, explainReadsSays) {
+			t.Errorf("a run with nothing to add to --report for explain is offered a run:\n%s", got)
+		}
+	}
+}
+
+// A run with no -o whose descriptor's file publisher writes the SARIF names that file, and sends the
+// reader to .draugr/out only when nothing this run wrote is anywhere else.
+func TestTryOffersExplainWithTheSARIFAPublisherWrites(t *testing.T) {
+	d := goldenFullData()
+	d.PublishedSARIF = filepath.Join("elsewhere", "out", "results.sarif")
+	got := renderConsole(t, d)
+	if !strings.Contains(got, "draugr explain <rule> -r elsewhere/out/results.sarif") || strings.Contains(got, "from .draugr/out") {
+		t.Errorf("a run whose publisher wrote the SARIF elsewhere sends explain to .draugr/out:\n%s", got)
+	}
+	// Written where explain looks, under the name it looks for, the row needs no -r.
+	d.PublishedSARIF = filepath.Join(".draugr", "out", "results.sarif")
+	got = renderConsole(t, d)
+	if !strings.Contains(got, "what a rule means and how to fix it\n") || strings.Contains(got, " -r ") {
+		t.Errorf("a run whose publisher wrote where explain looks is given -r:\n%s", got)
+	}
+	// Renamed, explain does not find it by itself.
+	d.PublishedSARIF = filepath.Join(".draugr", "out", "app.sarif")
+	if got = renderConsole(t, d); !strings.Contains(got, "draugr explain <rule> -r .draugr/out/app.sarif") {
+		t.Errorf("a renamed SARIF is offered without -r:\n%s", got)
+	}
+	// -o is what the run wrote itself, and the console names that.
+	d = withReports(goldenFullData(), "out", "json", "sarif")
+	d.PublishedSARIF = filepath.Join("elsewhere", "out", "results.sarif")
+	if got = renderConsole(t, d); !strings.Contains(got, "draugr explain <rule> -r out/results.sarif") {
+		t.Errorf("a run with -o is sent to its publisher's copy:\n%s", got)
+	}
+}
+
+// A run that wrote reports with -o but left sarif out of --report has no file for explain to read,
+// so TRY gives the run that writes it, keeping the formats and the directory the reader chose, ahead
+// of the explain row that reads it. Both where explain looks without -r and where it does not.
+func TestTryGivesTheRunExplainNeedsWhenTheReportsLeaveOutSarif(t *testing.T) {
+	for _, c := range []struct {
+		dir     string
+		formats []string
+		want    []string
+	}{
+		{"out", []string{"html"}, []string{
+			"--report html,sarif -o out " + explainReadsSays,
+			"draugr explain <rule> -r out/results.sarif what a rule means and how to fix it",
+		}},
+		{".draugr/out", []string{"json", "html"}, []string{
+			"--report json,html,sarif -o .draugr/out " + explainReadsSays,
+			"draugr explain <rule> what a rule means and how to fix it",
+		}},
+	} {
+		rows := tryRows(renderConsole(t, withReports(goldenFullData(), c.dir, c.formats...)))
+		i := slices.IndexFunc(rows, func(r string) bool { return strings.HasPrefix(r, "--report ") })
+		if i < 0 || i+len(c.want) > len(rows) || !slices.Equal(rows[i:i+len(c.want)], c.want) {
+			t.Errorf("-o %s --report %s: TRY = %q, want it to hold %q", c.dir, strings.Join(c.formats, ","), rows, c.want)
+		}
+	}
+}
+
+// Each palette pinned in full color, on the run the CLI renders by default. The goldens above are
+// plain text, which is what a pipe gets, so without these a palette could lose a role's color, or
+// draw one role in another's, with every golden still passing.
+func TestConsoleGoldenInEachPalette(t *testing.T) {
+	for _, pal := range tui.Palettes() {
+		t.Run(string(pal), func(t *testing.T) {
+			t.Setenv("COLUMNS", "")
+			paint := tui.FullColorPainter().In(pal)
+			var b bytes.Buffer
+			if err := (consoleReporter{paint: &paint}).Render(&b, goldenGroupedData()); err != nil {
+				t.Fatal(err)
+			}
+			assertGolden(t, filepath.Join("testdata", "palette-"+string(pal)+".golden"), b.Bytes())
+		})
+	}
+}
+
+// A golden rendered at a width is held to it: a row never wraps, so a line wider than the terminal
+// is one the terminal breaks wherever the column runs out, often mid-word. The golden alone would
+// pin such a line as the layout rather than catch it.
+func TestANarrowGoldenFitsItsWidth(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("testdata", "console-*-80.golden"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no 80-column goldens found (%v)", err)
+	}
+	for _, path := range paths {
+		b, err := os.ReadFile(path) // #nosec G304 -- a fixed pattern under testdata/
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if n := utf8.RuneCountInString(line); n > 80 {
+				t.Errorf("%s:%d is %d columns wide on an 80-column terminal: %q", path, i+1, n, line)
+			}
+		}
+	}
 }

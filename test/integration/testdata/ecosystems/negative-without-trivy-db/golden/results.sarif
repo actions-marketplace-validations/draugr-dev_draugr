@@ -5,6 +5,50 @@
       "automationDetails": {
         "id": "negative-without-trivy-db/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": false,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "scan-error"
+              },
+              "level": "error",
+              "message": {
+                "text": "sca: run trivy-fs: exit status 1: run error: init error: DB error: database error: --skip-db-update cannot be specified on the first run"
+              },
+              "properties": {
+                "controls": [
+                  "sca"
+                ],
+                "kind": "scan-error"
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "draugr/provenance": [
+          {
+            "component": "negative-without-trivy-db",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-without-trivy-db\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-without-trivy-db\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          }
+        ]
+      },
       "results": [],
       "tool": {
         "driver": {

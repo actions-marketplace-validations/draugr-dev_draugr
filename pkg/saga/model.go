@@ -3,7 +3,9 @@ package saga
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -17,13 +19,112 @@ import (
 type Model struct {
 	// Project is which project this descriptor describes, and the name a platform files its runs
 	// under. Lowercase letters, digits and dashes.
-	Project    string        `yaml:"project,omitempty"`
-	Release    Release       `yaml:"release,omitempty"`
-	Config     Config        `yaml:"config,omitempty"`
-	Components []Component   `yaml:"components,omitempty"`
-	Fragments  []FragmentRef `yaml:"fragments,omitempty"`
-	References []Reference   `yaml:"references,omitempty"`
+	Project string  `yaml:"project,omitempty"`
+	Release Release `yaml:"release,omitempty"`
+	Config  Config  `yaml:"config,omitempty"`
+	// Clusters are the Kubernetes clusters the components run on, each declared once by a name the
+	// components' `kubernetes:` entries refer to.
+	Clusters map[string]Cluster `yaml:"clusters,omitempty"`
+	// Accounts are the cloud accounts the components run in, each declared once by a name the
+	// components' `cloud:` entries refer to.
+	Accounts   map[string]Account `yaml:"accounts,omitempty"`
+	Components []Component        `yaml:"components,omitempty"`
+	Fragments  []FragmentRef      `yaml:"fragments,omitempty"`
+	References []Reference        `yaml:"references,omitempty"`
+
+	// clusterConflicts records a cluster name two documents defined differently, found while
+	// fragments merged, for Validate to refuse. Merging keeps the first definition and carries on,
+	// so every conflict is reported at once rather than one per run.
+	clusterConflicts []string
+	// accountConflicts is clusterConflicts for accounts.
+	accountConflicts []string
+	// textWarnings names each value written unquoted where a field takes text, in this file and in
+	// the fragments merged into it, for a run and `draugr validate` to print.
+	textWarnings []string
+	// substituted holds each pipeline variable a `${{ }}` reference in this file, or in a fragment
+	// merged into it, was replaced with, by name, for AsWritten to put the references back.
+	substituted map[string]string
 }
+
+// AsWritten is value with each pipeline variable a `${{ NAME }}` reference put into it written back
+// as the reference, in every string it holds, at any depth of a setting's maps and lists. Values of
+// other types, and a model that substituted nothing, are returned as they are.
+//
+// For what a run records about a descriptor rather than what it runs. A pipeline sets its variables
+// for each job, so a value substituted from one, a path under a fresh temporary directory, differs
+// from one scan to the next while the descriptor is unchanged, and a pull request cannot change it.
+// The reference is what the descriptor wrote and what a change to it would change. Where a literal
+// happens to equal a variable's value it reads as the reference too, which names the same setting
+// in that pipeline.
+func (m *Model) AsWritten(value any) any {
+	if len(m.substituted) == 0 {
+		return value
+	}
+	// Longest value first, so a value that holds another is put back whole; by name among equals,
+	// so two runs put back the same references.
+	names := make([]string, 0, len(m.substituted))
+	for name, v := range m.substituted {
+		if v != "" {
+			names = append(names, name)
+		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		if d := len(m.substituted[b]) - len(m.substituted[a]); d != 0 {
+			return d
+		}
+		return strings.Compare(a, b)
+	})
+	var written func(v any) any
+	written = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			for _, name := range names {
+				v = strings.ReplaceAll(v, m.substituted[name], "${{ "+name+" }}")
+			}
+			return v
+		case ControllerSettings:
+			out := make(ControllerSettings, len(v))
+			for k, item := range v {
+				out[k] = written(item)
+			}
+			return out
+		case map[string]any:
+			out := make(map[string]any, len(v))
+			for k, item := range v {
+				out[k] = written(item)
+			}
+			return out
+		case []any:
+			out := make([]any, len(v))
+			for i, item := range v {
+				out[i] = written(item)
+			}
+			return out
+		case []string:
+			out := make([]string, len(v))
+			for i, item := range v {
+				out[i] = written(item).(string)
+			}
+			return out
+		}
+		return v
+	}
+	return written(value)
+}
+
+// SettingsAsWritten is AsWritten for a control's settings, nil where s is.
+func (m *Model) SettingsAsWritten(s ControllerSettings) ControllerSettings {
+	if s == nil {
+		return nil
+	}
+	out, _ := m.AsWritten(s).(ControllerSettings)
+	return out
+}
+
+// TextWarnings names each value YAML reads as a number or a boolean that the descriptor, or a
+// fragment merged into it, wrote unquoted in a field that takes text. The value loads as written,
+// and each warning says how to quote it.
+func (m *Model) TextWarnings() []string { return m.textWarnings }
 
 // Release identifies what is being assessed. Its version, and nothing else: what a release is
 // called is the project's name, and naming it twice let a descriptor state two.
@@ -52,12 +153,33 @@ type Config struct {
 	// that word belongs in the code rather than in the file people write.
 	Controls map[string]ControllerSettings `yaml:"controls,omitempty"`
 
+	// Detect turns on the controls and scanners the repositories' files call for, the ones `draugr
+	// scan .` turns on for the same files with no descriptor: sca, secrets and sast always, then
+	// gosec and govulncheck for a go.mod, iac for a Dockerfile or other infrastructure file, and the
+	// dependency scanners for the files only they read.
+	//
+	// Controls laid over what was detected rather than instead of it. A control written under
+	// Controls is set as written, so `sast: {enabled: false}` turns sast off and settings under iac
+	// apply, and every control the descriptor does not name stays as detected.
+	//
+	// Off unless written. A descriptor without it runs the controls it names and nothing else, which
+	// is what every descriptor written before this field meant, including one that names none at
+	// all because it only imports another tool's results.
+	//
+	// Read from the repositories on this machine. A repository named by a remote URL is fetched only
+	// once the scan runs, after the controls are decided, so detect does not read it and the run
+	// names it as unread rather than leaving the reader to wonder why a control it called for is off.
+	Detect bool `yaml:"detect,omitempty"`
+
 	// ControlSources names the fragments each control setting arrived from, keyed
-	// "control.option", for the settings FragmentControlOptions admits.
+	// "control.option", for the settings FragmentControlOptions admits, and the configuration file
+	// behind each control default that reached the descriptor, keyed by the setting's dotted path,
+	// as "secrets.gitleaks.history".
 	//
 	// A descriptor's own values are not listed: they came from the file in front of the reader.
 	// What this answers is which included file expects an identity nobody reading the descriptor
-	// declared, which is the attribution that makes carrying the setting in a fragment safe.
+	// declared, which is the attribution that makes carrying the setting in a fragment safe, and
+	// which file outside the repository set a value the descriptor does not hold.
 	//
 	// Never written by hand, so it is not part of the descriptor's schema.
 	ControlSources map[string][]string `yaml:"-" json:"-"`
@@ -114,6 +236,9 @@ type Config struct {
 	DependencyHealth *DependencyHealthConfig `yaml:"dependencyHealth,omitempty"`
 	// CI sets what a run records about the continuous-integration job it ran in.
 	CI *CIConfig `yaml:"ci,omitempty"`
+	// Fixes shapes what the fix list recommends: how large a version step an upgrade action may
+	// propose. It changes the advice and never the gate, which counts every finding either way.
+	Fixes *FixesConfig `yaml:"fixes,omitempty"`
 	// AllowEffects acknowledges scanner effects that would otherwise stop a run, the kinds a scanner
 	// declares when it does more to a target than read it ("mutate", "privilege").
 	//
@@ -171,7 +296,74 @@ type GateConfig struct {
 	// This is the default gate. A descriptor that names nothing fails on P1, because the ranking
 	// this product computes is the one it should be judged by.
 	FailOnPriority string `yaml:"failOnPriority,omitempty"`
+
+	// FailOnCaveats lists the kinds of caveat that fail the run as an error does. A caveat of a
+	// listed kind is reported with the errors, its component reads ERROR, and
+	// --allow-scan-errors accepts it as it accepts any other error. Empty, the default, fails on
+	// none.
+	//
+	// Off by default, because a caveat often follows from a choice somebody made: a descriptor
+	// narrowed on purpose declares surfaces no enabled control looks at, and failing the run for
+	// that teaches a reader to stop reading caveats. Per kind, because the kinds mean different
+	// things. An unread check usually means the scan's identity is missing a grant, the strongest
+	// case for failing a run meant to read everything; an unread file is a hygiene rule some
+	// teams enforce; a scope a scanner cannot honor follows from the descriptor itself.
+	//
+	// In the descriptor for the reason the rest of this block is: it is policy, reviewed with the
+	// rest of the gate. --fail-on-caveats overrides it for one run.
+	FailOnCaveats []CaveatKind `yaml:"failOnCaveats,omitempty"`
+
+	// FailOnNew is the threshold at which a new finding fails the build: one this scan reports and
+	// the base scan it is compared against does not. The same vocabulary as FailOn, a band or a
+	// severity. Empty applies no gate to new findings.
+	//
+	// Applied where a comparison is made, `draugr scan --base` and `draugr diff`, and overridden for
+	// one run by their --fail-on-new. In the descriptor for the reason the rest of this block is:
+	// a pipeline's gate on what a change introduces is policy, and a flag in a workflow file is
+	// reviewed by whoever owns the workflow rather than with the rest of the gate.
+	//
+	// Independent of FailOn's vocabulary. The two gates ask about different sets of findings, the
+	// whole backlog and what one change added, and a team gating the backlog on P1 while refusing
+	// any new high is stating two policies rather than contradicting itself.
+	FailOnNew string `yaml:"failOnNew,omitempty"`
 }
+
+// CaveatKind is a kind of caveat: a shortfall in what a run covered that does not, unless
+// gate.failOnCaveats lists its kind, fail the run.
+type CaveatKind string
+
+// The kinds of caveat, in the order the report names them.
+const (
+	// CaveatNotChecked is a part of the component the run did not examine: a surface it declares
+	// that no enabled control looks at, or a file that needs a scanner this machine cannot run,
+	// where config.detect turned the scanner on or the scan has no descriptor.
+	CaveatNotChecked CaveatKind = "not-checked"
+	// CaveatNotMeasured is a scanner that cannot honor a component's scope, so it did not run
+	// for that component.
+	CaveatNotMeasured CaveatKind = "not-measured"
+	// CaveatUnreadFiles is a file whose contents no scanner read in full, in a repository that was
+	// read: a dependency file, a Terraform file calling a module that was not loaded or not
+	// evaluated, a Helm chart that was not rendered, a file the secrets scan skipped, a source file
+	// Semgrep skipped or did not finish, or an image whose operating system the scanner does not
+	// support.
+	CaveatUnreadFiles CaveatKind = "unread-files"
+	// CaveatUnreadChecks is a cloud check the scan could not evaluate, or could evaluate only in part,
+	// because a read it needs was denied.
+	CaveatUnreadChecks CaveatKind = "unread-checks"
+	// CaveatUnboundImports is an imported file that states no revision, so nothing shows it
+	// describes the code being scanned.
+	CaveatUnboundImports CaveatKind = "unbound-imports"
+	// CaveatUncommittedFiles is a local repository with uncommitted changes the scan did not read,
+	// because it read the committed revision. --working-tree reads them.
+	CaveatUncommittedFiles CaveatKind = "uncommitted-files"
+)
+
+// CaveatKinds are the values gate.failOnCaveats accepts, in the order the report names them.
+var CaveatKinds = []CaveatKind{CaveatNotChecked, CaveatNotMeasured, CaveatUnreadFiles, CaveatUnreadChecks, CaveatUnboundImports,
+	CaveatUncommittedFiles}
+
+// Valid reports whether k is a known kind of caveat.
+func (k CaveatKind) Valid() bool { return slices.Contains(CaveatKinds, k) }
 
 // GateThresholds lists the severity bands a gate may be set to, most to least severe.
 //
@@ -200,13 +392,6 @@ type ExcludeRule struct {
 	Rules []string `yaml:"rules,omitempty"`
 	// Reason is why this exclusion exists. Required.
 	Reason string `yaml:"reason"`
-	// AcceptedBy names who decided this finding was acceptable.
-	//
-	// The question an auditor asks of a suppression is not whether the scanner ran. It is who
-	// decided, and when. `reason` answers why; without this the who lives in prose if it is recorded
-	// at all, and a name buried in a sentence cannot be reported on. Optional, and a suppression
-	// without one is reported as unattributed rather than rejected.
-	AcceptedBy string `yaml:"acceptedBy,omitempty"`
 	// Expires is the date this exclusion stops applying, as YYYY-MM-DD.
 	//
 	// An exclusion accepted "until the upstream fix lands" has nothing that brings the finding back,
@@ -223,27 +408,25 @@ type ExcludeRule struct {
 	// descriptor. Splitting exclusions across files is only safe if the report can still say
 	// which file authorized each one, so the provenance travels with the rule.
 	Source string `yaml:"-"`
+	// Line is the line this rule starts at in Source, and File is the file on disk it was read
+	// from. Both are set by the loader, as Source is, and zero for a rule built in code. File
+	// differs from Source for a fragment fetched from another repository, where it is inside the
+	// checkout the fetch made and exists only as long as that checkout does.
+	Line int    `yaml:"-"`
+	File string `yaml:"-"`
+	// History is what git's history says about Line, set by a caller that asked git. Nil when
+	// nobody asked.
+	History *LineHistory `yaml:"-"`
 }
 
-// expiresLayout is the date format Expires uses: a plain calendar date, because an exclusion
-// lapses on a day rather than at an instant, and a timezone here would be a decision nobody
-// wants to make about a governance record.
-const expiresLayout = "2006-01-02"
+// expiresLayout is the date format Expires uses, the one every acceptance's expiry is written in.
+const expiresLayout = sarif.ExpiresLayout
 
-// ExpiredOn reports whether this exclusion has lapsed as of the given day.
-//
-// Compared by date rather than by instant: an exclusion set to expire on the 14th applies
-// throughout the 14th and stops on the 15th, which is what a reader of the descriptor expects
-// from a date with no time on it.
+// ExpiredOn reports whether this exclusion has lapsed as of the given day, by the rule every
+// acceptance's expiry is read by (sarif.LapsedOn): it applies throughout the day it names and stops
+// the day after. Validate rejects an unparseable date, which never silently drops the suppression.
 func (e ExcludeRule) ExpiredOn(now time.Time) bool {
-	if e.Expires == "" {
-		return false
-	}
-	d, err := time.Parse(expiresLayout, e.Expires)
-	if err != nil {
-		return false // Validate rejects an unparseable date; never silently drop the suppression
-	}
-	return now.Truncate(24 * time.Hour).After(d)
+	return sarif.LapsedOn(e.Expires, now)
 }
 
 // Matches reports whether a finding at uri with rule id ruleID falls under this exclusion.
@@ -342,7 +525,7 @@ type ExploitabilityConfig struct {
 	KEV  string `yaml:"kev,omitempty"`
 	EPSS string `yaml:"epss,omitempty"`
 	// EPSSThreshold is the EPSS probability (0–1) at or above which a finding's severity is
-	// raised one band. Zero means the CLI default.
+	// raised one level. Zero means the CLI default.
 	//
 	// A pointer so "not set" and "deliberately zero" stay distinguishable: zero disables the
 	// EPSS bump entirely, which is a thing someone might mean.
@@ -356,7 +539,26 @@ type ExploitabilityConfig struct {
 	// reason to say "do not tell me it is old", reproducing last quarter's verdict requires last
 	// quarter's feed.
 	MaxAge string `yaml:"maxAge,omitempty"`
+	// Advisories names the ecosystems whose OSV.dev advisories are read to find the CVE of a
+	// finding its scanner named only by a GitHub, PyPI, RustSec or Go advisory id, so KEV and EPSS
+	// can match it. Each is one archive, fetched and read the way kev and epss are; npm's weighs
+	// hundreds of megabytes, which is why each is asked for by name. Empty reads none.
+	Advisories []AdvisoryEcosystem `yaml:"advisories,omitempty"`
 }
+
+// AdvisoryEcosystem is an ecosystem whose OSV.dev advisories a scan can read.
+type AdvisoryEcosystem string
+
+// The ecosystems config.exploitability.advisories accepts.
+const (
+	AdvisoryNpm    AdvisoryEcosystem = "npm"
+	AdvisoryPyPI   AdvisoryEcosystem = "pypi"
+	AdvisoryCrates AdvisoryEcosystem = "crates.io"
+	AdvisoryGo     AdvisoryEcosystem = "go"
+)
+
+// AdvisoryEcosystems lists every AdvisoryEcosystem, in the order the reference documents them.
+var AdvisoryEcosystems = []AdvisoryEcosystem{AdvisoryNpm, AdvisoryPyPI, AdvisoryCrates, AdvisoryGo}
 
 // DependencyHealthConfig turns on ranking by what is known about a dependency itself.
 //
@@ -546,10 +748,13 @@ type PublisherConfig struct {
 
 	// github / github-pr-comment: Repo defaults to $GITHUB_REPOSITORY; the token to $GITHUB_TOKEN
 	// (or TokenEnv). github: Commit/Ref default to $GITHUB_SHA / $GITHUB_REF.
-	Repo     string `yaml:"repo,omitempty"`
-	Commit   string `yaml:"commit,omitempty"`
-	Ref      string `yaml:"ref,omitempty"`
-	TokenEnv string `yaml:"tokenEnv,omitempty"` // env var holding the token; default GITHUB_TOKEN
+	Repo   string `yaml:"repo,omitempty"`
+	Commit string `yaml:"commit,omitempty"`
+	Ref    string `yaml:"ref,omitempty"`
+	// TokenEnv names the environment variable holding the token, in place of the kind's own
+	// (GITHUB_TOKEN, GITLAB_TOKEN, SYSTEM_ACCESSTOKEN or DRAUGR_API_TOKEN). Any other name must be
+	// listed in $DRAUGR_TOKEN_ENVS, which the pipeline sets.
+	TokenEnv string `yaml:"tokenEnv,omitempty"`
 
 	// github-pr-comment / azure-pr-comment: posts the markdown report as a sticky pull-request
 	// comment. PR defaults to the number parsed from $GITHUB_REF (refs/pull/<n>/merge) or
@@ -558,25 +763,238 @@ type PublisherConfig struct {
 	PR     int    `yaml:"pr,omitempty"`
 	Marker string `yaml:"marker,omitempty"`
 
-	// azure-pr-comment: Org is the collection URI (default $SYSTEM_TEAMFOUNDATIONCOLLECTIONURI)
-	// and Project the team project (default $SYSTEM_TEAMPROJECT). Repo defaults to
-	// $BUILD_REPOSITORY_NAME and the token to $SYSTEM_ACCESSTOKEN (or TokenEnv).
+	// azure-pr-comment, azure-work-item: Org is the collection URI (default
+	// $SYSTEM_TEAMFOUNDATIONCOLLECTIONURI) and Project the team project (default
+	// $SYSTEM_TEAMPROJECT). Repo defaults to $BUILD_REPOSITORY_NAME and the token to
+	// $SYSTEM_ACCESSTOKEN (or TokenEnv).
 	Org     string `yaml:"org,omitempty"`
 	Project string `yaml:"project,omitempty"`
 
-	// draugr-api: URL is where the server is reached, defaulting to $DRAUGR_API_URL. The token
-	// comes from $DRAUGR_API_TOKEN (or TokenEnv) and never from this file, which is one people
-	// commit.
+	// draugr-api: URL is where the server is reached. The server is $DRAUGR_API_URL, or the
+	// machine's configured default, and URL is used only where its origin is that server's or one
+	// $DRAUGR_API_ORIGINS lists: the descriptor changes by pull request, and the token goes where
+	// URL points. The token comes from $DRAUGR_API_TOKEN (or TokenEnv) and never from this file,
+	// which is one people commit.
 	URL string `yaml:"url,omitempty"`
-	// DefaultURL is what draugr.config.yaml said, carried here so a publisher can consult it last.
-	// Never read from a descriptor, `yaml:"-"`, so writing it in a Saga does nothing and the schema
-	// does not offer it.
-	//
-	// A separate field rather than filling URL, because the two sit at opposite ends of the
-	// precedence chain: URL is somebody's explicit choice for this project and beats the
-	// environment, while this is the organization's default and loses to it. Merging them would
-	// make an ambient value indistinguishable from an intentional one.
+	// DefaultURL is publish.apiUrl from a machine's draugr configuration, ~/.draugr/config.yaml or
+	// the file --config or $DRAUGR_CONFIG names, carried here so a publisher can consult it after
+	// $DRAUGR_API_URL. Never read from a descriptor, `yaml:"-"`, so writing it in a Saga does nothing
+	// and the schema does not offer it.
 	DefaultURL string `yaml:"-"`
+	// ProjectURL is publish.apiUrl from the draugr.config.yaml in the directory being scanned.
+	// Committed with the repository like the descriptor, so it is held to URL's rule rather than
+	// trusted as DefaultURL is. Never read from a descriptor either.
+	ProjectURL string `yaml:"-"`
+
+	// github-issue, gitlab-issue, azure-work-item: one tracking item kept open while the gate fails
+	// and closed when it passes.
+	//
+	// Label finds the items this entry owns and is always applied, `draugr` when unset. Branches
+	// are the branches whose runs may open, rewrite or close an item, the repository's default
+	// branch when unset, because a passing pull-request run would otherwise close an item the
+	// default branch still fails. Select, Split and MinPriority decide which part of the run each
+	// item covers; LabelBy names the facts every run keeps on an item as labels; Item is the
+	// metadata set on an item when it is created. Children makes each item a parent with a child
+	// per action or per control, and MaxChildren caps how many children each parent has open.
+	Label       string           `yaml:"label,omitempty"`
+	Branches    []string         `yaml:"branches,omitempty"`
+	Select      *PublisherSelect `yaml:"select,omitempty"`
+	Split       string           `yaml:"split,omitempty"`
+	MinPriority string           `yaml:"minPriority,omitempty"`
+	Children    string           `yaml:"children,omitempty"`
+	MaxChildren *int             `yaml:"maxChildren,omitempty"`
+	LabelBy     LabelBy          `yaml:"labelBy,omitempty"`
+	Item        *IssueItem       `yaml:"item,omitempty"`
+}
+
+// Keys returns every yaml key a publisher entry can write, in the order the struct declares them.
+func (PublisherConfig) Keys() []string {
+	t := reflect.TypeOf(PublisherConfig{})
+	out := make([]string, 0, t.NumField())
+	for i := range t.NumField() {
+		if key, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ","); key != "" && key != "-" {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// Written returns the yaml keys of the fields p sets, in the order the struct declares them.
+//
+// Read off the struct rather than listed, so a field added to PublisherConfig is held to the kinds
+// that read it (publish.Unread) without anybody remembering to add it here. A field is written when
+// it is not its zero value; an empty `labelBy: []` is written, which is the one place an empty
+// list means something.
+func (p PublisherConfig) Written() []string {
+	v := reflect.ValueOf(p)
+	t := v.Type()
+	var out []string
+	for i := range t.NumField() {
+		key, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
+		if key == "" || key == "-" || v.Field(i).IsZero() {
+			continue
+		}
+		out = append(out, key)
+	}
+	return out
+}
+
+// ChildLimit is the most children each parent may have open: maxChildren, or MaxChildrenLimit
+// when it is unset.
+func (p PublisherConfig) ChildLimit() int {
+	if p.MaxChildren == nil {
+		return MaxChildrenLimit
+	}
+	return *p.MaxChildren
+}
+
+// Children values for an issue publisher: one item holding every action, or a parent with a child
+// per action or per control.
+const (
+	ChildrenNone     = "none"
+	ChildrenActions  = "actions"
+	ChildrenControls = "controls"
+)
+
+// ChildKinds lists the values `children` takes.
+var ChildKinds = []string{ChildrenNone, ChildrenActions, ChildrenControls}
+
+// MaxChildrenLimit is the most children a parent may have open, and the default of `maxChildren`.
+// GitHub allows 100 sub-issues per parent.
+const MaxChildrenLimit = 100
+
+// Facts an issue publisher keeps on an item as labels, each named `draugr:<fact>:<value>`.
+const (
+	LabelByPriority    = "priority"
+	LabelByControl     = "control"
+	LabelByExposure    = "exposure"
+	LabelByCriticality = "criticality"
+	LabelByIncomplete  = "incomplete"
+)
+
+// LabelFacts lists the values `labelBy` takes.
+var LabelFacts = []string{LabelByPriority, LabelByControl, LabelByExposure, LabelByCriticality, LabelByIncomplete}
+
+// factLabelPrefix begins the name of every label an issue publisher keeps for a fact.
+const factLabelPrefix = "draugr:"
+
+// LabelBy is the facts an issue publisher keeps as labels. Unset keeps the priority alone, and an
+// empty list keeps none.
+//
+// A type of its own so that an empty list survives being written back out: omitempty drops an
+// empty slice, which would turn `labelBy: []` into the default in `draugr validate --resolved`.
+type LabelBy []string
+
+// IsZero reports an unset list, the only one omitempty may drop.
+func (l LabelBy) IsZero() bool { return l == nil }
+
+// Facts is the list in effect: the one written, or the priority alone when none was.
+func (l LabelBy) Facts() []string {
+	if l == nil {
+		return []string{LabelByPriority}
+	}
+	return l
+}
+
+// FactLabel names the label that carries one value of a fact, `draugr:control:sca`. The incomplete
+// fact has no value and is `draugr:incomplete`.
+func FactLabel(fact, value string) string {
+	if value == "" {
+		return factLabelPrefix + fact
+	}
+	return factLabelPrefix + fact + ":" + value
+}
+
+// IsFactLabel reports whether a label is one an issue publisher keeps for a fact, whichever facts an
+// entry names, compared without regard to case as forges compare labels.
+func IsFactLabel(name string) bool {
+	lower := strings.ToLower(name)
+	if lower == FactLabel(LabelByIncomplete, "") {
+		return true
+	}
+	for _, f := range LabelFacts {
+		if f != LabelByIncomplete && strings.HasPrefix(lower, factLabelPrefix+f+":") {
+			return true
+		}
+	}
+	return false
+}
+
+// Split values for an issue publisher: one item for everything the entry covers, or one per
+// control or per component within it.
+const (
+	SplitNone      = "none"
+	SplitControl   = "control"
+	SplitComponent = "component"
+)
+
+// Splits lists the values `split` takes.
+var Splits = []string{SplitNone, SplitControl, SplitComponent}
+
+// PublisherSelect is the part of a run an issue publisher's items cover, with the meaning of
+// `--components`, `--labels` and `--controls`. A list matches any of its values, every label must
+// match, and the fields together narrow.
+type PublisherSelect struct {
+	Components []string          `yaml:"components,omitempty"`
+	Labels     map[string]string `yaml:"labels,omitempty"`
+	Controls   []string          `yaml:"controls,omitempty"`
+}
+
+// IsZero reports a selection that names nothing, which covers the whole run.
+func (s *PublisherSelect) IsZero() bool {
+	return s == nil || (len(s.Components) == 0 && len(s.Labels) == 0 && len(s.Controls) == 0)
+}
+
+// IssueItem is the metadata an issue publisher sets when it creates an item, in the forge's own
+// vocabulary. After that the item belongs to whoever triages it: a later run adds back a
+// configured label that has gone missing and changes nothing else.
+type IssueItem struct {
+	// Labels are applied beside the tracking label and never used to find an item, so changing
+	// them does not orphan one.
+	Labels []string `yaml:"labels,omitempty"`
+	// Assignees are logins on GitHub and usernames on GitLab.
+	Assignees []string `yaml:"assignees,omitempty"`
+	// Milestone is a milestone's title, resolved to its number when the item is created.
+	Milestone string `yaml:"milestone,omitempty"`
+	// Type is an issue type the organization defines on GitHub, issue, incident or task on GitLab,
+	// and a work item type on Azure DevOps.
+	Type string `yaml:"type,omitempty"`
+	// Confidential is whether a GitLab issue is visible only to project members, true when unset.
+	Confidential *bool `yaml:"confidential,omitempty"`
+
+	// Tags are applied to an Azure DevOps work item beside the tracking tag, as Labels are
+	// elsewhere.
+	Tags []string `yaml:"tags,omitempty"`
+	// AssignedTo is the identity an Azure DevOps work item is assigned to: an email address, or a
+	// display name the organization resolves to one person.
+	AssignedTo string `yaml:"assignedTo,omitempty"`
+	// AreaPath and IterationPath place an Azure DevOps work item, the project root when unset.
+	AreaPath      string `yaml:"areaPath,omitempty"`
+	IterationPath string `yaml:"iterationPath,omitempty"`
+	// Priority is an Azure DevOps work item's priority, 1 to 4, the process default when unset.
+	Priority *int `yaml:"priority,omitempty"`
+	// Fields sets other Azure DevOps fields by reference name, `Custom.Team`. A field Draugr or
+	// another key already sets is refused.
+	Fields map[string]string `yaml:"fields,omitempty"`
+}
+
+// AzureOwnedFields are the Azure DevOps fields `item.fields` may not set: the ones the publisher
+// writes itself, and the ones another `item` key sets.
+var AzureOwnedFields = []string{
+	"System.Title", "System.Description", "System.State", "System.Reason", "System.Tags",
+	"System.WorkItemType", "System.History", "System.AssignedTo", "System.AreaPath",
+	"System.IterationPath", "Microsoft.VSTS.Common.Priority",
+}
+
+// AzureFieldKeys names the `item` key that sets each Azure DevOps field one sets, so a refusal
+// names the key the reader wrote.
+var AzureFieldKeys = map[string]string{
+	"System.AssignedTo":              "item.assignedTo",
+	"System.AreaPath":                "item.areaPath",
+	"System.IterationPath":           "item.iterationPath",
+	"Microsoft.VSTS.Common.Priority": "item.priority",
+	"System.Tags":                    "item.tags",
+	"System.WorkItemType":            "item.type",
 }
 
 // Component is one logical part of an application: its repositories, images, hosts, and
@@ -591,11 +1009,26 @@ type Component struct {
 	// Here as well as on each target because a component that is entirely somebody else's software, a
 	// vendor console, an open-source service you run from source. Otherwise needs the field written
 	// on every repository and every image, and a target added later silently defaults back to `self`.
-	BuiltBy        BuiltBy          `yaml:"builtBy,omitempty"`
-	Repositories   []Repository     `yaml:"repositories,omitempty"`
-	Images         []Image          `yaml:"images,omitempty"`
-	Hosts          []Host           `yaml:"hosts,omitempty"`
-	Infrastructure []Infrastructure `yaml:"infrastructure,omitempty"`
+	BuiltBy BuiltBy `yaml:"builtBy,omitempty"`
+	// Fixes overrides config.fixes for this component's findings.
+	Fixes        *FixesConfig `yaml:"fixes,omitempty"`
+	Repositories []Repository `yaml:"repositories,omitempty"`
+	Images       []Image      `yaml:"images,omitempty"`
+	// Ships says how this component reaches the people who run it. ShipsImages states that the
+	// images it declares are everything it ships, which is what lets a Go dependency finding that no
+	// binary in them installs be lowered as not shipped.
+	//
+	// A statement rather than an inference, because no scan can see a program shipped some other
+	// way, such as a release archive, and a finding on a package only that program uses would be
+	// lowered although it ships. Unset, nothing is lowered as not shipped.
+	Ships Ships  `yaml:"ships,omitempty"`
+	Hosts []Host `yaml:"hosts,omitempty"`
+	// Kubernetes are the clusters this component runs on, by name from `clusters:`, checked by the
+	// kubernetes control.
+	Kubernetes []ClusterRef `yaml:"kubernetes,omitempty"`
+	// Cloud are the cloud accounts this component runs in, by name from `accounts:`, checked by the
+	// cloud control.
+	Cloud []AccountRef `yaml:"cloud,omitempty"`
 	// Controls overrides the project's per-control configuration for this component.
 	Controls map[string]ControllerSettings `yaml:"controls,omitempty"`
 
@@ -613,6 +1046,275 @@ type Component struct {
 	// Draugr **writes** about your product, this lists documents Draugr **reads** about a supplier's.
 	// A component does not author claims about itself.
 	VEX []VEXSource `yaml:"vex,omitempty"`
+	// Imports are files another tool wrote about this component, each read into one of
+	// Draugr's controls as though one of its scanners had produced it, so the findings are ranked by
+	// this component's exposure and criticality and judged by the same gate.
+	//
+	// On the component rather than the control, because a finding's priority depends on whose it
+	// is, and a file declared here belongs to this component and no other.
+	Imports []Import `yaml:"imports,omitempty"`
+}
+
+// Import is one file another tool wrote, or one service's alerts, read into a control.
+type Import struct {
+	// Control is the control the file's findings belong to, such as sast or sca. Named rather than
+	// inferred from the tool's rules: a guess that put findings under the wrong control would leave
+	// nothing to show it.
+	Control string `yaml:"control"`
+	// File is the file, resolved relative to where Draugr runs, as every path in a descriptor is.
+	// Exactly one of File and Source.
+	File string `yaml:"file,omitempty"`
+	// Source names a service whose alerts for the component's repository are read in place of a
+	// file: ImportSourceGitHubCodeScanning, ImportSourceGitHubDependabot or ImportSourceSonarQube.
+	// Exactly one of File and Source.
+	//
+	// One source per import, as one file is, so each has its own control, suppressions setting and
+	// line in the report: code-scanning alerts belong in sast and Dependabot's in sca.
+	Source string `yaml:"source,omitempty"`
+	// TokenEnv names the environment variable holding the token a source is read with, GITHUB_TOKEN
+	// when unset. Any other name must be listed in $DRAUGR_TOKEN_ENVS, which the pipeline sets, as
+	// for a publisher: the descriptor changes by pull request, and the token goes to the service.
+	// Source only. The token itself is never written here.
+	TokenEnv string `yaml:"tokenEnv,omitempty"`
+	// Repository is the repository whose alerts a source reads, as owner/name. Optional where the
+	// component declares one repository, whose address names it; required where it declares several,
+	// one import per repository, because the alerts of one would otherwise be read as another's.
+	// Source only.
+	Repository string `yaml:"repository,omitempty"`
+	// Project is the SonarQube project whose issues and hotspots a sonarqube source reads, its project
+	// key. Required by that source and refused by every other: SonarQube names a project by its own key,
+	// which no repository address gives.
+	Project string `yaml:"project,omitempty"`
+	// Format is what the file is: ImportFormatSARIF, the default, or a tool's own JSON, which
+	// Draugr reads with the reader its own run of that tool uses. A dependency scanner's SARIF
+	// states the package and its fixed version only in prose, and govulncheck's carries no call
+	// path, so its own JSON is what keeps them.
+	Format string `yaml:"format,omitempty"`
+	// Severity reads the rating a tool Draugr has no table for writes into the file. Optional; a
+	// file without it is rated by Draugr's own table for its tool, or else by its SARIF level. SARIF
+	// only: a tool's own JSON is rated as Draugr's run of that tool rates it.
+	Severity *ImportSeverity `yaml:"severity,omitempty"`
+	// Commit is the commit the file describes, which holds it to the commit this run reads as the
+	// file's own runs[].versionControlProvenance does, for a tool that writes none. Typically
+	// `${{ GITHUB_SHA }}`, the commit the pipeline checked out for the tool. Optional; a file
+	// neither names a commit for is read unbound.
+	//
+	// A variable the environment does not set here leaves the reference in place instead of failing
+	// the load, and the file is read unbound (CommitUnset): a descriptor written for CI still runs on
+	// a laptop, and nothing claims a commit it was not given.
+	Commit string `yaml:"commit,omitempty"`
+	// Suppressions says what a finding the file's tool suppressed does here: honor, the default,
+	// sets it aside and names the tool, where and why; count counts it, with that in its detail.
+	//
+	// Per import rather than once for the descriptor, because the files are not equally trusted. A
+	// team may accept the triage recorded in one tool's console and not the comments another tool
+	// reads from the code, and one switch would make them take both or neither.
+	Suppressions ImportSuppressions `yaml:"suppressions,omitempty"`
+	// Converter declares the converter that wrote a draugr-converter file, and is required for that
+	// format and refused for any other.
+	//
+	// In the descriptor rather than in the file, because the descriptor is what a team reviews. The
+	// file is written by a CI step on every run, and a file that granted itself properties could set
+	// whatever its writer liked. What a converter may set is the fixed list in pkg/converter, which
+	// Sets narrows and cannot widen.
+	Converter *ImportConverter `yaml:"converter,omitempty"`
+}
+
+// ImportConverter is the converter an import's file comes from: its name, the contract version it
+// writes, and which of Draugr's result properties it may set.
+type ImportConverter struct {
+	// Name is the converter's name, which the file has to state as its converter.name.
+	Name string `yaml:"name"`
+	// Contract is the contract version the converter writes, converter.Version.
+	Contract int `yaml:"contract"`
+	// Sets are the properties the converter may set, each one of converter.Properties. Empty lets it
+	// set none, so its findings are only what the tool reported.
+	Sets []string `yaml:"sets,omitempty"`
+}
+
+// The formats an import's Format names.
+const (
+	// ImportFormatSARIF is a SARIF 2.1.0 log, the format an import has when it names none.
+	ImportFormatSARIF = "sarif"
+	// ImportFormatTrivyJSON is the JSON `trivy fs --format json` writes.
+	ImportFormatTrivyJSON = "trivy-json"
+	// ImportFormatGovulncheckJSON is the stream `govulncheck -format json` writes.
+	ImportFormatGovulncheckJSON = "govulncheck-json"
+	// ImportFormatGrypeJSON is the JSON `grype dir:<path> -o json` writes.
+	ImportFormatGrypeJSON = "grype-json"
+	// ImportFormatOSVScannerJSON is the JSON `osv-scanner scan --format json` writes.
+	ImportFormatOSVScannerJSON = "osv-scanner-json"
+	// ImportFormatVeracodePipelineJSON is the results.json Veracode's Pipeline Scan writes with
+	// `-jo true`.
+	ImportFormatVeracodePipelineJSON = "veracode-pipeline-json"
+	// ImportFormatGitLabSAST is a SAST report in GitLab's security report format, the
+	// gl-sast-report.json GitLab's analyzers write and other tools write for GitLab.
+	ImportFormatGitLabSAST = "gitlab-sast"
+	// ImportFormatGitLabDependencyScanning is a dependency scanning report in GitLab's security report
+	// format, the gl-dependency-scanning-report.json GitLab's analyzers write.
+	ImportFormatGitLabDependencyScanning = "gitlab-dependency-scanning"
+	// ImportFormatJFrogSimpleJSON is the simple-json JFrog's CLI writes with jf audit --format
+	// simple-json, which holds a scan's dependency, SAST, secrets and IaC findings together. Each import
+	// of it reads the results of its own control, so the file is imported once into each of sca, sast,
+	// secrets and iac (ImportFormatControls).
+	ImportFormatJFrogSimpleJSON = "jfrog-simple-json"
+	// ImportFormatCheckmarxOneJSON is the JSON Checkmarx One's CLI writes with cx results show
+	// --report-format json, which holds a scan's SAST, SCA and KICS results together. Each import of it
+	// reads the results of its own control, so the file is imported once into each of sast, sca and
+	// iac (ImportFormatControls).
+	ImportFormatCheckmarxOneJSON = "checkmarx-one-json"
+	// ImportFormatMendJSON is the JSON Mend's CLI writes of a dependency scan with mend dep --format
+	// json --export-results <file>, a list of the libraries it found and their vulnerabilities.
+	ImportFormatMendJSON = "mend-json"
+	// ImportFormatTwistcliJSON is the JSON Prisma Cloud's twistcli writes of an image scan with
+	// twistcli images scan --output-file <file>, the image's vulnerable packages.
+	ImportFormatTwistcliJSON = "twistcli-json"
+	// ImportFormatAquaJSON is the JSON Aqua's scanner writes of an image scan with scannercli scan
+	// --jsonfile <file>, the image's packages and their vulnerabilities.
+	ImportFormatAquaJSON = "aqua-json"
+	// ImportFormatSemgrepJSON is the JSON Semgrep writes with semgrep ci --json-output=<file> or semgrep
+	// scan --json-output=<file>, which holds a scan's code and Supply Chain results together. Each import
+	// of it reads the results of its own control, so the file is imported once into each of sast and sca
+	// (ImportFormatControls).
+	ImportFormatSemgrepJSON = "semgrep-json"
+	// ImportFormatSnykJSON is the JSON Snyk's CLI writes of an open-source dependency test with snyk test
+	// --json-file-output=<file>: one project's vulnerable packages, or a list of projects' with
+	// --all-projects.
+	ImportFormatSnykJSON = "snyk-json"
+	// ImportFormatConverter is the file a declared converter writes, in the versioned contract
+	// pkg/converter reads.
+	ImportFormatConverter = "draugr-converter"
+)
+
+// ImportFormats are the values an import's format accepts.
+var ImportFormats = []string{ImportFormatSARIF, ImportFormatTrivyJSON, ImportFormatGovulncheckJSON, ImportFormatGrypeJSON,
+	ImportFormatOSVScannerJSON, ImportFormatVeracodePipelineJSON, ImportFormatGitLabSAST,
+	ImportFormatGitLabDependencyScanning, ImportFormatJFrogSimpleJSON, ImportFormatCheckmarxOneJSON, ImportFormatMendJSON,
+	ImportFormatTwistcliJSON, ImportFormatAquaJSON, ImportFormatSemgrepJSON, ImportFormatSnykJSON,
+	ImportFormatConverter}
+
+// ImportFormatControls are the controls an import of a format may name, by format, for a format that
+// holds several tools' results or only one control's. A format absent here is read whole into
+// whichever control the import names.
+var ImportFormatControls = map[string][]string{
+	ImportFormatCheckmarxOneJSON: {"sast", "sca", "iac"},
+	// Semgrep's JSON holds its code results and its Supply Chain results; its Secrets results, which it
+	// may hold too, are not read.
+	ImportFormatSemgrepJSON: {"sast", "sca"},
+	// Mend's dependency scan holds vulnerable libraries only, so an import into any other control
+	// would read packages as that control's findings.
+	ImportFormatMendJSON: {"sca"},
+	// Snyk's open-source test holds vulnerable packages only; its license issues are not read.
+	ImportFormatSnykJSON: {"sca"},
+	// twistcli's file is an image scan: its vulnerabilities are the image's packages, and its
+	// compliance results, which are not read, describe how the image is built.
+	ImportFormatTwistcliJSON: {"images"},
+	// Aqua's scanner JSON is an image scan: its vulnerabilities are the image's packages, and its
+	// sensitive data, malware and assurance results, which are not read, are not packages.
+	ImportFormatAquaJSON: {"images"},
+	// Trivy's JSON is read for its vulnerabilities only: a filesystem scan's into sca and an image
+	// scan's into images, which the reader holds to the file's ArtifactType.
+	ImportFormatTrivyJSON: {"sca", "images"},
+	// govulncheck reports vulnerable Go modules, each read at the go.mod of the module it analyzed.
+	ImportFormatGovulncheckJSON: {"sca"},
+	// The reader takes a Grype directory scan only, whose matches are the repository's dependencies.
+	ImportFormatGrypeJSON: {"sca"},
+	// The reader takes lockfile and SBOM results only, and refuses an image or a git source.
+	ImportFormatOSVScannerJSON: {"sca"},
+	// Veracode Pipeline Scan is a static analysis of the built application; its flaws are code
+	// findings with a file, a line and a CWE.
+	ImportFormatVeracodePipelineJSON: {"sast"},
+	// A GitLab SAST report holds code findings; GitLab writes dependency findings to a report of
+	// their own, read as gitlab-dependency-scanning.
+	ImportFormatGitLabSAST: {"sast"},
+	// A GitLab dependency scanning report holds vulnerable packages only.
+	ImportFormatGitLabDependencyScanning: {"sca"},
+	// jf audit's file holds its dependency, SAST, secrets and IaC scans together, and each import of
+	// it reads its own control's.
+	ImportFormatJFrogSimpleJSON: {"sca", "sast", "secrets", "iac"},
+}
+
+// ImportFormatReadsByControl reports whether what a file of format reads as depends on the control it
+// is imported into: a file holding several controls' results is read for that control's, and a Trivy
+// file is refused in the control its scan does not belong to. One file imported into two controls is
+// then two reads. A format bound to one control reads the same in the only control it may name.
+func ImportFormatReadsByControl(format string) bool {
+	return len(ImportFormatControls[format]) > 1
+}
+
+// The services an import's Source names.
+const (
+	// ImportSourceGitHubCodeScanning is a repository's GitHub code-scanning alerts, read from GitHub's
+	// REST API.
+	ImportSourceGitHubCodeScanning = "github-code-scanning"
+	// ImportSourceGitHubDependabot is a repository's Dependabot alerts, read from GitHub's REST API.
+	ImportSourceGitHubDependabot = "github-dependabot"
+	// ImportSourceSonarQube is a SonarQube project's security issues and hotspots, read from the Web
+	// API of SonarQube Cloud or of the server $SONAR_HOST_URL names.
+	ImportSourceSonarQube = "sonarqube"
+)
+
+// ImportSources are the values an import's source accepts.
+var ImportSources = []string{ImportSourceGitHubCodeScanning, ImportSourceGitHubDependabot, ImportSourceSonarQube}
+
+// ImportSourceControls are the controls an import of a source may name, for a source whose findings
+// belong to one control. SonarQube's security issues and hotspots are code findings, at a file and
+// line under a rule.
+var ImportSourceControls = map[string][]string{ImportSourceSonarQube: {"sast"}}
+
+// Name is what the import reads as a reader is told it: the file, or the source and the project and
+// repository it names, `github-code-scanning acme/api` or `sonarqube acme_api`.
+func (i Import) Name() string {
+	if i.Source == "" {
+		return i.File
+	}
+	return strings.Join(strings.Fields(i.Source+" "+i.Project+" "+i.Repository), " ")
+}
+
+// ReadFormat is the format the import's file is read as: Format, or SARIF where it names none.
+func (i Import) ReadFormat() string {
+	if i.Format == "" {
+		return ImportFormatSARIF
+	}
+	return i.Format
+}
+
+// ImportSuppressions is what an import does with the findings its file records as suppressed.
+type ImportSuppressions string
+
+// What an import does with a finding the file's tool suppressed.
+const (
+	// ImportSuppressionsHonor is the default: a finding whose every suppression is accepted, or
+	// states no status, is set aside, stays in the report, and names the tool, where and why.
+	ImportSuppressionsHonor ImportSuppressions = "honor"
+	// ImportSuppressionsCount counts every finding in the file, so only the descriptor's own
+	// exclusions set any of them aside. Each one the tool suppressed says so in its detail.
+	ImportSuppressionsCount ImportSuppressions = "count"
+)
+
+// ImportSuppressionsValues are the values imports[].suppressions accepts.
+var ImportSuppressionsValues = []ImportSuppressions{ImportSuppressionsHonor, ImportSuppressionsCount}
+
+// Valid reports whether the value is one Draugr defines. Empty is the default, honor.
+func (s ImportSuppressions) Valid() bool {
+	return s == "" || slices.Contains(ImportSuppressionsValues, s)
+}
+
+// Honored reports whether the file's own suppressions set findings aside.
+func (s ImportSuppressions) Honored() bool { return s != ImportSuppressionsCount }
+
+// ImportSeverity names the result property a tool states its rating in, and the severity each of
+// its values means.
+//
+// Declared rather than guessed: a word such as "Major" means a different band to every tool that
+// writes it, and only the team that runs the tool knows which one it is.
+type ImportSeverity struct {
+	// Property is the result property holding the rating, read from the result and else from its
+	// rule, the way SARIF lets a result inherit its rule's properties.
+	Property string `yaml:"property"`
+	// Values maps each value the tool writes to a severity: critical, high, medium or low. A value
+	// it does not name leaves the finding on its SARIF level.
+	Values map[string]string `yaml:"values"`
 }
 
 // VEXSource is where one supplier's VEX document comes from.
@@ -763,6 +1465,37 @@ type Image struct {
 	// registry is its own needs nothing here; this is for the one image that came from somewhere
 	// else, or the one built by a pipeline the others are not.
 	SignedBy string `yaml:"signedBy,omitempty"`
+	// File and Line are where this image is declared: the descriptor or fragment on disk, as an
+	// absolute path where one could be made, and the line its `image:` key is on. Both are set by the
+	// loader rather than by the descriptor, and empty for an image built in code or found by a survey.
+	//
+	// A finding inside the image has no file of its own, and the line that names the image is the
+	// one a reader edits to move to a newer image, so the copy of a run that goes to code scanning
+	// places the finding there.
+	File string `yaml:"-" json:"-"`
+	Line int    `yaml:"-" json:"-"`
+}
+
+// PinnedRef names the image by its repository and digest, `<repository>@<digest>`, where `digest`
+// is declared beside it, and returns `image` as written otherwise.
+//
+// One artifact can be declared two ways, `image: <repository>:<tag>` with a separate `digest:`, or
+// with the digest written into `image`, and this is the spelling both arrive at. A tag beside a
+// declared digest is dropped, because the digest is what names the bytes. The tag is cut only
+// after the last slash: a registry with a port puts a colon in the host, and cutting at the first
+// one would name the registry rather than the image.
+func (i Image) PinnedRef() string {
+	if i.Digest == "" {
+		return i.Image
+	}
+	name, _, _ := strings.Cut(i.Image, "@")
+	if slash := strings.LastIndex(name, "/"); strings.Contains(name[slash+1:], ":") {
+		name = name[:slash+1+strings.Index(name[slash+1:], ":")]
+	}
+	if name == "" {
+		return i.Digest
+	}
+	return name + "@" + i.Digest
 }
 
 // BuiltBy says who publishes a thing Draugr scans: a repository, an image, or every target on a
@@ -781,6 +1514,69 @@ const (
 
 // Valid reports whether the value is one Draugr defines.
 func (b BuiltBy) Valid() bool { return b == BuiltBySelf || b == BuiltByUpstream }
+
+// Ships is how a component reaches the people who run it.
+type Ships string
+
+// How a component ships.
+const (
+	// ShipsImages is a component whose declared images are everything it ships.
+	ShipsImages Ships = "images"
+)
+
+// ShipsValues are the values ships accepts.
+var ShipsValues = []Ships{ShipsImages}
+
+// Valid reports whether the value is one Draugr defines.
+func (s Ships) Valid() bool { return s == ShipsImages }
+
+// FixesConfig is what the fix list may recommend.
+type FixesConfig struct {
+	// Upgrade is the largest version step an upgrade action proposes: patch, minor or major.
+	// Findings only a larger step clears get an action of their own, marked beyond the policy.
+	Upgrade UpgradeStep `yaml:"upgrade,omitempty"`
+}
+
+// UpgradeStep is a size of version change, by which number of a semantic version moves.
+type UpgradeStep string
+
+// Upgrade steps, smallest first.
+const (
+	UpgradePatch UpgradeStep = "patch"
+	UpgradeMinor UpgradeStep = "minor"
+	UpgradeMajor UpgradeStep = "major"
+)
+
+// UpgradeSteps are the values fixes.upgrade accepts, smallest first.
+var UpgradeSteps = []UpgradeStep{UpgradePatch, UpgradeMinor, UpgradeMajor}
+
+// Valid reports whether u is a known upgrade step. Empty is not valid here; it means unset.
+func (u UpgradeStep) Valid() bool { return slices.Contains(UpgradeSteps, u) }
+
+// UpgradePolicy is the largest version step the fix list may propose for this component's
+// findings: the component's own fixes.upgrade, else the project's, else major.
+func (comp Component) UpgradePolicy(cfg Config) UpgradeStep {
+	if comp.Fixes != nil && comp.Fixes.Upgrade != "" {
+		return comp.Fixes.Upgrade
+	}
+	if cfg.Fixes != nil && cfg.Fixes.Upgrade != "" {
+		return cfg.Fixes.Upgrade
+	}
+	return UpgradeMajor
+}
+
+// UpgradePolicyFrom names the key UpgradePolicy read, as a reader would find it in the descriptor:
+// `components["web"].fixes.upgrade` or `config.fixes.upgrade`. Empty where neither is written and
+// the policy is the default.
+func (comp Component) UpgradePolicyFrom(cfg Config) string {
+	if comp.Fixes != nil && comp.Fixes.Upgrade != "" {
+		return fmt.Sprintf("components[%q].fixes.upgrade", comp.Name)
+	}
+	if cfg.Fixes != nil && cfg.Fixes.Upgrade != "" {
+		return "config.fixes.upgrade"
+	}
+	return ""
+}
 
 // BuiltByValues are the values builtBy accepts.
 var BuiltByValues = []BuiltBy{BuiltBySelf, BuiltByUpstream}
@@ -829,27 +1625,44 @@ type HostAuth struct {
 	TokenEnv string `yaml:"tokenEnv"`
 }
 
-// InfrastructureKinds are the surfaces Draugr audits, and the only values `kind` accepts.
-//
-// Listed rather than left open because a kind nothing serves is dropped when jobs are planned, so
-// a component declaring `kind: k8s` is scanned for everything except the infrastructure it named,
-// and reads as covered. The same argument as `operatedBy` beside it: the run looks the same either
-// way.
-var InfrastructureKinds = []string{"kubernetes"}
-
-// ValidInfrastructureKind reports whether a kind is one Draugr audits.
-// The spelling the JSON Schema offers and no other, so an editor and `draugr validate` agree.
-func ValidInfrastructureKind(kind string) bool {
-	return slices.Contains(InfrastructureKinds, kind)
+// Cluster is a Kubernetes cluster's own facts, declared once under `clusters:` and shared by every
+// component that runs on it.
+type Cluster struct {
+	// Context is the kubeconfig context that reaches the cluster. Empty means the kubeconfig's current
+	// context. Kept apart from the cluster's name, which is what reports and components use, so a
+	// descriptor works on a machine whose contexts are named differently: `${{ KUBE_CONTEXT }}`.
+	Context string `yaml:"context,omitempty"`
+	// OperatedBy says who runs the cluster: "self", or "provider" for a managed service.
+	//
+	// It states a fact rather than a judgement, and what follows from it. That a finding about the
+	// provider's half is not something this team can go and fix. Is derived rather than asserted.
+	// "managed" was the obvious word and is ambiguous: managed by whom, and a managed service is
+	// still yours to pay for.
+	//
+	// Declared rather than detected, because whether a cluster is managed is a fact about a
+	// contract and not something visible in what a scanner reads. The same argument that puts
+	// exposure and criticality on a component.
+	//
+	// It narrows what it excuses. On a managed cluster the provider runs the control plane, the
+	// API server and etcd; RBAC, Pod Security and network policy remain the team's, and those
+	// are usually the findings that matter. Marking a whole cluster as somebody else's problem
+	// would hide the half that is not.
+	OperatedBy OperatedBy `yaml:"operatedBy,omitempty"`
+	// Benchmark is the CIS benchmark kube-bench audits this cluster against, such as cis-1.10 or
+	// eks-1.5.0. Empty lets kube-bench choose from the cluster's version. A fact about the cluster
+	// rather than a setting of the control: two clusters on different versions need different ones.
+	Benchmark string `yaml:"benchmark,omitempty"`
+	// Version is the Kubernetes version kube-bench selects a benchmark from, when it cannot read it
+	// from the cluster. Ignored when Benchmark is set.
+	Version string `yaml:"version,omitempty"`
 }
 
-// Infrastructure is an infrastructure surface. Kind is one of InfrastructureKinds; Ref names the
-// concrete instance.
-type Infrastructure struct {
-	Kind string `yaml:"kind"`
-	Ref  string `yaml:"ref,omitempty"`
+// ClusterRef is one component's use of a cluster declared under `clusters:`.
+type ClusterRef struct {
+	// Cluster names an entry under `clusters:`.
+	Cluster string `yaml:"cluster"`
 	// Namespaces narrows the audit to the namespaces this component owns. Empty means the whole
-	// cluster.
+	// cluster, and only a component declaring the whole cluster runs the cluster-wide checks.
 	//
 	// On a shared cluster the cluster is not the unit anyone owns. Most of what the benchmark's
 	// policies section examines is namespace-scoped, so a team owning three namespaces of eighty
@@ -860,25 +1673,9 @@ type Infrastructure struct {
 	// describe a component, so declaring them against a whole shared cluster asserts them on
 	// everybody else's workloads too.
 	Namespaces []string `yaml:"namespaces,omitempty"`
-	// OperatedBy says who runs this surface: "self", or "provider" for a managed service.
-	//
-	// It states a fact rather than a judgement, and what follows from it. That a finding about the
-	// provider's half is not something this team can go and fix. Is derived rather than asserted.
-	// "managed" was the obvious word and is ambiguous: managed by whom, and a managed service is
-	// still yours to pay for.
-	//
-	// Declared rather than detected, because whether a cluster is managed is a fact about a
-	// contract and not something visible in what a scanner reads. The same argument that puts
-	// exposure and criticality here.
-	//
-	// It narrows what it excuses. On a managed cluster the provider runs the control plane, the
-	// API server and etcd; RBAC, Pod Security and network policy remain the team's, and those
-	// are usually the findings that matter. Marking a whole cluster as somebody else's problem
-	// would hide the half that is not.
-	OperatedBy OperatedBy `yaml:"operatedBy,omitempty"`
 }
 
-// OperatedBy says who runs an infrastructure surface.
+// OperatedBy says who runs a cluster.
 type OperatedBy string
 
 // Who operates a surface.
@@ -955,6 +1752,11 @@ type Fragment struct {
 	// Components are merged by name, a repeated name unions the two surfaces rather than replacing or
 	// colliding, so a component described in two places ends up whole.
 	Components []Component `yaml:"components,omitempty"`
+	// Clusters are clusters this fragment's components run on. A name another document also defines
+	// must carry the same facts there, or the descriptor is refused naming both.
+	Clusters map[string]Cluster `yaml:"clusters,omitempty"`
+	// Accounts are cloud accounts this fragment's components run in, held to the same rule.
+	Accounts map[string]Account `yaml:"accounts,omitempty"`
 	// Config is the subset of a Saga's config a fragment may carry.
 	Config FragmentConfig `yaml:"config,omitempty"`
 	// Fragments are further fragments this one pulls in, resolved relative to it.
@@ -980,7 +1782,15 @@ type Fragment struct {
 	// Never serialized, for the same reason as ExposureReasons: it is a fact about where the
 	// document came from rather than part of the document.
 	Source string `yaml:"-" json:"-"`
+
+	// textWarnings is Model.textWarnings for this fragment, carried to the descriptor it merges into.
+	textWarnings []string
+	// substituted is Model.substituted for this fragment, carried to the descriptor it merges into.
+	substituted map[string]string
 }
+
+// TextWarnings is Model.TextWarnings for a fragment on its own.
+func (f Fragment) TextWarnings() []string { return f.textWarnings }
 
 // FragmentConfig is the part of Config a fragment is allowed to set.
 //
@@ -1029,6 +1839,40 @@ func settingsEnabled(settings ControllerSettings) bool {
 	}
 	enabled, ok := v.(bool)
 	return ok && enabled
+}
+
+// MergeSettings is over laid on top of under, as a component's settings for a control lie on top of
+// the project's: keys in over win, and where both hold a map under one key the two merge key by key.
+// Neither input is changed.
+//
+// One merge for every reader of a control's settings, so what a scan ran with and what its report
+// records it ran with cannot be worked out two ways.
+func MergeSettings(under, over map[string]any) map[string]any {
+	out := make(map[string]any, len(under)+len(over))
+	maps.Copy(out, under)
+	for k, v := range over {
+		if um, ok := settingsMap(out[k]); ok {
+			if om, ok := settingsMap(v); ok {
+				out[k] = MergeSettings(um, om)
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// settingsMap is v as a map where it is one. A nested mapping decodes into the enclosing named
+// map type, ControllerSettings, which an assertion to map[string]any alone would miss.
+func settingsMap(v any) (map[string]any, bool) {
+	switch m := v.(type) {
+	case map[string]any:
+		return m, true
+	case ControllerSettings:
+		return map[string]any(m), true
+	default:
+		return nil, false
+	}
 }
 
 // Marshal renders a descriptor as YAML, at the indentation Draugr writes.

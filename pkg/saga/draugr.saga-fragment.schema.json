@@ -1,6 +1,138 @@
 {
   "$comment": "A fragment adds scope or attributed suppressions and cannot change policy, which is the rule this file expresses so an editor can enforce it. Generated in full; before editing it by hand, read docs/contributing/schema.md in the draugr repository.",
   "$defs": {
+    "account": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "gcp"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "account": false,
+              "subscription": false
+            },
+            "required": [
+              "project"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "aws"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "project": false,
+              "subscription": false
+            },
+            "required": [
+              "account"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "azure"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "account": false,
+              "project": false
+            },
+            "required": [
+              "subscription"
+            ]
+          }
+        }
+      ],
+      "description": "A cloud account's own facts, declared once and shared by every component whose cloud: entry names it.",
+      "properties": {
+        "account": {
+          "description": "The AWS account's 12-digit ID, as aws sts get-caller-identity prints it. Quote it: a YAML reader that takes it as a number drops a leading zero.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[0-9]{12})$",
+          "type": "string"
+        },
+        "project": {
+          "description": "The Google Cloud project's ID, as gcloud projects list prints it.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "const": "gcp",
+              "description": "Google Cloud, where the account is a project named by project:."
+            },
+            {
+              "const": "aws",
+              "description": "Amazon Web Services, where the account is named by its 12-digit ID in account:."
+            },
+            {
+              "const": "azure",
+              "description": "Microsoft Azure, where the account is a subscription named by its GUID in subscription:."
+            }
+          ],
+          "description": "The cloud the account belongs to.",
+          "type": "string"
+        },
+        "subscription": {
+          "description": "The Azure subscription's ID, a GUID, as az account list prints it.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "accountRef": {
+      "additionalProperties": false,
+      "description": "One component's use of an account declared under accounts:.",
+      "properties": {
+        "account": {
+          "description": "The name of an entry under accounts:.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "regions": {
+          "description": "Regions this component's resources are in. Omit to declare the whole account, which is the only entry that receives the findings belonging to no region, such as the account's IAM policy.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "type": "object"
+    },
     "ciConfig": {
       "additionalProperties": false,
       "description": "What a run records about the CI job it ran in. A run always records who the CI system reports as having started the pipeline and who wrote the commit, as a handle and the platform's stable id; an email address is recorded only when asked for.",
@@ -12,9 +144,88 @@
       },
       "type": "object"
     },
+    "cluster": {
+      "additionalProperties": false,
+      "description": "A Kubernetes cluster's own facts, declared once and shared by every component whose kubernetes: entry names it.",
+      "properties": {
+        "benchmark": {
+          "description": "The CIS benchmark kube-bench audits this cluster against, such as cis-1.10 or eks-1.5.0. Omit to let kube-bench choose from the cluster's version.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "context": {
+          "description": "The kubeconfig context that reaches the cluster. Omit to use the kubeconfig's current context.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "operatedBy": {
+          "anyOf": [
+            {
+              "const": "self",
+              "description": "You operate this, so a misconfiguration is yours to change."
+            },
+            {
+              "const": "provider",
+              "description": "A cloud provider operates it, so controls it owns are reported as theirs rather than as yours to fix."
+            }
+          ],
+          "description": "Who runs the cluster. \"provider\" for a managed service, where the control plane, API server and etcd are not reachable by the team that owns the workloads. Findings about those are reported but never presented as work this team can do. RBAC, Pod Security and network policy stay theirs either way. Defaults to \"self\".",
+          "type": "string"
+        },
+        "version": {
+          "description": "The Kubernetes version kube-bench selects a benchmark from when it cannot read it from the cluster, such as \"1.34\". Ignored when benchmark is set.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "clusterRef": {
+      "additionalProperties": false,
+      "description": "One component's use of a cluster declared under clusters:.",
+      "properties": {
+        "cluster": {
+          "description": "The name of an entry under clusters:.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "namespaces": {
+          "description": "Namespaces this component owns. Omit to declare the whole cluster, which is the only entry that runs the cluster-wide checks. Only the draugrK8sPolicies scanner can honor a scope; the others refuse rather than silently report the whole cluster.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "cluster"
+      ],
+      "type": "object"
+    },
     "component": {
       "additionalProperties": false,
-      "description": "One logical part of the app. All surface lists are optional — declare what applies.",
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "ships"
+            ]
+          },
+          "then": {
+            "properties": {
+              "images": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "images"
+            ]
+          }
+        }
+      ],
+      "description": "One logical part of the app. All surface lists are optional, so declare what applies.",
       "properties": {
         "builtBy": {
           "anyOf": [
@@ -27,8 +238,16 @@
               "description": "Somebody else publishes this, so the fix is a newer version rather than a change here."
             }
           ],
-          "description": "Who publishes this component's targets, unless one of them says otherwise: \"self\" (the default) or \"upstream\". Set it once on a component that is entirely somebody else's software, instead of writing it on every repository and image — where a target added later silently defaults back to self.",
+          "description": "Who publishes this component's targets, unless one of them says otherwise: \"self\" (the default) or \"upstream\". Set it once on a component that is entirely somebody else's software, instead of writing it on every repository and image, where a target added later silently defaults back to self.",
           "type": "string"
+        },
+        "cloud": {
+          "description": "The cloud account this component runs in, by name from accounts:, checked by the cloud control.",
+          "items": {
+            "$ref": "#/$defs/accountRef"
+          },
+          "maxItems": 1,
+          "type": "array"
         },
         "controllers": {
           "$ref": "#/$defs/controllers",
@@ -44,30 +263,45 @@
         "exposure": {
           "$ref": "#/$defs/exposure"
         },
+        "fixes": {
+          "$ref": "#/$defs/fixesConfig",
+          "description": "Overrides config.fixes for this component's findings."
+        },
         "hosts": {
-          "description": "Running endpoints — probed by headers, tls, and dast.",
+          "description": "Running endpoints, probed by headers, tls, and dast.",
           "items": {
             "$ref": "#/$defs/host"
           },
           "type": "array"
         },
         "images": {
-          "description": "Container images — scanned by the images control.",
+          "description": "Container images, scanned by the images control.",
           "items": {
             "$ref": "#/$defs/image"
           },
           "type": "array"
         },
-        "infrastructure": {
-          "description": "Infrastructure this component runs on.",
+        "imports": {
+          "description": "Files another tool wrote about this component, SARIF or the tool's own JSON, or GitHub's alerts for its repository, each read into a control and ranked and gated like the rest.",
           "items": {
-            "$ref": "#/$defs/infrastructure"
+            "$ref": "#/$defs/import"
+          },
+          "type": "array"
+        },
+        "kubernetes": {
+          "description": "The clusters this component runs on, by name from clusters:, checked by the kubernetes control.",
+          "items": {
+            "$ref": "#/$defs/clusterRef"
           },
           "type": "array"
         },
         "labels": {
           "additionalProperties": {
-            "type": "string"
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
           },
           "description": "Free-form key/value metadata, e.g. team or tier.",
           "type": "object"
@@ -77,11 +311,21 @@
           "type": "string"
         },
         "repositories": {
-          "description": "Source repositories — scanned by sca, secrets, and sast.",
+          "description": "Source repositories, scanned by sca, secrets, and sast.",
           "items": {
             "$ref": "#/$defs/repository"
           },
           "type": "array"
+        },
+        "ships": {
+          "anyOf": [
+            {
+              "const": "images",
+              "description": "The images this component declares are everything it ships."
+            }
+          ],
+          "description": "Says the images this component declares are everything it ships. With it, a Go dependency finding that no binary in those images installs is lowered one level as not shipped. Unset, nothing is lowered.",
+          "type": "string"
         },
         "vex": {
           "description": "Exploitability claims somebody else made about this component, read and applied to its findings. Scoped to the component so one supplier's assurance cannot reach another's findings.",
@@ -140,8 +384,12 @@
         "dependencyHealth": {
           "$ref": "#/$defs/dependencyHealthConfig"
         },
+        "detect": {
+          "description": "Turn on the controls and scanners the repositories' files call for, the ones `draugr scan .` turns on with no descriptor: sca, secrets and sast, gosec and govulncheck for a go.mod, iac for a Dockerfile or other infrastructure file. A control written under controls is set as written and the rest stay detected. Reads repositories on this machine only. Off when absent.",
+          "type": "boolean"
+        },
         "exclude": {
-          "description": "Findings to suppress, each with a stated reason. A suppressed finding is still reported — marked, with its justification — it just stops counting toward the verdict.",
+          "description": "Findings to suppress, each with a stated reason. A suppressed finding is still reported, marked with its justification, and stops counting toward the verdict.",
           "items": {
             "$ref": "#/$defs/excludeRule"
           },
@@ -149,6 +397,10 @@
         },
         "exploitability": {
           "$ref": "#/$defs/exploitabilityConfig"
+        },
+        "fixes": {
+          "$ref": "#/$defs/fixesConfig",
+          "description": "What the fix list may recommend: how large a version step an upgrade proposes."
         },
         "gate": {
           "$ref": "#/$defs/gateConfig"
@@ -170,7 +422,7 @@
           "$ref": "#/$defs/vexConfig"
         },
         "vexSources": {
-          "description": "Exploitability claims applied to every component — the project-wide half of components[].vex, for one document covering everything a team ships.",
+          "description": "Exploitability claims applied to every component, the project-wide half of components[].vex, for one document covering everything a team ships.",
           "items": {
             "$ref": "#/$defs/vexSource"
           },
@@ -181,6 +433,10 @@
     },
     "controlName": {
       "anyOf": [
+        {
+          "const": "cloud",
+          "description": "Check a live cloud account against the provider's CIS Benchmark."
+        },
         {
           "const": "dast",
           "description": "Find problems only visible from outside a running app (dynamic testing)."
@@ -198,7 +454,7 @@
           "description": "Find known flaws in the operating system and packages baked into a container image."
         },
         {
-          "const": "infrastructure",
+          "const": "kubernetes",
           "description": "Check a Kubernetes cluster against the CIS Benchmark, rather than taking it on trust."
         },
         {
@@ -219,7 +475,7 @@
         },
         {
           "const": "secrets",
-          "description": "Find passwords and keys committed by accident, history included."
+          "description": "Find passwords and keys committed by accident."
         },
         {
           "const": "threats",
@@ -233,6 +489,33 @@
       "description": "A control this build of Draugr implements. A name that is not here is rejected: a control Draugr cannot run is a check that will not happen, and a descriptor should not be able to ask for one quietly.",
       "type": "string"
     },
+    "control_cloud": {
+      "additionalProperties": false,
+      "description": "Check a live cloud account against the provider's CIS Benchmark.",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "prowler": {
+          "additionalProperties": false,
+          "description": "prowler, published by prowler-cloud.",
+          "properties": {
+            "compliance": {
+              "description": "The Prowler compliance framework to run, such as cis_4.0_gcp or cis_6.0_aws. It applies to the accounts of the cloud its suffix names; the others are checked against cis_5.0_gcp on Google Cloud, cis_7.0_aws on AWS and cis_6.0_azure on Azure. `prowler \u003cgcp|aws|azure\u003e --list-compliance` lists them.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9_.]+_(gcp|aws|azure))$",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "control_dast": {
       "additionalProperties": false,
       "description": "Find problems only visible from outside a running app (dynamic testing).",
@@ -245,9 +528,63 @@
           "additionalProperties": false,
           "description": "nuclei, published by projectdiscovery.",
           "properties": {
+            "concurrency": {
+              "default": 25,
+              "description": "Most templates run at once. 1 to 1000.",
+              "type": "integer"
+            },
             "enabled": {
               "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
               "type": "boolean"
+            },
+            "excludeTags": {
+              "description": "Template tags to skip, e.g. [\"wordpress\"]. Lowercase. Added to headers and intrusive, which are skipped whatever this lists, intrusive until intrusive is true.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9][a-z0-9_.-]*)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "interactsh": {
+              "default": true,
+              "description": "Whether to run the templates that need Nuclei's public callback servers (oast.pro, oast.live, oast.site, oast.online, oast.fun, oast.me). false skips them and contacts none of the servers.",
+              "type": "boolean"
+            },
+            "intrusive": {
+              "default": false,
+              "description": "Also run the templates tagged intrusive, some of which write to the endpoint, such as creating a user or uploading a file with PUT. Declares the mutate effect, so config.allowEffects must list mutate.",
+              "type": "boolean"
+            },
+            "rateLimit": {
+              "default": 150,
+              "description": "Most requests sent per second, across the whole scan. 1 to 10000.",
+              "type": "integer"
+            },
+            "retries": {
+              "default": 1,
+              "description": "Times a failed request is sent again. 0 to 10.",
+              "type": "integer"
+            },
+            "tags": {
+              "description": "Run only the templates carrying one of these tags, e.g. [\"cve\", \"exposure\"]. Lowercase. headers is refused, and intrusive needs intrusive: true.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9][a-z0-9_.-]*)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "templates": {
+              "description": "Template files or directories to run instead of the community set, relative to where Draugr runs. Tag exclusions apply to them too, so a template of yours that writes to the endpoint should carry the intrusive tag. They run as written, including any that connect to another port or host.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "timeout": {
+              "default": "10s",
+              "description": "How long to wait for each response, in whole seconds, e.g. \"30s\". 1s to 10m.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+              "type": "string"
             }
           },
           "type": "object"
@@ -285,6 +622,32 @@
           "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
           "type": "boolean"
         },
+        "kics": {
+          "additionalProperties": false,
+          "description": "kics, published by checkmarx.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
         "trivyConfig": {
           "additionalProperties": false,
           "description": "trivy-config, published by aquasecurity.",
@@ -317,6 +680,21 @@
       "additionalProperties": false,
       "description": "Find known flaws in the operating system and packages baked into a container image.",
       "properties": {
+        "cpeMatches": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding matched only by CPE stays in the report, suppressed with the reason matched by CPE only, and out of the counts and the gate."
+            },
+            {
+              "const": "report",
+              "description": "Each finding matched only by CPE is counted, marked cpe. The default."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings Grype matched only through a CPE built from the package's name count: on a package type it has no matcher for, such as dart-pub and pod, and on an Alpine apk package, for a flaw Alpine's own data does not list. A component's setting replaces the project's.",
+          "type": "string"
+        },
         "enabled": {
           "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
           "type": "boolean"
@@ -326,6 +704,7 @@
           "description": "grype, published by anchore.",
           "properties": {
             "byCve": {
+              "default": true,
               "description": "Report a finding under its CVE rather than the advisory ID the source used, where a CVE exists. On by default. Turn it off to see the advisory identifier Grype matched on.",
               "type": "boolean"
             },
@@ -352,6 +731,10 @@
               "type": "boolean"
             },
             "pkgTypes": {
+              "default": [
+                "os",
+                "library"
+              ],
               "description": "Which package types to analyze. Defaults to both. Narrow it to [\"library\"] when the OS layer is somebody else's responsibility, a base image maintained by a platform team, so the report covers what this component controls.",
               "items": {
                 "enum": [
@@ -368,7 +751,7 @@
       },
       "type": "object"
     },
-    "control_infrastructure": {
+    "control_kubernetes": {
       "additionalProperties": false,
       "description": "Check a Kubernetes cluster against the CIS Benchmark, rather than taking it on trust.",
       "properties": {
@@ -391,16 +774,8 @@
           "additionalProperties": false,
           "description": "kube-bench, published by aquasecurity.",
           "properties": {
-            "benchmark": {
-              "description": "kube-bench benchmark to run, e.g. cis-1.9 or eks-1.5.0. Defaults to letting kube-bench detect the cluster's version.",
-              "type": "string"
-            },
             "configDir": {
               "description": "Path to kube-bench's cfg/ tree of benchmark definitions. Needed when the binary is on PATH and its cfg lives beside it rather than in /etc/kube-bench/cfg.",
-              "type": "string"
-            },
-            "context": {
-              "description": "kubeconfig context to run against. Defaults to the current context.",
               "type": "string"
             },
             "enabled": {
@@ -408,11 +783,8 @@
               "type": "boolean"
             },
             "targets": {
-              "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\". Defaults to the node checks, which are what a scan from outside the control plane can answer.",
-              "type": "string"
-            },
-            "version": {
-              "description": "Kubernetes version to select the benchmark for, e.g. \"1.29\". Ignored when benchmark is set.",
+              "default": "policies",
+              "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\". Defaults to policies, the section a scan from outside the control plane can answer.",
               "type": "string"
             }
           },
@@ -422,14 +794,6 @@
           "additionalProperties": false,
           "description": "kube-bench-job, published by aquasecurity.",
           "properties": {
-            "benchmark": {
-              "description": "kube-bench benchmark to run, e.g. cis-1.9. Defaults to letting kube-bench detect the cluster's version.",
-              "type": "string"
-            },
-            "context": {
-              "description": "kubeconfig context to create the Job in. Defaults to the current context.",
-              "type": "string"
-            },
             "enabled": {
               "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
               "type": "boolean"
@@ -439,18 +803,21 @@
               "type": "string"
             },
             "namespace": {
+              "default": "default",
               "description": "Namespace to create the Job in. It must already exist; Draugr does not create namespaces.",
               "type": "string"
             },
             "nodeSelector": {
-              "description": "Node selector for the Job, as comma-separated key=value pairs. Use it to benchmark a specific node pool.",
+              "description": "Node selector for the Job, as comma-separated key=value pairs. One Job runs every target on a node it matches. Unset, one Job runs on a control-plane node and one on a worker.",
               "type": "string"
             },
             "targets": {
+              "default": "master,node,etcd,controlplane",
               "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\".",
               "type": "string"
             },
             "timeout": {
+              "default": "5m",
               "description": "How long to wait for the Job to finish, e.g. \"5m\".",
               "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
               "type": "string"
@@ -466,11 +833,26 @@
       "description": "Report license terms attached to code you did not write, where they carry an obligation.",
       "properties": {
         "deny": {
-          "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. A component may add to the project's list; it cannot remove from it.",
+          "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form. A component may add to the project's list; it cannot remove from it.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "devDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each license finding in a development dependency stays in the report, suppressed with the reason development dependency, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each license finding in a development dependency is counted, marked dev."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether license findings in development dependencies count. A component's setting replaces the project's.",
+          "type": "string"
         },
         "enabled": {
           "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
@@ -481,7 +863,7 @@
           "description": "mend-licenses, published by mend.io.",
           "properties": {
             "deny": {
-              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"].",
+              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify.",
               "items": {
                 "type": "string"
               },
@@ -500,6 +882,7 @@
               "type": "string"
             },
             "resultTimeout": {
+              "default": "10m",
               "description": "How long to wait for Mend to finish analyzing an upload, e.g. \"15m\". Raise it for large monorepos, where the agent's upload finishes long before the analysis does.",
               "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
               "type": "string"
@@ -509,7 +892,7 @@
               "type": "object"
             },
             "warn": {
-              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"].",
+              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]. \"unknown\" matches any license the scanner could not identify.",
               "items": {
                 "type": "string"
               },
@@ -523,7 +906,7 @@
           "description": "trivy-license, published by aquasecurity.",
           "properties": {
             "deny": {
-              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"].",
+              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
               "items": {
                 "type": "string"
               },
@@ -534,11 +917,12 @@
               "type": "boolean"
             },
             "full": {
+              "default": false,
               "description": "Also read LICENSE files and source headers, not only package metadata. Finds licenses no manifest declares, and is markedly slower, it reads every file rather than the dependency list.",
               "type": "boolean"
             },
             "warn": {
-              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"].",
+              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
               "items": {
                 "type": "string"
               },
@@ -548,7 +932,7 @@
           "type": "object"
         },
         "warn": {
-          "description": "SPDX identifiers reported as a warning rather than an error, e.g. [\"MPL-2.0\"].",
+          "description": "SPDX identifiers reported as a warning rather than an error, e.g. [\"MPL-2.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
           "items": {
             "type": "string"
           },
@@ -591,9 +975,35 @@
           "description": "Who is expected to have signed what. A signer names itself, the images it covers, and the identity to check against.",
           "items": {
             "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "keyless"
+                ]
+              },
+              {
+                "required": [
+                  "github"
+                ]
+              },
+              {
+                "required": [
+                  "x509"
+                ]
+              }
+            ],
             "properties": {
               "github": {
                 "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "repository",
+                      "workflow",
+                      "ref"
+                    ]
+                  }
+                ],
                 "description": "A GitHub Actions signer written as its parts. Expands to the keyless issuer and identity, which draugr validate prints.",
                 "properties": {
                   "ref": {
@@ -620,7 +1030,26 @@
               },
               "keyless": {
                 "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "issuer"
+                    ]
+                  }
+                ],
                 "description": "A Sigstore keyless signature, identified by who issued the token and which workload it named.",
+                "oneOf": [
+                  {
+                    "required": [
+                      "identity"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "identityRegexp"
+                    ]
+                  }
+                ],
                 "properties": {
                   "identity": {
                     "description": "The exact signing identity, e.g. \"https://github.com/acme/ci/.github/workflows/release.yml@refs/tags/v3\". A job calling a reusable workflow is signed as that workflow, not as the caller. Run the control with no signers declared and read it back from --format sarif.",
@@ -643,6 +1072,14 @@
               },
               "x509": {
                 "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "trustStore",
+                      "subject"
+                    ]
+                  }
+                ],
                 "description": "A Notary Project signature, identified by the certificate it carries and the roots that certificate must chain to. What Azure Pipelines produces with a key in Azure Key Vault, and what an in-house PKI produces.",
                 "properties": {
                   "subject": {
@@ -683,6 +1120,7 @@
               "description": "Require every image to be covered by a signer. The end state, once the inventory has been worked through."
             }
           ],
+          "default": "observe",
           "description": "What an image no signer covers is worth. Defaults to observe.",
           "type": "string"
         }
@@ -731,17 +1169,48 @@
           },
           "type": "object"
         },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
         "semgrep": {
           "additionalProperties": false,
           "description": "semgrep, published by semgrep.",
           "properties": {
             "config": {
-              "description": "Ruleset to run: a Semgrep registry ref (e.g. p/owasp-top-ten) or a path/URL to a rules file. Defaults to p/default.",
+              "default": "p/default",
+              "description": "Ruleset to run: a Semgrep registry ref (e.g. p/owasp-top-ten), a URL, or a rules file or directory on disk, resolved relative to where Draugr runs. Defaults to p/default.",
               "type": "string"
             },
             "enabled": {
               "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
               "type": "boolean"
+            },
+            "writeAccessInputs": {
+              "anyOf": [
+                {
+                  "const": "lower",
+                  "description": "Rank such a finding P4 and mark it write access only. The default."
+                },
+                {
+                  "const": "report",
+                  "description": "Keep the band its severity gives."
+                }
+              ],
+              "default": "lower",
+              "description": "How a GitHub Actions run-shell-injection finding is ranked where only people with write access to the repository set every value its step inserts: the event's name, the kind of ref, and inputs of a workflow dispatched by hand.",
+              "type": "string"
             }
           },
           "type": "object"
@@ -753,6 +1222,36 @@
       "additionalProperties": false,
       "description": "Find known flaws in the libraries a repo depends on (software composition analysis).",
       "properties": {
+        "cpeMatches": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding matched only by CPE stays in the report, suppressed with the reason matched by CPE only, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding matched only by CPE is counted, marked cpe."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings Grype matched only through a CPE built from the package's name count: on a package type it has no matcher for, such as dart-pub and pod, and on an Alpine apk package, for a flaw Alpine's own data does not list. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "devDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding in a development dependency stays in the report, suppressed with the reason development dependency, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding in a development dependency is counted, marked dev."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings in development dependencies count. A component's setting replaces the project's.",
+          "type": "string"
+        },
         "enabled": {
           "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
           "type": "boolean"
@@ -762,6 +1261,7 @@
           "description": "grype-fs, published by anchore.",
           "properties": {
             "byCve": {
+              "default": true,
               "description": "Report a finding under its CVE rather than the advisory ID the source used, where a CVE exists. On by default. Turn it off to see the advisory identifier Grype matched on.",
               "type": "boolean"
             },
@@ -789,6 +1289,7 @@
               "type": "string"
             },
             "resultTimeout": {
+              "default": "10m",
               "description": "How long to wait for Mend to finish analyzing an upload, e.g. \"15m\". Raise it for large monorepos, where the agent's upload finishes long before the analysis does.",
               "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
               "type": "string"
@@ -799,6 +1300,62 @@
             }
           },
           "type": "object"
+        },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "osvScanner": {
+          "additionalProperties": false,
+          "description": "osv-scanner, published by google.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "ownPackages": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding about the project's own package stays in the report, suppressed with the reason \"the project's own package\", and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding about the project's own package is counted, with own beside its package."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings about the project's own package count, such as a package-lock.json's root or a Cargo workspace member. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "providedDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding in a dependency the runtime provides stays in the report, suppressed with the reason provided by the runtime, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding in a dependency the runtime provides is counted, marked provided."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings in provided and system dependencies, which the runtime supplies, count. A component's setting replaces the project's.",
+          "type": "string"
         },
         "retirejs": {
           "additionalProperties": false,
@@ -833,6 +1390,7 @@
                   "description": "Also a range such as \u003e=1.2 in requirements.txt, read as its minimum version, and Go standard-library vulnerabilities."
                 }
               ],
+              "default": "precise",
               "description": "How Trivy decides which version of a dependency is installed.",
               "type": "string"
             },
@@ -849,10 +1407,16 @@
               "type": "array"
             },
             "includeDevDeps": {
-              "description": "Report development dependencies too. Trivy leaves them out by default. Applies to npm, Yarn and Gradle.",
+              "default": false,
+              "deprecated": true,
+              "description": "Deprecated: write config.controls.sca.devDependencies instead. true is read as devDependencies: report. Trivy reads development dependencies on every run.",
               "type": "boolean"
             },
             "pkgTypes": {
+              "default": [
+                "os",
+                "library"
+              ],
               "description": "Which package types to analyze. Defaults to both. Narrow it to [\"library\"] when the OS layer is somebody else's responsibility, a base image maintained by a platform team, so the report covers what this component controls.",
               "items": {
                 "enum": [
@@ -862,6 +1426,11 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "resolveMaven": {
+              "default": false,
+              "description": "Fetch each dependency's pom from Maven Central and the repositories the pom names, to read a pom.xml's transitive dependencies. Sends every dependency's coordinates to them. Ignored with --offline.",
+              "type": "boolean"
             }
           },
           "type": "object"
@@ -871,8 +1440,23 @@
     },
     "control_secrets": {
       "additionalProperties": false,
-      "description": "Find passwords and keys committed by accident, history included.",
+      "description": "Find passwords and keys committed by accident.",
       "properties": {
+        "detectSecretsBaselines": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Findings on hashes in a detect-secrets baseline stay in the report, suppressed with the reason \"a hash in a detect-secrets baseline\", and out of the counts and the gate."
+            },
+            {
+              "const": "report",
+              "description": "Findings on hashes in a detect-secrets baseline are counted."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether generic-api-key findings on a hashed_secret line of a .secrets.baseline file count. The line holds the SHA-1 of a value detect-secrets found, not the value. A component's setting replaces the project's.",
+          "type": "string"
+        },
         "enabled": {
           "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
           "type": "boolean"
@@ -882,7 +1466,7 @@
           "description": "gitleaks, published by gitleaks.",
           "properties": {
             "config": {
-              "description": "Path to a Gitleaks TOML rules file, relative to where Draugr runs. Use it for a ruleset shared across repositories; a .gitleaks.toml committed in the scanned repository is already picked up without this.",
+              "description": "Path to a Gitleaks TOML rules file, relative to where Draugr runs, for a ruleset shared across repositories. It replaces each scanned repository's own .gitleaks.toml. Without it, that file applies, or Gitleaks' built-in rules where the repository has none.",
               "type": "string"
             },
             "enabled": {
@@ -890,7 +1474,8 @@
               "type": "boolean"
             },
             "history": {
-              "description": "Also scan the repository's commit history, in addition to the working tree. Off by default: it needs a full clone rather than a shallow one, so it is slower on a large repository. A secret committed and later removed is still fetchable by anyone who can clone, so it is still compromised, this is what finds it. History findings are marked as such, because they name the path the secret had when it was introduced, and are kept only when that path would be checked out by this component's paths and ignore. A secret still in the tree at the same path is reported once, as the tree finding.",
+              "default": false,
+              "description": "Also scan the repository's commit history, for credentials removed from the tree but still fetchable by anyone who can clone. Off by default: it needs a full clone with every branch and tag, and takes several times as long as a tree scan. On a repository that commits large data many times it can also need tens of GB of memory. paths and ignore lower neither cost.",
               "type": "boolean"
             }
           },
@@ -927,6 +1512,7 @@
               "type": "boolean"
             },
             "requestsPerMinute": {
+              "default": 4,
               "description": "Override the assumed API allowance. Defaults to the public tier's 4. Raise it only to what your key actually permits, exceeding VirusTotal's limit risks losing access, and their stated penalty for terms violations is a permanent ban.",
               "type": "integer"
             }
@@ -949,10 +1535,12 @@
               "type": "boolean"
             },
             "expiryErrorDays": {
+              "default": 14,
               "description": "Report an error when the certificate expires within this many days. Defaults to 14.",
               "type": "integer"
             },
             "expiryWarnDays": {
+              "default": 30,
               "description": "Report a warning when the certificate expires within this many days. Defaults to 30. Lower it for endpoints with automated renewal so the gate only fires when renewal has failed.",
               "type": "integer"
             }
@@ -970,6 +1558,9 @@
       "additionalProperties": false,
       "description": "Security controls, keyed by name. A control runs only when enabled here (or on a component). Each scanner is configured under its own key inside the control.",
       "properties": {
+        "cloud": {
+          "$ref": "#/$defs/control_cloud"
+        },
         "dast": {
           "$ref": "#/$defs/control_dast"
         },
@@ -982,8 +1573,8 @@
         "images": {
           "$ref": "#/$defs/control_images"
         },
-        "infrastructure": {
-          "$ref": "#/$defs/control_infrastructure"
+        "kubernetes": {
+          "$ref": "#/$defs/control_kubernetes"
         },
         "licenses": {
           "$ref": "#/$defs/control_licenses"
@@ -1024,7 +1615,7 @@
           "description": "Limited operational impact."
         }
       ],
-      "description": "Business impact if this component fails — the impact axis of risk prioritization.",
+      "description": "Business impact if this component fails, the impact axis of risk prioritization.",
       "type": "string"
     },
     "dependencyHealthConfig": {
@@ -1040,20 +1631,37 @@
     },
     "excludeRule": {
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "paths": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "paths"
+          ]
+        },
+        {
+          "properties": {
+            "rules": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "rules"
+          ]
+        }
+      ],
       "description": "One exclusion. Set paths, rules, or both; when both are set a finding must match both.",
       "properties": {
-        "acceptedBy": {
-          "description": "Who decided this finding was acceptable. Optional; a suppression without one is reported as unattributed.",
-          "minLength": 1,
-          "type": "string"
-        },
         "expires": {
           "description": "Date this exclusion stops applying (YYYY-MM-DD). Past it the finding returns and the report says the exclusion lapsed.",
           "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|\\d{4}-\\d{2}-\\d{2})$",
           "type": "string"
         },
         "paths": {
-          "description": "Location patterns. A pattern ending in '/' matches everything beneath that directory; otherwise it is a glob against the whole location.",
+          "description": "File patterns, relative to the repository. A pattern ending in '/' matches everything beneath that directory; otherwise it is a glob against the file's path. A path names a file, never a line: write rbac.yaml, not rbac.yaml:18.",
           "items": {
             "minLength": 1,
             "type": "string"
@@ -1084,10 +1692,35 @@
     },
     "exploitabilityConfig": {
       "additionalProperties": false,
-      "description": "Severity enrichment from real-world exploitability signals: CISA's Known Exploited Vulnerabilities catalog and FIRST's EPSS scores. A CVE on KEV becomes critical; a CVE at or above the EPSS threshold is raised one band. Applied before ranking, so priority reflects what is being exploited rather than only what could be. Either signal works without the other. Fetch the data with `draugr feeds update`.",
+      "description": "Severity enrichment from real-world exploitability signals: CISA's Known Exploited Vulnerabilities catalog and FIRST's EPSS scores. A CVE on KEV becomes critical; a CVE at or above the EPSS threshold is raised one level. Applied before ranking, so priority reflects what is being exploited rather than only what could be. Either signal works without the other. Fetch the data with `draugr feeds update`.",
       "properties": {
+        "advisories": {
+          "description": "Ecosystems whose OSV.dev advisories a scan reads to find the CVE of a finding with a GitHub, PyPI, RustSec or Go advisory id and no CVE, so KEV and EPSS can match it. Each is one archive, fetched when kev or epss is \"auto\" and read from the cache when it is \"cache\"; npm's weighs hundreds of megabytes. Omit to read none.",
+          "items": {
+            "anyOf": [
+              {
+                "const": "npm",
+                "description": "npm packages: GitHub Advisory Database records."
+              },
+              {
+                "const": "pypi",
+                "description": "PyPI packages: PyPI Advisory Database and GitHub Advisory Database records."
+              },
+              {
+                "const": "crates.io",
+                "description": "Rust crates: RustSec and GitHub Advisory Database records."
+              },
+              {
+                "const": "go",
+                "description": "Go modules: Go Vulnerability Database and GitHub Advisory Database records, used for Go findings whose local Go vulnerability database record lists no CVE."
+              }
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
         "epss": {
-          "description": "Where the EPSS scores come from: a file path, \"cache\", or \"auto\" — the same three choices as kev. Omit to leave EPSS off.",
+          "description": "Where the EPSS scores come from: a file path, \"cache\" or \"auto\", the same three choices as kev. Omit to leave EPSS off.",
           "examples": [
             "cache",
             "auto",
@@ -1096,7 +1729,7 @@
           "type": "string"
         },
         "epssThreshold": {
-          "description": "EPSS probability at or above which a finding's severity is raised one band. Defaults to 0.5 — a coin-flip chance of exploitation within 30 days. Scores are heavily skewed, so lowering this widens the net faster than the number suggests. Zero disables the EPSS bump while leaving KEV in force.",
+          "description": "EPSS probability at or above which a finding's severity is raised one level. Defaults to 0.5, a coin-flip chance of exploitation within 30 days. Scores are heavily skewed, so lowering this widens the net faster than the number suggests. Zero disables the EPSS bump while leaving KEV in force.",
           "maximum": 1,
           "minimum": 0,
           "type": "number"
@@ -1141,8 +1774,161 @@
           "description": "Namespace- or network-policy-scoped."
         }
       ],
-      "description": "How reachable this component is — the likelihood axis of risk prioritization.",
+      "description": "How reachable this component is, the likelihood axis of risk prioritization.",
       "type": "string"
+    },
+    "fixesConfig": {
+      "additionalProperties": false,
+      "description": "What the fix list may recommend. It changes the advice and never the gate, which counts every finding either way.",
+      "properties": {
+        "upgrade": {
+          "anyOf": [
+            {
+              "const": "patch",
+              "description": "Propose only upgrades that keep the major and minor version, 1.4.2 to 1.4.9."
+            },
+            {
+              "const": "minor",
+              "description": "Propose upgrades that keep the major version, 1.4.2 to 1.9.0. Below 1.0 a minor step counts as major, so 0.3.0 gets patch upgrades only."
+            },
+            {
+              "const": "major",
+              "description": "Propose the lowest release that clears every finding, whatever it changes. The default."
+            }
+          ],
+          "description": "The largest version step an upgrade action proposes. Findings only a larger step clears get an action of their own, marked beyond the policy. Versions that are not semantic, such as distribution packages, are not split.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "fragmentComponent": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "ships"
+            ]
+          },
+          "then": {
+            "properties": {
+              "images": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "images"
+            ]
+          }
+        }
+      ],
+      "description": "One logical part of the app. All surface lists are optional, so declare what applies.",
+      "properties": {
+        "builtBy": {
+          "anyOf": [
+            {
+              "const": "self",
+              "description": "You build this, so a finding in it is yours to fix in the code."
+            },
+            {
+              "const": "upstream",
+              "description": "Somebody else publishes this, so the fix is a newer version rather than a change here."
+            }
+          ],
+          "description": "Who publishes this component's targets, unless one of them says otherwise: \"self\" (the default) or \"upstream\". Set it once on a component that is entirely somebody else's software, instead of writing it on every repository and image, where a target added later silently defaults back to self.",
+          "type": "string"
+        },
+        "cloud": {
+          "description": "The cloud account this component runs in, by name from accounts:, checked by the cloud control.",
+          "items": {
+            "$ref": "#/$defs/accountRef"
+          },
+          "maxItems": 1,
+          "type": "array"
+        },
+        "criticality": {
+          "$ref": "#/$defs/criticality"
+        },
+        "exposure": {
+          "$ref": "#/$defs/exposure"
+        },
+        "fixes": {
+          "$ref": "#/$defs/fixesConfig",
+          "description": "Overrides config.fixes for this component's findings."
+        },
+        "hosts": {
+          "description": "Running endpoints, probed by headers, tls, and dast.",
+          "items": {
+            "$ref": "#/$defs/host"
+          },
+          "type": "array"
+        },
+        "images": {
+          "description": "Container images, scanned by the images control.",
+          "items": {
+            "$ref": "#/$defs/image"
+          },
+          "type": "array"
+        },
+        "imports": {
+          "description": "Files another tool wrote about this component, SARIF or the tool's own JSON, or GitHub's alerts for its repository, each read into a control and ranked and gated like the rest.",
+          "items": {
+            "$ref": "#/$defs/fragmentImport"
+          },
+          "type": "array"
+        },
+        "kubernetes": {
+          "description": "The clusters this component runs on, by name from clusters:, checked by the kubernetes control.",
+          "items": {
+            "$ref": "#/$defs/clusterRef"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "description": "Free-form key/value metadata, e.g. team or tier.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Unique component name.",
+          "type": "string"
+        },
+        "repositories": {
+          "description": "Source repositories, scanned by sca, secrets, and sast.",
+          "items": {
+            "$ref": "#/$defs/repository"
+          },
+          "type": "array"
+        },
+        "ships": {
+          "anyOf": [
+            {
+              "const": "images",
+              "description": "The images this component declares are everything it ships."
+            }
+          ],
+          "description": "Says the images this component declares are everything it ships. With it, a Go dependency finding that no binary in those images installs is lowered one level as not shipped. Unset, nothing is lowered.",
+          "type": "string"
+        },
+        "vex": {
+          "description": "Exploitability claims somebody else made about this component, read and applied to its findings. Scoped to the component so one supplier's assurance cannot reach another's findings.",
+          "items": {
+            "$ref": "#/$defs/vexSource"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
     },
     "fragmentConfig": {
       "additionalProperties": false,
@@ -1173,9 +1959,35 @@
               "description": "Who is expected to have signed what. A signer names itself, the images it covers, and the identity to check against.",
               "items": {
                 "additionalProperties": false,
+                "oneOf": [
+                  {
+                    "required": [
+                      "keyless"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "github"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "x509"
+                    ]
+                  }
+                ],
                 "properties": {
                   "github": {
                     "additionalProperties": false,
+                    "allOf": [
+                      {
+                        "required": [
+                          "repository",
+                          "workflow",
+                          "ref"
+                        ]
+                      }
+                    ],
                     "description": "A GitHub Actions signer written as its parts. Expands to the keyless issuer and identity, which draugr validate prints.",
                     "properties": {
                       "ref": {
@@ -1202,7 +2014,26 @@
                   },
                   "keyless": {
                     "additionalProperties": false,
+                    "allOf": [
+                      {
+                        "required": [
+                          "issuer"
+                        ]
+                      }
+                    ],
                     "description": "A Sigstore keyless signature, identified by who issued the token and which workload it named.",
+                    "oneOf": [
+                      {
+                        "required": [
+                          "identity"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "identityRegexp"
+                        ]
+                      }
+                    ],
                     "properties": {
                       "identity": {
                         "description": "The exact signing identity, e.g. \"https://github.com/acme/ci/.github/workflows/release.yml@refs/tags/v3\". A job calling a reusable workflow is signed as that workflow, not as the caller. Run the control with no signers declared and read it back from --format sarif.",
@@ -1225,6 +2056,14 @@
                   },
                   "x509": {
                     "additionalProperties": false,
+                    "allOf": [
+                      {
+                        "required": [
+                          "trustStore",
+                          "subject"
+                        ]
+                      }
+                    ],
                     "description": "A Notary Project signature, identified by the certificate it carries and the roots that certificate must chain to. What Azure Pipelines produces with a key in Azure Key Vault, and what an in-house PKI produces.",
                     "properties": {
                       "subject": {
@@ -1252,12 +2091,756 @@
       },
       "type": "object"
     },
+    "fragmentImport": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "project": false,
+              "repository": false,
+              "tokenEnv": false
+            }
+          },
+          "if": {
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "properties": {
+              "commit": false,
+              "format": false,
+              "severity": false
+            }
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "project": false
+            }
+          },
+          "if": {
+            "properties": {
+              "source": {
+                "const": "sonarqube"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "SonarQube's security issues are code findings, at a file and line under a rule."
+                  }
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "not": {
+                  "const": "sarif"
+                }
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "severity": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "osv-scanner-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "veracode-pipeline-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-sast"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-dependency-scanning"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "jfrog-simple-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "mend-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "twistcli-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "aqua-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "semgrep-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "aqua-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "images",
+                    "description": "The vulnerable packages Aqua's image scan found in the image."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "checkmarx-one-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's SAST results, Checkmarx's static analysis of the code."
+                  },
+                  {
+                    "const": "sca",
+                    "description": "The file's SCA results, Checkmarx's scan of the dependencies."
+                  },
+                  {
+                    "const": "iac",
+                    "description": "The file's KICS results, Checkmarx's scan of infrastructure as code."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-dependency-scanning"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable packages, the only results a GitLab dependency scanning report holds."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-sast"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's vulnerabilities, the only results a GitLab SAST report holds."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "govulncheck-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable Go modules, the only results govulncheck writes."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "grype-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's matches, the dependencies a Grype directory scan found vulnerable."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "jfrog-simple-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's dependency vulnerabilities, Xray's scan of the dependencies."
+                  },
+                  {
+                    "const": "sast",
+                    "description": "The file's SAST findings, JFrog's static analysis of the code."
+                  },
+                  {
+                    "const": "secrets",
+                    "description": "The file's secrets findings, JFrog's scan for credentials in the code."
+                  },
+                  {
+                    "const": "iac",
+                    "description": "The file's IaC findings, JFrog's scan of infrastructure as code."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "mend-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable libraries, the only results Mend's dependency scan writes."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "osv-scanner-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable packages, from the lockfiles and SBOMs OSV-Scanner read."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "semgrep-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's code results, Semgrep Code's matches in the source."
+                  },
+                  {
+                    "const": "sca",
+                    "description": "The file's Supply Chain results, the vulnerable dependencies Semgrep found in lockfiles."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "snyk-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The vulnerable packages Snyk's open-source test found in each project's manifest."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "trivy-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "A filesystem scan's vulnerable dependencies, from trivy fs --format json."
+                  },
+                  {
+                    "const": "images",
+                    "description": "An image scan's vulnerable packages, from trivy image --format json."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "twistcli-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "images",
+                    "description": "The vulnerable packages twistcli's image scan found in the image."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "veracode-pipeline-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's flaws, Veracode's static analysis of the built application."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "description": "A file another tool wrote about this component, or a service's alerts for its repository, read into one of Draugr's controls.",
+      "oneOf": [
+        {
+          "required": [
+            "file"
+          ]
+        },
+        {
+          "required": [
+            "source"
+          ]
+        }
+      ],
+      "properties": {
+        "commit": {
+          "description": "The commit the file describes, such as ${{ GITHUB_SHA }}, for a tool that writes none into versionControlProvenance. The run stops where it is not the commit this run reads, or not the one the file names. An unset variable leaves the file unbound.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[0-9a-fA-F]{7,64})$",
+          "type": "string"
+        },
+        "control": {
+          "$ref": "#/$defs/controlName",
+          "description": "The control the file's findings belong to, such as sast or sca."
+        },
+        "file": {
+          "description": "The file, relative to where Draugr runs: a SARIF 2.1.0 log, or the tool's own JSON or a converter's file that format names. Exactly one of file and source.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "format": {
+          "anyOf": [
+            {
+              "const": "sarif",
+              "description": "A SARIF 2.1.0 log, from any tool (default)."
+            },
+            {
+              "const": "trivy-json",
+              "description": "The JSON trivy fs --format json writes, read as Draugr's trivy-fs reads it, with each finding's package, installed and fixed version, and package URL."
+            },
+            {
+              "const": "govulncheck-json",
+              "description": "The stream govulncheck -format json writes, read as Draugr's govulncheck reads it, with each finding's module, fixed version and reachability verdict."
+            },
+            {
+              "const": "grype-json",
+              "description": "The JSON grype dir:\u003cpath\u003e -o json writes, read as Draugr's grype-fs reads it, with each finding's package, fixed versions, package URL and the advisory ids Grype relates to it, such as its CVE."
+            },
+            {
+              "const": "osv-scanner-json",
+              "description": "The JSON osv-scanner scan --format json writes for lockfiles and SBOMs, with each finding's package, fixed version, package URL and every advisory id OSV-Scanner groups with it, such as its CVE, rated by the CVSS score it states."
+            },
+            {
+              "const": "veracode-pipeline-json",
+              "description": "The results.json Veracode's Pipeline Scan writes with -jo true, with each flaw's file, line, CWE and Veracode's severity."
+            },
+            {
+              "const": "gitlab-sast",
+              "description": "A SAST report in GitLab's security report format, schema version 15, as GitLab's analyzers and semgrep scan --gitlab-sast write it, with each vulnerability's file, line, rule, CWE and severity."
+            },
+            {
+              "const": "gitlab-dependency-scanning",
+              "description": "A dependency scanning report in GitLab's security report format, schema version 15, as GitLab's Gemnasium analyzer writes it, with each vulnerability's package, installed version, fixed version, CVE and severity."
+            },
+            {
+              "const": "jfrog-simple-json",
+              "description": "The JSON jf audit --format simple-json writes, holding its dependency, SAST, secrets and IaC scans. Each import reads its control's: dependency vulnerabilities with each one's package, installed version, fixed version, CVE and Xray's severity, and code findings with JFrog's rule, file, line, severity and, for SAST, the CWE."
+            },
+            {
+              "const": "checkmarx-one-json",
+              "description": "The JSON cx results show --report-format json writes, holding a Checkmarx One scan's SAST, SCA and KICS results. Import it once into each of sast, sca and iac; each import reads its control's results, with Checkmarx's severity and the CWE, and for SCA the package, installed version, recommended version and CVE."
+            },
+            {
+              "const": "mend-json",
+              "description": "The JSON mend dep --format json --export-results writes, for sca, with each vulnerable library's package, installed version, the fixed version Mend names for it, CVE and Mend's severity."
+            },
+            {
+              "const": "twistcli-json",
+              "description": "The JSON twistcli images scan --output-file writes, for images, with each vulnerable package's name, installed and fixed versions, CVE, and CVSS score or Prisma Cloud's severity."
+            },
+            {
+              "const": "aqua-json",
+              "description": "The JSON Aqua's scannercli scan --jsonfile writes, for images, with each vulnerable package's name, installed and fixed versions, CVE, and CVSS score or Aqua's severity."
+            },
+            {
+              "const": "semgrep-json",
+              "description": "The JSON semgrep ci --json-output or semgrep scan --json-output writes, holding a scan's code and Supply Chain results. Import it once into each of sast and sca; sast reads the code results with the CWE, rated as Draugr's Semgrep run rates them, and sca the vulnerable dependencies with the package, installed and fixed versions, CVE and the advisory's severity."
+            },
+            {
+              "const": "snyk-json",
+              "description": "The JSON snyk test --json-file-output writes, of one project or, with --all-projects, a list of them, for sca, with each vulnerable package's name, installed version, the versions that fix it, the dependency that brought it in, CVE, CWE, and CVSS score or Snyk's severity. License issues are not read."
+            }
+          ],
+          "description": "What the file is. A tool's own JSON keeps what its SARIF leaves out, such as the package and the fixed version, or govulncheck's call paths, and is rated as Draugr's run of the tool rates it, or for OSV-Scanner, Veracode, GitLab's formats, JFrog's, Checkmarx One's, Mend's, twistcli's, Aqua's and Snyk's by the rating the file states.",
+          "type": "string"
+        },
+        "project": {
+          "description": "The key of the SonarQube project whose security issues a sonarqube source reads. Required by sonarqube, and refused by every other source and by a file.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "repository": {
+          "description": "The repository whose alerts a source reads, as owner/name. Required where the component declares several repositories, one import each. Source only.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/importSeverity",
+          "description": "Where the file's tool states its own rating, for a tool Draugr has no table for. Replaces Draugr's table for a tool it knows. A result with a numeric security-severity keeps it. SARIF only."
+        },
+        "source": {
+          "anyOf": [
+            {
+              "const": "github-code-scanning",
+              "description": "The repository's GitHub code-scanning alerts, read from GitHub's REST API. Each carries a rule, a location and a severity bucket, and no score, package or fix."
+            },
+            {
+              "const": "github-dependabot",
+              "description": "The repository's Dependabot alerts, read from GitHub's REST API, which GitHub marks public preview and subject to change. Each carries the advisory, its CVE, a CVSS score, the package and the first patched version."
+            },
+            {
+              "const": "sonarqube",
+              "description": "A SonarQube project's security issues, read from SonarQube Cloud's Web API or the server $SONAR_HOST_URL names, into sast. Each carries a rule, a location, a severity and, on SonarQube Cloud, the rule's CWEs. Needs project."
+            }
+          ],
+          "description": "A service whose alerts for the component's repository are read in place of a file. Exactly one of file and source.",
+          "type": "string"
+        },
+        "suppressions": {
+          "anyOf": [
+            {
+              "const": "honor",
+              "description": "The default. A finding the tool suppressed is set aside, kept in the report with the tool, where it was suppressed and why."
+            },
+            {
+              "const": "count",
+              "description": "Every finding counts, so only the descriptor's own exclusions set one aside. The tool's suppression is kept in the finding's detail."
+            }
+          ],
+          "description": "What a finding the file's tool suppressed does here, in a comment in the code or in the tool's own settings, an alert a person dismissed in GitHub, a result triaged Not Exploitable or Ignored in Checkmarx One, or a vulnerability Snyk's policy ignores. One the tool recorded with an expiry counts again from the day after it. A suppression the file marks rejected or underReview, an alert a bot dismissed, and one Dependabot dismissed by its own rule never set a finding aside. Refused beside format osv-scanner-json, whose file leaves out what OSV-Scanner's configuration ignores, and veracode-pipeline-json, gitlab-sast, gitlab-dependency-scanning, jfrog-simple-json, mend-json, twistcli-json and aqua-json, whose files record no suppression. Also refused beside format semgrep-json, whose file leaves out what a nosemgrep comment suppressed.",
+          "type": "string"
+        },
+        "tokenEnv": {
+          "description": "The environment variable holding the token a source is read with, GITHUB_TOKEN when unset, or SONAR_TOKEN for sonarqube. Any other name must be listed in $DRAUGR_TOKEN_ENVS. For GitHub, a classic token needs security_events, or public_repo for a public repository. Source only.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "control"
+      ],
+      "type": "object"
+    },
     "fragmentRef": {
       "additionalProperties": false,
       "description": "Saga fragments to merge in. A fragment adds components, exclusions and a short list of control settings that can only add findings; it cannot change policy, so including one can never lower the gate or turn a control off.",
       "properties": {
         "path": {
-          "description": "Which fragment files to read. Globs use the same dialect as paths and ignore — * within a segment, ** across them. Relative to the file that names it.",
+          "description": "Which fragment files to read. Globs use the same dialect as paths and ignore, * within a segment and ** across them. Relative to the file that names it.",
           "minLength": 1,
           "type": "string"
         },
@@ -1388,6 +2971,90 @@
           "description": "What fails the build, in either vocabulary. A priority band (P1-P4) asks what band a finding landed in for the component it was found in, folding in the exposure and criticality declared below. A severity (critical, high, medium, low) asks what the scanner called the flaw on its own terms. Empty is the default, which is P1.",
           "type": "string"
         },
+        "failOnCaveats": {
+          "description": "Kinds of caveat that fail the run as an error does: reported with the errors, the component reads ERROR, and --allow-scan-errors accepts it. Empty fails on none.",
+          "items": {
+            "anyOf": [
+              {
+                "const": "not-checked",
+                "description": "A part of the component the run did not examine: a surface it declares that no enabled control looks at, or a file that needs a scanner this machine cannot run, where config.detect turned the scanner on or the scan has no descriptor."
+              },
+              {
+                "const": "not-measured",
+                "description": "A scanner that cannot honor a component's scope, so it did not run for that component."
+              },
+              {
+                "const": "unread-files",
+                "description": "A file whose contents no scanner read in full, in a repository that was read: a dependency file, a Terraform file calling a module that was not loaded or not evaluated, a Helm chart that was not rendered, a file the secrets scan skipped, a source file Semgrep skipped or did not finish, or an image whose operating system the scanner does not support."
+              },
+              {
+                "const": "unread-checks",
+                "description": "A cloud check the scan could not evaluate, or could evaluate only in part, because a read it needs was denied."
+              },
+              {
+                "const": "unbound-imports",
+                "description": "An imported file that states no revision, so nothing shows it describes the code being scanned."
+              },
+              {
+                "const": "uncommitted-files",
+                "description": "A local repository with uncommitted changes the scan did not read, because it read the committed revision. --working-tree reads them."
+              }
+            ],
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "failOnNew": {
+          "anyOf": [
+            {
+              "const": "P1",
+              "description": "Blocks a release: urgent in this component's context."
+            },
+            {
+              "const": "P2",
+              "description": "Scheduled work."
+            },
+            {
+              "const": "P3",
+              "description": "Backlog."
+            },
+            {
+              "const": "P4",
+              "description": "Noted, rarely acted on."
+            },
+            {
+              "const": "critical",
+              "description": "Only a new critical finding fails the build."
+            },
+            {
+              "const": "high",
+              "description": "A new high or critical finding fails the build."
+            },
+            {
+              "const": "medium",
+              "description": "A new medium finding fails the build, and anything worse."
+            },
+            {
+              "const": "low",
+              "description": "Any new rated finding fails the build."
+            },
+            {
+              "const": "error",
+              "description": "The SARIF level a gate used to take; the same as high."
+            },
+            {
+              "const": "warning",
+              "description": "The SARIF level a gate used to take; the same as medium."
+            },
+            {
+              "const": "note",
+              "description": "The SARIF level a gate used to take; the same as low."
+            }
+          ],
+          "description": "The threshold at which a new finding fails the build: one this scan reports and the base scan it is compared against does not. Either vocabulary, a priority band (P1-P4) or a severity (critical, high, medium, low). Applied by draugr scan --base and draugr diff, and overridden for one run by their --fail-on-new. Empty applies no gate to new findings.",
+          "type": "string"
+        },
         "failOnPriority": {
           "description": "Deprecated: write the band in failOn, which takes either vocabulary. Still read, so a descriptor that predates the merge keeps working, and refused alongside failOn.",
           "enum": [
@@ -1418,11 +3085,11 @@
           "anyOf": [
             {
               "const": "browser",
-              "description": "Served to browsers — full security-header suite (default)."
+              "description": "Served to browsers, checked with the full security-header suite (default)."
             },
             {
               "const": "api",
-              "description": "API endpoint — skips browser-only headers."
+              "description": "An API endpoint, which skips browser-only headers."
             }
           ],
           "description": "Tunes which header checks apply.",
@@ -1440,7 +3107,43 @@
     },
     "hostAuth": {
       "additionalProperties": false,
-      "description": "Authenticate the dynamic scan of this endpoint. Absent means probe it anonymously — which, against an application that requires a login, tests the login page and reports a pass about everything behind it.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "header"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "header"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "bearer"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "header": false
+            }
+          }
+        }
+      ],
+      "description": "Authenticate the dynamic scan of this endpoint. Absent means probe it anonymously, which against an application that requires a login tests the login page and reports a pass about everything behind it.",
       "properties": {
         "header": {
           "description": "Header name, required with type \"header\" (e.g. X-API-Key).",
@@ -1458,7 +3161,7 @@
             },
             {
               "const": "header",
-              "description": "Sends a header you name — e.g. X-API-Key."
+              "description": "Sends a header you name, such as X-API-Key."
             }
           ],
           "description": "How to authenticate.",
@@ -1476,7 +3179,7 @@
       "description": "Drive the dynamic scan from an OpenAPI document instead of crawling. An API usually has no HTML to crawl, so a specification is what turns guessing into exercising the routes the service declares.",
       "properties": {
         "methods": {
-          "description": "HTTP methods to exercise. Absent means GET and HEAD. Naming a write method is how you accept that the scan may change data — a specification lists DELETE too, and a scanner handed one will use it.",
+          "description": "HTTP methods to exercise. Absent means GET and HEAD. Naming a write method is how you accept that the scan may change data, since a specification lists DELETE too and a scanner handed one will use it.",
           "items": {
             "enum": [
               "get",
@@ -1515,7 +3218,7 @@
               "description": "Somebody else publishes this, so the fix is a newer version rather than a change here."
             }
           ],
-          "description": "Who builds this image: \"self\" (the default) or \"upstream\" for one this component runs but somebody else publishes. It decides what the report tells you to do about a vulnerable package inside it — a library in an image you build is yours to upgrade, and the same library in an image you only run is fixed by taking a newer image.",
+          "description": "Who builds this image: \"self\" (the default) or \"upstream\" for one this component runs but somebody else publishes. It decides what the report tells you to do about a vulnerable package inside it. A library in an image you build is yours to upgrade, and the same library in an image you only run is fixed by taking a newer image.",
           "type": "string"
         },
         "digest": {
@@ -1537,55 +3240,1553 @@
       ],
       "type": "object"
     },
-    "infrastructure": {
+    "import": {
       "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "anyOf": [
-            {
-              "const": "kubernetes",
-              "description": "A Kubernetes cluster, audited against a CIS benchmark."
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "project": false,
+              "repository": false,
+              "tokenEnv": false
             }
-          ],
-          "description": "The infrastructure surface to audit. `ref` names the concrete instance.",
+          },
+          "if": {
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "properties": {
+              "commit": false,
+              "converter": false,
+              "format": false,
+              "severity": false
+            }
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "project": false
+            }
+          },
+          "if": {
+            "properties": {
+              "source": {
+                "const": "sonarqube"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "SonarQube's security issues are code findings, at a file and line under a rule."
+                  }
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "not": {
+                  "const": "sarif"
+                }
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "severity": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "osv-scanner-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "veracode-pipeline-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-sast"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-dependency-scanning"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "jfrog-simple-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "mend-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "twistcli-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "aqua-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "semgrep-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "aqua-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "images",
+                    "description": "The vulnerable packages Aqua's image scan found in the image."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "checkmarx-one-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's SAST results, Checkmarx's static analysis of the code."
+                  },
+                  {
+                    "const": "sca",
+                    "description": "The file's SCA results, Checkmarx's scan of the dependencies."
+                  },
+                  {
+                    "const": "iac",
+                    "description": "The file's KICS results, Checkmarx's scan of infrastructure as code."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-dependency-scanning"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable packages, the only results a GitLab dependency scanning report holds."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "gitlab-sast"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's vulnerabilities, the only results a GitLab SAST report holds."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "govulncheck-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable Go modules, the only results govulncheck writes."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "grype-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's matches, the dependencies a Grype directory scan found vulnerable."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "jfrog-simple-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's dependency vulnerabilities, Xray's scan of the dependencies."
+                  },
+                  {
+                    "const": "sast",
+                    "description": "The file's SAST findings, JFrog's static analysis of the code."
+                  },
+                  {
+                    "const": "secrets",
+                    "description": "The file's secrets findings, JFrog's scan for credentials in the code."
+                  },
+                  {
+                    "const": "iac",
+                    "description": "The file's IaC findings, JFrog's scan of infrastructure as code."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "mend-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable libraries, the only results Mend's dependency scan writes."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "osv-scanner-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The file's vulnerable packages, from the lockfiles and SBOMs OSV-Scanner read."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "semgrep-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's code results, Semgrep Code's matches in the source."
+                  },
+                  {
+                    "const": "sca",
+                    "description": "The file's Supply Chain results, the vulnerable dependencies Semgrep found in lockfiles."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "snyk-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "The vulnerable packages Snyk's open-source test found in each project's manifest."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "trivy-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sca",
+                    "description": "A filesystem scan's vulnerable dependencies, from trivy fs --format json."
+                  },
+                  {
+                    "const": "images",
+                    "description": "An image scan's vulnerable packages, from trivy image --format json."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "twistcli-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "images",
+                    "description": "The vulnerable packages twistcli's image scan found in the image."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "veracode-pipeline-json"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control": {
+                "anyOf": [
+                  {
+                    "const": "sast",
+                    "description": "The file's flaws, Veracode's static analysis of the built application."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "converter": false
+            }
+          },
+          "if": {
+            "properties": {
+              "format": {
+                "const": "draugr-converter"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "suppressions": false
+            },
+            "required": [
+              "converter"
+            ]
+          }
+        }
+      ],
+      "description": "A file another tool wrote about this component, or a service's alerts for its repository, read into one of Draugr's controls.",
+      "oneOf": [
+        {
+          "required": [
+            "file"
+          ]
+        },
+        {
+          "required": [
+            "source"
+          ]
+        }
+      ],
+      "properties": {
+        "commit": {
+          "description": "The commit the file describes, such as ${{ GITHUB_SHA }}, for a tool that writes none into versionControlProvenance. The run stops where it is not the commit this run reads, or not the one the file names. An unset variable leaves the file unbound.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[0-9a-fA-F]{7,64})$",
           "type": "string"
         },
-        "namespaces": {
-          "description": "Namespaces this component owns. Omit to audit the whole cluster. Only the draugrK8sPolicies scanner can honor a scope; the others refuse rather than silently report the whole cluster.",
-          "items": {
-            "minLength": 1,
-            "type": "string"
-          },
-          "type": "array",
-          "uniqueItems": true
+        "control": {
+          "$ref": "#/$defs/controlName",
+          "description": "The control the file's findings belong to, such as sast or sca."
         },
-        "operatedBy": {
+        "converter": {
+          "$ref": "#/$defs/importConverter",
+          "description": "The converter that wrote a draugr-converter file, and which of Draugr's result properties it may set. Required for that format and refused for any other. Draugr runs no converter: a CI step runs it, and Draugr reads the file."
+        },
+        "file": {
+          "description": "The file, relative to where Draugr runs: a SARIF 2.1.0 log, or the tool's own JSON or a converter's file that format names. Exactly one of file and source.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "format": {
           "anyOf": [
             {
-              "const": "self",
-              "description": "You operate this, so a misconfiguration is yours to change."
+              "const": "sarif",
+              "description": "A SARIF 2.1.0 log, from any tool (default)."
             },
             {
-              "const": "provider",
-              "description": "A cloud provider operates it, so controls it owns are reported as theirs rather than as yours to fix."
+              "const": "trivy-json",
+              "description": "The JSON trivy fs --format json writes, read as Draugr's trivy-fs reads it, with each finding's package, installed and fixed version, and package URL."
+            },
+            {
+              "const": "govulncheck-json",
+              "description": "The stream govulncheck -format json writes, read as Draugr's govulncheck reads it, with each finding's module, fixed version and reachability verdict."
+            },
+            {
+              "const": "grype-json",
+              "description": "The JSON grype dir:\u003cpath\u003e -o json writes, read as Draugr's grype-fs reads it, with each finding's package, fixed versions, package URL and the advisory ids Grype relates to it, such as its CVE."
+            },
+            {
+              "const": "osv-scanner-json",
+              "description": "The JSON osv-scanner scan --format json writes for lockfiles and SBOMs, with each finding's package, fixed version, package URL and every advisory id OSV-Scanner groups with it, such as its CVE, rated by the CVSS score it states."
+            },
+            {
+              "const": "veracode-pipeline-json",
+              "description": "The results.json Veracode's Pipeline Scan writes with -jo true, with each flaw's file, line, CWE and Veracode's severity."
+            },
+            {
+              "const": "gitlab-sast",
+              "description": "A SAST report in GitLab's security report format, schema version 15, as GitLab's analyzers and semgrep scan --gitlab-sast write it, with each vulnerability's file, line, rule, CWE and severity."
+            },
+            {
+              "const": "gitlab-dependency-scanning",
+              "description": "A dependency scanning report in GitLab's security report format, schema version 15, as GitLab's Gemnasium analyzer writes it, with each vulnerability's package, installed version, fixed version, CVE and severity."
+            },
+            {
+              "const": "jfrog-simple-json",
+              "description": "The JSON jf audit --format simple-json writes, holding its dependency, SAST, secrets and IaC scans. Each import reads its control's: dependency vulnerabilities with each one's package, installed version, fixed version, CVE and Xray's severity, and code findings with JFrog's rule, file, line, severity and, for SAST, the CWE."
+            },
+            {
+              "const": "checkmarx-one-json",
+              "description": "The JSON cx results show --report-format json writes, holding a Checkmarx One scan's SAST, SCA and KICS results. Import it once into each of sast, sca and iac; each import reads its control's results, with Checkmarx's severity and the CWE, and for SCA the package, installed version, recommended version and CVE."
+            },
+            {
+              "const": "mend-json",
+              "description": "The JSON mend dep --format json --export-results writes, for sca, with each vulnerable library's package, installed version, the fixed version Mend names for it, CVE and Mend's severity."
+            },
+            {
+              "const": "twistcli-json",
+              "description": "The JSON twistcli images scan --output-file writes, for images, with each vulnerable package's name, installed and fixed versions, CVE, and CVSS score or Prisma Cloud's severity."
+            },
+            {
+              "const": "aqua-json",
+              "description": "The JSON Aqua's scannercli scan --jsonfile writes, for images, with each vulnerable package's name, installed and fixed versions, CVE, and CVSS score or Aqua's severity."
+            },
+            {
+              "const": "semgrep-json",
+              "description": "The JSON semgrep ci --json-output or semgrep scan --json-output writes, holding a scan's code and Supply Chain results. Import it once into each of sast and sca; sast reads the code results with the CWE, rated as Draugr's Semgrep run rates them, and sca the vulnerable dependencies with the package, installed and fixed versions, CVE and the advisory's severity."
+            },
+            {
+              "const": "snyk-json",
+              "description": "The JSON snyk test --json-file-output writes, of one project or, with --all-projects, a list of them, for sca, with each vulnerable package's name, installed version, the versions that fix it, the dependency that brought it in, CVE, CWE, and CVSS score or Snyk's severity. License issues are not read."
+            },
+            {
+              "const": "draugr-converter",
+              "description": "The file a converter writes in Draugr's versioned contract, for a tool Draugr has no reader for. Needs converter."
             }
           ],
-          "description": "Who runs this surface. \"provider\" for a managed service, where the control plane, API server and etcd are not reachable by the team that owns the workloads — findings about those are reported but never presented as work this team can do. RBAC, Pod Security and network policy stay theirs either way. Defaults to \"self\".",
+          "description": "What the file is. A tool's own JSON keeps what its SARIF leaves out, such as the package and the fixed version, or govulncheck's call paths, and is rated as Draugr's run of the tool rates it, or for OSV-Scanner, Veracode, GitLab's formats, JFrog's, Checkmarx One's, Mend's, twistcli's, Aqua's and Snyk's by the rating the file states.",
           "type": "string"
         },
-        "ref": {
-          "description": "Identifier, e.g. a cluster name.",
+        "project": {
+          "description": "The key of the SonarQube project whose security issues a sonarqube source reads. Required by sonarqube, and refused by every other source and by a file.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "repository": {
+          "description": "The repository whose alerts a source reads, as owner/name. Required where the component declares several repositories, one import each. Source only.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/importSeverity",
+          "description": "Where the file's tool states its own rating, for a tool Draugr has no table for. Replaces Draugr's table for a tool it knows. A result with a numeric security-severity keeps it. SARIF only."
+        },
+        "source": {
+          "anyOf": [
+            {
+              "const": "github-code-scanning",
+              "description": "The repository's GitHub code-scanning alerts, read from GitHub's REST API. Each carries a rule, a location and a severity bucket, and no score, package or fix."
+            },
+            {
+              "const": "github-dependabot",
+              "description": "The repository's Dependabot alerts, read from GitHub's REST API, which GitHub marks public preview and subject to change. Each carries the advisory, its CVE, a CVSS score, the package and the first patched version."
+            },
+            {
+              "const": "sonarqube",
+              "description": "A SonarQube project's security issues, read from SonarQube Cloud's Web API or the server $SONAR_HOST_URL names, into sast. Each carries a rule, a location, a severity and, on SonarQube Cloud, the rule's CWEs. Needs project."
+            }
+          ],
+          "description": "A service whose alerts for the component's repository are read in place of a file. Exactly one of file and source.",
+          "type": "string"
+        },
+        "suppressions": {
+          "anyOf": [
+            {
+              "const": "honor",
+              "description": "The default. A finding the tool suppressed is set aside, kept in the report with the tool, where it was suppressed and why."
+            },
+            {
+              "const": "count",
+              "description": "Every finding counts, so only the descriptor's own exclusions set one aside. The tool's suppression is kept in the finding's detail."
+            }
+          ],
+          "description": "What a finding the file's tool suppressed does here, in a comment in the code or in the tool's own settings, an alert a person dismissed in GitHub, a result triaged Not Exploitable or Ignored in Checkmarx One, or a vulnerability Snyk's policy ignores. One the tool recorded with an expiry counts again from the day after it. A suppression the file marks rejected or underReview, an alert a bot dismissed, and one Dependabot dismissed by its own rule never set a finding aside. Refused beside format osv-scanner-json, whose file leaves out what OSV-Scanner's configuration ignores, and veracode-pipeline-json, gitlab-sast, gitlab-dependency-scanning, jfrog-simple-json, mend-json, twistcli-json and aqua-json, whose files record no suppression. Also refused beside format semgrep-json, whose file leaves out what a nosemgrep comment suppressed.",
+          "type": "string"
+        },
+        "tokenEnv": {
+          "description": "The environment variable holding the token a source is read with, GITHUB_TOKEN when unset, or SONAR_TOKEN for sonarqube. Any other name must be listed in $DRAUGR_TOKEN_ENVS. For GitHub, a classic token needs security_events, or public_repo for a public repository. Source only.",
+          "minLength": 1,
           "type": "string"
         }
       },
       "required": [
-        "kind"
+        "control"
       ],
+      "type": "object"
+    },
+    "importConverter": {
+      "additionalProperties": false,
+      "description": "The converter an import's file comes from: its name, the contract version it writes, and which of Draugr's result properties it may set.",
+      "properties": {
+        "contract": {
+          "const": 1,
+          "description": "The contract version the converter writes. Draugr reads version 1.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "The converter's name, which the file has to state as its converter.name.",
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9][a-z0-9-]{0,63})$",
+          "type": "string"
+        },
+        "sets": {
+          "description": "The properties the converter may set, from a fixed list. Each adds evidence or raises a finding; nothing here can set a finding aside or lower it. Empty lets it set none.",
+          "items": {
+            "anyOf": [
+              {
+                "const": "package",
+                "description": "The dependency a finding is about, with its version, fixed version and package URL."
+              },
+              {
+                "const": "cwe",
+                "description": "The CWE ids of the flaw."
+              },
+              {
+                "const": "labels",
+                "description": "Labels on the finding, beside the component's own, which win where a key is in both."
+              },
+              {
+                "const": "reachable",
+                "description": "A verdict that the project's code reaches the vulnerable code. Never that it does not."
+              },
+              {
+                "const": "raise",
+                "description": "A band the finding is ranked at least at, with a reason. Never a lower one."
+              }
+            ],
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "name",
+        "contract"
+      ],
+      "type": "object"
+    },
+    "importSeverity": {
+      "additionalProperties": false,
+      "description": "The result property a tool states its rating in, and the severity each of its values means.",
+      "properties": {
+        "property": {
+          "description": "The result property holding the tool's rating, read from the result and else from its rule.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "values": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "const": "critical",
+                "description": "The most severe band, which a SARIF level alone never reaches."
+              },
+              {
+                "const": "high",
+                "description": "The band SARIF level error gives."
+              },
+              {
+                "const": "medium",
+                "description": "The band SARIF level warning gives."
+              },
+              {
+                "const": "low",
+                "description": "The band SARIF level note gives."
+              }
+            ],
+            "type": "string"
+          },
+          "description": "Each value the tool writes, matched regardless of case, and the severity it means. A value not listed leaves the finding on its SARIF level.",
+          "minProperties": 1,
+          "type": "object"
+        }
+      },
+      "required": [
+        "property",
+        "values"
+      ],
+      "type": "object"
+    },
+    "issueItem": {
+      "additionalProperties": false,
+      "description": "Metadata set on an issue or work item when it is created. A later run adds back a configured label or tag that was removed and changes nothing else.",
+      "properties": {
+        "areaPath": {
+          "description": "azure-work-item: the area path, such as Shop\\Payments. Defaults to the project's default area.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "assignedTo": {
+          "description": "azure-work-item: the identity a new work item is assigned to, as an email address or display name.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "assignees": {
+          "description": "github-issue, gitlab-issue: logins on GitHub, usernames on GitLab.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "confidential": {
+          "description": "gitlab-issue: whether a new issue is visible only to project members. Defaults to true.",
+          "type": "boolean"
+        },
+        "fields": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "description": "azure-work-item: other fields set on a new work item, by reference name, such as Microsoft.VSTS.Common.Severity.",
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "enum": [
+                "System.Title",
+                "System.Description",
+                "System.State",
+                "System.Reason",
+                "System.Tags",
+                "System.WorkItemType",
+                "System.History",
+                "System.AssignedTo",
+                "System.AreaPath",
+                "System.IterationPath",
+                "Microsoft.VSTS.Common.Priority"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "iterationPath": {
+          "description": "azure-work-item: the iteration path, such as Shop\\Sprint 12. Defaults to the project's default iteration.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "labels": {
+          "description": "github-issue, gitlab-issue: labels applied beside the tracking label.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "milestone": {
+          "description": "github-issue, gitlab-issue: a milestone's title, open or closed.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "priority": {
+          "description": "azure-work-item: Microsoft.VSTS.Common.Priority, 1 highest to 4 lowest.",
+          "maximum": 4,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "tags": {
+          "description": "azure-work-item: tags applied beside the tracking tag.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "description": "An issue type the organization defines on GitHub; issue, incident or task on GitLab; a work item type on Azure DevOps, defaulting to the default type of the Task category.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "publisherConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "maxChildren"
+            ]
+          },
+          "then": {
+            "properties": {
+              "children": {
+                "not": {
+                  "const": "none"
+                }
+              }
+            },
+            "required": [
+              "children"
+            ]
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "children": {
+                "const": "controls"
+              },
+              "split": {
+                "const": "control"
+              }
+            },
+            "required": [
+              "children",
+              "split"
+            ]
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "children": {
+                "not": {
+                  "const": "none"
+                }
+              },
+              "item": {
+                "properties": {
+                  "type": {
+                    "const": "task"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "kind": {
+                "const": "gitlab-issue"
+              }
+            },
+            "required": [
+              "kind",
+              "item",
+              "children"
+            ]
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "item": {
+                "not": {
+                  "required": [
+                    "confidential"
+                  ]
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "gitlab-issue"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "item": {
+                "properties": {
+                  "type": {
+                    "anyOf": [
+                      {
+                        "const": "issue",
+                        "description": "GitLab's default issue type."
+                      },
+                      {
+                        "const": "incident",
+                        "description": "A service disruption, listed under the project's incidents. Needs the Reporter role."
+                      },
+                      {
+                        "const": "task",
+                        "description": "A planning item that sits under an issue."
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "item": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "tags"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "assignedTo"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "areaPath"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "iterationPath"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "priority"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "fields"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "azure-work-item"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "item": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "labels"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "assignees"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "milestone"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "azure-pr-comment"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "commit": false,
+              "dir": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "ref": false,
+              "reports": {
+                "items": {
+                  "properties": {
+                    "format": {
+                      "anyOf": [
+                        {
+                          "const": "markdown",
+                          "description": "The report as prose and tables, for a merge request comment or a wiki."
+                        },
+                        {
+                          "const": "template",
+                          "description": "Your own layout, from --template or --template-file."
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "select": false,
+              "split": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "azure-work-item"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "commit": false,
+              "dir": false,
+              "marker": false,
+              "pr": false,
+              "ref": false,
+              "repo": false,
+              "reports": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "draugr-api"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "commit": false,
+              "dir": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "marker": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "org": false,
+              "pr": false,
+              "project": false,
+              "ref": false,
+              "repo": false,
+              "reports": {
+                "items": {
+                  "properties": {
+                    "format": {
+                      "anyOf": [
+                        {
+                          "const": "json",
+                          "description": "The whole run as one document, for a platform or a script."
+                        },
+                        {
+                          "const": "sarif",
+                          "description": "SARIF 2.1.0, which code scanning and editors read."
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "select": false,
+              "split": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "file"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "commit": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "marker": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "org": false,
+              "pr": false,
+              "project": false,
+              "ref": false,
+              "repo": false,
+              "select": false,
+              "split": false,
+              "tokenEnv": false,
+              "url": false
+            },
+            "required": [
+              "dir",
+              "reports"
+            ]
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "github"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "dir": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "marker": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "org": false,
+              "pr": false,
+              "project": false,
+              "reports": {
+                "items": {
+                  "properties": {
+                    "format": {
+                      "anyOf": [
+                        {
+                          "const": "sarif",
+                          "description": "SARIF 2.1.0, which code scanning and editors read."
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "select": false,
+              "split": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "github-issue"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "commit": false,
+              "dir": false,
+              "marker": false,
+              "org": false,
+              "pr": false,
+              "project": false,
+              "ref": false,
+              "reports": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "github-pr-comment"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "commit": false,
+              "dir": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "org": false,
+              "project": false,
+              "ref": false,
+              "reports": {
+                "items": {
+                  "properties": {
+                    "format": {
+                      "anyOf": [
+                        {
+                          "const": "markdown",
+                          "description": "The report as prose and tables, for a merge request comment or a wiki."
+                        },
+                        {
+                          "const": "template",
+                          "description": "Your own layout, from --template or --template-file."
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "select": false,
+              "split": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "gitlab-issue"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "commit": false,
+              "dir": false,
+              "marker": false,
+              "org": false,
+              "pr": false,
+              "project": false,
+              "ref": false,
+              "reports": false,
+              "url": false
+            }
+          }
+        },
+        {
+          "$comment": "generated from pkg/publish",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "gitlab-mr-comment"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "branches": false,
+              "children": false,
+              "commit": false,
+              "dir": false,
+              "item": false,
+              "label": false,
+              "labelBy": false,
+              "maxChildren": false,
+              "minPriority": false,
+              "org": false,
+              "project": false,
+              "ref": false,
+              "reports": {
+                "items": {
+                  "properties": {
+                    "format": {
+                      "anyOf": [
+                        {
+                          "const": "markdown",
+                          "description": "The report as prose and tables, for a merge request comment or a wiki."
+                        },
+                        {
+                          "const": "template",
+                          "description": "Your own layout, from --template or --template-file."
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "select": false,
+              "split": false,
+              "url": false
+            }
+          }
+        }
+      ],
       "properties": {
+        "branches": {
+          "description": "github-issue, gitlab-issue, azure-work-item: the branches whose runs open, rewrite and close issues, as names or globs. Defaults to the repository's default branch.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "children": {
+          "anyOf": [
+            {
+              "const": "none",
+              "description": "One issue listing every action."
+            },
+            {
+              "const": "actions",
+              "description": "A parent issue with a child per action."
+            },
+            {
+              "const": "controls",
+              "description": "A parent issue with a child per control."
+            }
+          ],
+          "description": "github-issue, gitlab-issue, azure-work-item: one issue, or a parent with a child per action or per control. Defaults to none.",
+          "type": "string"
+        },
         "commit": {
           "description": "github: commit SHA. Defaults to $GITHUB_SHA.",
           "type": "string"
@@ -1593,6 +4794,10 @@
         "dir": {
           "description": "file: output directory.",
           "type": "string"
+        },
+        "item": {
+          "$ref": "#/$defs/issueItem",
+          "description": "github-issue, gitlab-issue, azure-work-item: the metadata set on an issue or work item when it is created."
         },
         "kind": {
           "anyOf": [
@@ -1609,12 +4814,24 @@
               "description": "Post the Markdown report as a sticky pull-request comment."
             },
             {
+              "const": "github-issue",
+              "description": "Keep a GitHub issue open while the gate fails, and close it when the gate passes."
+            },
+            {
               "const": "azure-pr-comment",
               "description": "Post the Markdown report as a sticky Azure DevOps pull-request comment."
             },
             {
+              "const": "azure-work-item",
+              "description": "Keep an Azure Boards work item open while the gate fails, and close it when the gate passes."
+            },
+            {
               "const": "gitlab-mr-comment",
               "description": "Post the Markdown report as a sticky GitLab merge-request comment."
+            },
+            {
+              "const": "gitlab-issue",
+              "description": "Keep a GitLab issue open while the gate fails, and close it when the gate passes."
             },
             {
               "const": "draugr-api",
@@ -1624,20 +4841,84 @@
           "description": "Where to deliver reports.",
           "type": "string"
         },
+        "label": {
+          "description": "github-issue, gitlab-issue, azure-work-item: the label, or tag on Azure DevOps, that finds this entry's items, applied to each one. Defaults to draugr.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "labelBy": {
+          "description": "github-issue, gitlab-issue, azure-work-item: the facts every run keeps on an issue as labels, adding the ones that apply and removing the ones that no longer do. Defaults to priority. [] keeps none.",
+          "items": {
+            "anyOf": [
+              {
+                "const": "priority",
+                "description": "draugr:priority:P1, the highest band among the findings the issue lists."
+              },
+              {
+                "const": "control",
+                "description": "draugr:control:sca, for each control with a finding the issue lists."
+              },
+              {
+                "const": "exposure",
+                "description": "draugr:exposure:public, for each exposure among the components with a finding the issue lists."
+              },
+              {
+                "const": "criticality",
+                "description": "draugr:criticality:critical, for each criticality among the components with a finding the issue lists."
+              },
+              {
+                "const": "incomplete",
+                "description": "draugr:incomplete, while a scan error stops a control the issue covers."
+              }
+            ],
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "marker": {
           "description": "github-pr-comment / azure-pr-comment / gitlab-mr-comment: hidden marker identifying the sticky comment to update.",
           "type": "string"
         },
+        "maxChildren": {
+          "description": "github-issue, gitlab-issue, azure-work-item: the most children each parent has open, with children: actions or controls. Defaults to 100.",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "minPriority": {
+          "anyOf": [
+            {
+              "const": "P1",
+              "description": "Blocks a release: urgent in this component's context."
+            },
+            {
+              "const": "P2",
+              "description": "Scheduled work."
+            },
+            {
+              "const": "P3",
+              "description": "Backlog."
+            },
+            {
+              "const": "P4",
+              "description": "Noted, rarely acted on."
+            }
+          ],
+          "description": "github-issue, gitlab-issue, azure-work-item: the lowest band that opens an issue. The body lists only the actions at or above it. Defaults to every band.",
+          "type": "string"
+        },
         "org": {
-          "description": "azure-pr-comment: collection URI. Defaults to $SYSTEM_TEAMFOUNDATIONCOLLECTIONURI.",
+          "description": "azure-pr-comment, azure-work-item: collection URI. Defaults to $SYSTEM_TEAMFOUNDATIONCOLLECTIONURI.",
           "type": "string"
         },
         "pr": {
           "description": "github-pr-comment / azure-pr-comment: pull-request number; gitlab-mr-comment: merge-request IID. Defaults to the CI environment.",
+          "minimum": 0,
           "type": "integer"
         },
         "project": {
-          "description": "azure-pr-comment: team project. Defaults to $SYSTEM_TEAMPROJECT.",
+          "description": "azure-pr-comment, azure-work-item: team project. Defaults to $SYSTEM_TEAMPROJECT.",
           "type": "string"
         },
         "ref": {
@@ -1645,7 +4926,7 @@
           "type": "string"
         },
         "repo": {
-          "description": "github: owner/name (default $GITHUB_REPOSITORY). azure-pr-comment: repository name (default $BUILD_REPOSITORY_NAME). gitlab-mr-comment: project id or full path (default $CI_PROJECT_ID).",
+          "description": "github, github-pr-comment, github-issue: owner/name (default $GITHUB_REPOSITORY). azure-pr-comment: repository name (default $BUILD_REPOSITORY_NAME). gitlab-mr-comment, gitlab-issue: numeric project id, quoted as \"12345\", or full path (default $CI_PROJECT_ID).",
           "type": "string"
         },
         "reports": {
@@ -1655,18 +4936,108 @@
           },
           "type": "array"
         },
+        "select": {
+          "$ref": "#/$defs/publisherSelect",
+          "description": "github-issue, gitlab-issue, azure-work-item: the part of the run this entry's issues cover. Defaults to the whole run."
+        },
+        "split": {
+          "anyOf": [
+            {
+              "const": "none",
+              "description": "One issue for everything the entry covers."
+            },
+            {
+              "const": "control",
+              "description": "One issue per control."
+            },
+            {
+              "const": "component",
+              "description": "One issue per component."
+            }
+          ],
+          "description": "github-issue, gitlab-issue, azure-work-item: one issue, or one per control or component. Defaults to none.",
+          "type": "string"
+        },
         "tokenEnv": {
-          "description": "Environment variable holding the token (default GITHUB_TOKEN; SYSTEM_ACCESSTOKEN for azure-pr-comment; GITLAB_TOKEN for gitlab-mr-comment). The token itself is never stored in the Saga.",
+          "description": "Environment variable holding the token. Defaults: GITHUB_TOKEN (github, github-pr-comment, github-issue), SYSTEM_ACCESSTOKEN (azure-pr-comment, azure-work-item), GITLAB_TOKEN (gitlab-mr-comment, gitlab-issue), DRAUGR_API_TOKEN (draugr-api). The token itself is never stored in the Saga.",
           "type": "string"
         },
         "url": {
           "description": "draugr-api: where the server is reached. Defaults to $DRAUGR_API_URL. The token comes from $DRAUGR_API_TOKEN (or tokenEnv) and never from this file.",
+          "format": "uri",
+          "minLength": 1,
+          "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|https?://.+)$",
           "type": "string"
         }
       },
       "required": [
         "kind"
       ],
+      "type": "object"
+    },
+    "publisherSelect": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "components": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "components"
+          ]
+        },
+        {
+          "properties": {
+            "labels": {
+              "minProperties": 1
+            }
+          },
+          "required": [
+            "labels"
+          ]
+        },
+        {
+          "properties": {
+            "controls": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "controls"
+          ]
+        }
+      ],
+      "description": "The part of a run an issue entry covers, with the meaning of --components, --labels and --controls. A list matches any of its values, every label must match, and the keys together narrow.",
+      "properties": {
+        "components": {
+          "description": "Component names.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "controls": {
+          "description": "Control names.",
+          "items": {
+            "$ref": "#/$defs/controlName"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "description": "Component labels, each of which must match.",
+          "type": "object"
+        }
+      },
       "type": "object"
     },
     "reachabilityConfig": {
@@ -1726,6 +5097,10 @@
         "format": {
           "anyOf": [
             {
+              "const": "code-scanning",
+              "description": "The sarif report as GitHub code scanning accepts it, for an upload-sarif step: a finding on an image is on the line that declares it, and one with no file, such as a host's, has no location."
+            },
+            {
               "const": "console",
               "description": "The terminal report, for a run somebody is watching."
             },
@@ -1767,7 +5142,7 @@
             },
             {
               "const": "junit",
-              "description": "One failed test per finding, for a CI test panel."
+              "description": "One failed test per finding, or per new finding that met a gate on new findings, and one test in error per control with a scan error, for a CI test panel."
             },
             {
               "const": "markdown",
@@ -1827,7 +5202,7 @@
               "description": "Somebody else publishes this, so the fix is a newer version rather than a change here."
             }
           ],
-          "description": "Who publishes this repository: \"self\" (the default) or \"upstream\" for one this component uses and somebody else maintains. Falls back to the component's own builtBy. It decides what the report tells you to do — a denied license in the dependency tree of a repository you do not publish is not one you chose and not one you can swap out, so \"change the code\" is the wrong advice.",
+          "description": "Who publishes this repository: \"self\" (the default) or \"upstream\" for one this component uses and somebody else maintains. Falls back to the component's own builtBy. It decides what the report tells you to do. A denied license in the dependency tree of a repository you do not publish is not one you chose and not one you can swap out, so \"change the code\" is the wrong advice.",
           "type": "string"
         },
         "ignore": {
@@ -1862,6 +5237,29 @@
     },
     "sbomConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "not": {
+                  "const": "component"
+                }
+              }
+            },
+            "required": [
+              "scope"
+            ]
+          },
+          "then": {
+            "properties": {
+              "format": {
+                "const": "cyclonedx-json"
+              }
+            }
+          }
+        }
+      ],
       "description": "Software Bill of Materials generation. Evidence rather than a control: an SBOM is an inventory of what a component contains, so it finds nothing and never affects the verdict. One document is produced per distinct repository and image. Requires the syft tool.",
       "properties": {
         "enabled": {
@@ -1916,7 +5314,7 @@
       "description": "Who is making the claims in a generated VEX document, and what product they are about. Both optional and both worth setting for a document you publish.",
       "properties": {
         "author": {
-          "description": "Who is making these statements — an organization, ideally with a contact. Defaults to the release name, which is a project rather than a party.",
+          "description": "The organization making these statements, ideally with a contact. Defaults to the release name, which is a project rather than a party.",
           "minLength": 1,
           "type": "string"
         },
@@ -2010,10 +5408,27 @@
     },
     "vexSource": {
       "additionalProperties": false,
-      "description": "Where one supplier's VEX document comes from. Exactly one of path, url or repository — naming a source is how you accept its claims, and the report names their author on every finding they excused.",
+      "description": "Where one supplier's VEX document comes from. Exactly one of path, url or repository. Naming a source is how you accept its claims, and the report names their author on every finding they excused.",
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "url"
+          ]
+        },
+        {
+          "required": [
+            "repository"
+          ]
+        }
+      ],
       "properties": {
         "path": {
-          "description": "A document on disk, resolved relative to where Draugr runs — not to the descriptor and not to the repository, which is the rule every other path in a descriptor follows.",
+          "description": "A document on disk, resolved relative to where Draugr runs rather than to the descriptor or the repository, which is the rule every other path in a descriptor follows.",
           "minLength": 1,
           "type": "string"
         },
@@ -2034,12 +5449,26 @@
   "$id": "https://draugr.dev/schema/draugr.saga-fragment.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A partial Draugr Saga: components, exclusions and a short list of control settings, merged into the descriptor that names it. A fragment adds scope, adds attributed suppressions, or contributes a setting that can only add findings; it cannot change policy, so it carries no release or gate, and cannot switch a control off.",
+  "description": "A partial Draugr Saga: clusters, accounts, components, exclusions and a short list of control settings, merged into the descriptor that names it. A fragment adds scope, adds attributed suppressions, or contributes a setting that can only add findings; it cannot change policy, so it carries no release or gate, and cannot switch a control off.",
   "properties": {
+    "accounts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/account"
+      },
+      "description": "The cloud accounts the components run in, each declared once by a name that components' cloud: entries refer to.",
+      "type": "object"
+    },
+    "clusters": {
+      "additionalProperties": {
+        "$ref": "#/$defs/cluster"
+      },
+      "description": "The Kubernetes clusters the components run on, each declared once by a name that components' kubernetes: entries refer to.",
+      "type": "object"
+    },
     "components": {
       "description": "The app's parts. Each component declares the surfaces it exposes; Draugr plans scans per surface.",
       "items": {
-        "$ref": "#/$defs/component"
+        "$ref": "#/$defs/fragmentComponent"
       },
       "type": "array"
     },

@@ -3,6 +3,7 @@ package scanners
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +35,7 @@ var virusTotalEndpoint = virusTotalAPI
 // virusTotalKeyEnv holds the API key. VirusTotal asks that keys not be embedded "in scripts or
 // software from which it can be easily retrieved", which is why it is read from the environment
 // and never from a descriptor.
-const virusTotalKeyEnv = "VIRUSTOTAL_API_KEY" //nolint:gosec // the name of a variable, not a credential
+const virusTotalKeyEnv = "VIRUSTOTAL_API_KEY"
 
 // virusTotalFreeRate is the published public-API allowance: 4 requests a minute.
 //
@@ -49,6 +50,7 @@ const virusTotalConfigSchema = `{
   "properties": {
     "requestsPerMinute": {
       "type": "integer",
+      "default": 4,
       "description": "Override the assumed API allowance. Defaults to the public tier's 4. Raise it only to what your key actually permits, exceeding VirusTotal's limit risks losing access, and their stated penalty for terms violations is a permanent ban."
     }
   }
@@ -185,6 +187,12 @@ func virusTotalLookup(ctx context.Context, domain string) (virusTotalDomain, boo
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&envelope); err != nil {
 		return virusTotalDomain{}, false, fmt.Errorf("decode response: %w", err)
+	}
+	// An analyzed domain carries a verdict from every engine VirusTotal ran, harmless and
+	// undetected included. A body with none is not a report, and reading it as one would be a
+	// known domain that no engine flagged.
+	if d := envelope.Data.Attributes; d.Stats == (virusTotalStats{}) && len(d.Results) == 0 {
+		return virusTotalDomain{}, false, errors.New("the response holds no analysis")
 	}
 	return envelope.Data.Attributes, true, nil
 }

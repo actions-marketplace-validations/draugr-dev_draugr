@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/draugr-dev/draugr/internal/feeds"
+	"github.com/draugr-dev/draugr/internal/scanpolicy"
 	"github.com/draugr-dev/draugr/pkg/config"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/norn"
@@ -310,7 +310,7 @@ func TestRunScanZeroConfigDirectory(t *testing.T) {
 }
 
 func TestScanModelSynthesizesForDir(t *testing.T) {
-	dir := t.TempDir()
+	dir := withADockerfile(t)
 	m, synth, err := scanModel(dir)
 	if err != nil || !synth {
 		t.Fatalf("dir should synthesize: synth=%v err=%v", synth, err)
@@ -342,14 +342,35 @@ func TestScanModelLoadsFile(t *testing.T) {
 func TestRunScanInvalidMinPriority(t *testing.T) {
 	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
 		scanOptions{failOn: "error", minPriority: "bogus"}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "invalid --min-priority") {
-		t.Fatalf("expected invalid min-priority error, got %v", err)
+	if want := `--min-priority: "bogus" is not a priority band (P1, P2, P3, P4)`; err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// The band the artifacts are narrowed to is recorded inside them, so one outside P1-P4 would
+// narrow nothing and still be written down as the band they were narrowed to.
+func TestRunScanInvalidArtifactMinPriority(t *testing.T) {
+	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
+		scanOptions{failOn: "error", artifactMinPriority: "P9"}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
+	if want := `--artifact-min-priority: "P9" is not a priority band (P1, P2, P3, P4)`; err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// The flag accepts what config.allowEffects accepts. An unknown kind would accept nothing, and the
+// run would go ahead without the effect while report.json listed the typo as allowed.
+func TestRunScanRefusesAnUnknownAllowedEffect(t *testing.T) {
+	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
+		scanOptions{failOn: "error", allowEffects: []string{"network", "mutat"}}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
+	want := `--allow-effects: "mutat" is not an effect kind (disclosure, mutate, network, privilege)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
 
 func TestRunScanNegativeJobs(t *testing.T) {
 	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
-		scanOptions{failOn: "error", jobs: -3}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
+		scanOptions{failOn: "error", limits: scanpolicy.Limits{Jobs: -3}}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "--jobs must be >= 0") {
 		t.Fatalf("expected --jobs validation error, got %v", err)
 	}
@@ -358,7 +379,7 @@ func TestRunScanNegativeJobs(t *testing.T) {
 func TestRunScanJobsSetsConcurrency(t *testing.T) {
 	var buf bytes.Buffer
 	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
-		scanOptions{failOn: "error", jobs: 2, format: "json"}, fakeRegistry(sarif.LevelNote), &buf)
+		scanOptions{failOn: "error", limits: scanpolicy.Limits{Jobs: 2}, format: "json"}, fakeRegistry(sarif.LevelNote), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,26 +519,6 @@ func TestBothGatesTogetherIsRefused(t *testing.T) {
 	}
 }
 
-func TestLoadExploitSource(t *testing.T) {
-	if src, _, err := loadExploitSource(context.Background(), exploitability{}); err != nil || src != nil {
-		t.Fatalf("no files should yield nil source, got %v %v", src, err)
-	}
-	kev := filepath.Join(t.TempDir(), "kev.json")
-	if err := os.WriteFile(kev, []byte(`{"vulnerabilities":[{"cveID":"CVE-2021-44228"}]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	src, _, err := loadExploitSource(context.Background(), exploitability{kev: kev, threshold: 0.5, maxAge: feeds.DefaultMaxAge})
-	if err != nil || src == nil || src.Empty() {
-		t.Fatalf("kev file should yield a non-empty source, got %v %v", src, err)
-	}
-	if _, _, err := loadExploitSource(context.Background(), exploitability{kev: filepath.Join(t.TempDir(), "nope.json"), maxAge: feeds.DefaultMaxAge}); err == nil {
-		t.Error("missing --kev file should error")
-	}
-	if _, _, err := loadExploitSource(context.Background(), exploitability{epss: filepath.Join(t.TempDir(), "nope.csv"), maxAge: feeds.DefaultMaxAge}); err == nil {
-		t.Error("missing --epss file should error")
-	}
-}
-
 func TestRunScanBadKEVFileErrors(t *testing.T) {
 	err := runScan(context.Background(), writeSaga(t, sagaWithImage),
 		scanOptions{failOn: "error", kevFile: "/nonexistent/kev.json"}, fakeRegistry(sarif.LevelNote), &bytes.Buffer{})
@@ -621,7 +622,7 @@ func TestWriteArtifactsWritesSBOMs(t *testing.T) {
 		"sbom-web-https-git-web.spdx.json": `"spdxVersion"`,
 		"sbom-api-api-1.cdx.json":          `"bomFormat"`,
 	} {
-		b, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // test-controlled path under t.TempDir
+		b, err := os.ReadFile(filepath.Join(dir, name)) // #nosec G304 -- test-controlled path under t.TempDir
 		if err != nil {
 			t.Errorf("expected %s: %v", name, err)
 			continue
@@ -728,16 +729,18 @@ config:
       enabled: true
   publishers:
       # Named correctly and unusable, so it survives the checks a descriptor is held to and fails
-      # where a publisher fails: at delivery, with the scan already done. A file publisher cannot
-      # work without a dir, and validation does not read it.
-    - kind: file
-      reports:
-        - format: sarif
+      # where a publisher fails: at delivery, with the scan already done. Outside GitHub Actions,
+      # a repository and no token is a publisher half configured.
+    - kind: github
+      repo: acme/web
 components:
   - name: c
     images:
       - image: repo/x:1
 `
+	for _, k := range []string{"GITHUB_ACTIONS", "GITHUB_TOKEN", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REPOSITORY"} {
+		t.Setenv(k, "")
+	}
 	err := runScan(context.Background(), writeSaga(t, saga),
 		scanOptions{failOn: "error", format: "console"}, fakeRegistry(sarif.LevelError), &bytes.Buffer{})
 	if err == nil {
@@ -746,7 +749,7 @@ components:
 	if !strings.Contains(err.Error(), "policy verdict: fail") {
 		t.Errorf("the verdict must lead the message, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "requires a 'dir'") {
+	if !strings.Contains(err.Error(), "github publisher missing") {
 		t.Errorf("the publishing failure must survive in the message, got %v", err)
 	}
 }
@@ -849,7 +852,7 @@ func TestComponentVerdictsJudgeEachComponentByTheSamePolicy(t *testing.T) {
 			{RuleID: "CVE-1", Level: sarif.LevelError, Component: "payments", Priority: "P1"},
 			{RuleID: "CVE-2", Level: sarif.LevelNote, Component: "internal-tool", Priority: "P4"},
 		}},
-		"infrastructure": {Tool: "draugr-k8s-policies", Results: []sarif.Result{
+		"kubernetes": {Tool: "draugr-k8s-policies", Results: []sarif.Result{
 			{RuleID: "cis/5.1.1", Level: sarif.LevelWarning}, // project-scoped: no component
 		}},
 	}
@@ -1140,7 +1143,7 @@ func TestWorkingTreeRefusesARemoteRatherThanScanningSomethingElse(t *testing.T) 
 
 func TestCacheSettingsComeFromConfigUnlessTyped(t *testing.T) {
 	cfg := config.CacheSettings{
-		Dir: "/from/config", TTL: 2 * time.Hour, ReadOnly: true, RequireDigest: true,
+		Dir: "/from/config", TTL: new(2 * time.Hour), ReadOnly: new(true), RequireDigest: new(true),
 	}
 
 	// Nothing typed: the config decides.
@@ -1309,7 +1312,7 @@ func TestComponentVerdictsAttributeUnscannedTargets(t *testing.T) {
 		{Control: "images", Component: "mesh", Kind: "image", Target: "r/a:1"},
 		{Control: "images", Component: "mesh", Kind: "image", Target: "r/b:1"},
 		{Control: "images", Component: "api", Kind: "image", Target: "r/c:1"},
-		{Control: "infrastructure", Component: "", Kind: "infra", Target: "kubernetes/x"},
+		{Control: "kubernetes", Component: "", Kind: "infra", Target: "kubernetes/x"},
 	}
 
 	got, _ := componentVerdicts(norn.Policy{}, model, nil, engine.Scope{}, unscanned)
@@ -1379,17 +1382,20 @@ components:
     criticality: supporting
     images: [{image: alpine:3}]
 `
+	stderr := captureStderr(t)
 	var out bytes.Buffer
-	err := runScan(context.Background(), writeSaga(t, saga), scanOptions{},
+	err := runScan(context.Background(), writeSaga(t, saga), scanOptions{format: "json"},
 		fakeRegistry(sarif.LevelNote), &out)
 	if err != nil {
 		t.Fatalf("the run should continue: %v", err)
 	}
-	// Only the warning block, because every component is named again further down in the results
-	// the scan produced, where naming them is the point.
-	warning := gateWarning(out.String())
+	// A pipeline reads stdout as one document, so the notice goes beside it rather than into it.
+	if !json.Valid(out.Bytes()) {
+		t.Errorf("stdout is not a JSON document:\n%s", out.String())
+	}
+	warning := gateWarning(stderr())
 	if !strings.Contains(warning, "internal-tool") {
-		t.Errorf("the component out of reach was not named:\n%s", out.String())
+		t.Errorf("the component out of reach was not named:\n%s", stderr())
 	}
 	if strings.Contains(warning, "public-api") {
 		t.Errorf("a component the gate does judge was named as out of reach:\n%s", warning)
@@ -1567,5 +1573,35 @@ func TestTheWrittenSARIFNamesWhichAnalysisItIs(t *testing.T) {
 	}
 	if again := id(t, report.Data{Project: "acme-azure", Run: changed, Verdict: verdict}); again != got {
 		t.Errorf("id moved with the findings: %q then %q", got, again)
+	}
+}
+
+func TestComponentLabelsHasAnEntryForEveryComponent(t *testing.T) {
+	m := &saga.Model{Components: []saga.Component{
+		{Name: "api", Labels: map[string]string{"team": "payments"}},
+		{Name: "web"},
+	}}
+	got := componentLabels(m)
+	if len(got) != 2 || got["api"]["team"] != "payments" {
+		t.Errorf("componentLabels = %v", got)
+	}
+	if _, ok := got["web"]; !ok {
+		t.Errorf("an unlabeled component has no entry: %v", got)
+	}
+}
+
+// The files a scan leaves out of its uncommitted count are the ones on this machine: the descriptor,
+// a fragment named by path and a configuration file. A fragment fetched from another repository is
+// in no checkout the run reads.
+func TestLocalSourcesAreTheFilesOnThisMachine(t *testing.T) {
+	got := localSources([]saga.Source{
+		{Path: "draugr.saga.yaml", Root: true},
+		{Path: ".draugr/components/platform.saga-fragment.yaml"},
+		{Path: "shared.saga-fragment.yaml", URL: "https://github.com/acme/platform", Revision: "main"},
+		{Path: "draugr.config.yaml", Config: "project"},
+	})
+	want := []string{"draugr.saga.yaml", ".draugr/components/platform.saga-fragment.yaml", "draugr.config.yaml"}
+	if !slices.Equal(got, want) {
+		t.Errorf("localSources = %q, want %q", got, want)
 	}
 }

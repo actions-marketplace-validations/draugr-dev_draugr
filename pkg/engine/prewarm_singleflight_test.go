@@ -2,10 +2,11 @@ package engine
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
@@ -111,37 +112,96 @@ func TestSingleflightCollapsesIdenticalJobs(t *testing.T) {
 	}
 }
 
+// Two components on one repository that ignore different parts of it are two scans, each handed
+// its own component's ignore list. One scan shared between them reads a tree only one of them
+// declared, and reports a directory the other ignores as that component's finding.
+func TestComponentsIgnoringDifferentPartsOfOneRepositoryScanSeparately(t *testing.T) {
+	reg := NewRegistry()
+	reg.RegisterController(repoController{scanner: "mod"})
+	sc := &moduleScanner{}
+	reg.RegisterScanner(sc)
+	m := saga.Model{
+		Release: saga.Release{Version: "1"},
+		Config:  saga.Config{Controls: map[string]saga.ControllerSettings{"sast": {"enabled": true}}},
+		Components: []saga.Component{
+			{Name: "web", Repositories: []saga.Repository{{URL: "https://git/mono", Revision: "v2", Ignore: []string{"services/api/"}}}},
+			{Name: "api", Repositories: []saga.Repository{{URL: "https://git/mono", Revision: "v2", Ignore: []string{"services/web/"}}}},
+		},
+	}
+
+	// No module resolver, so each job keeps the scope its component declared.
+	res, err := New(reg).Run(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.Scans != 2 || res.Stats.Deduped != 0 {
+		t.Errorf("stats = %+v, want Scans=2 Deduped=0", res.Stats)
+	}
+	var ignored []string
+	for _, target := range sc.targets {
+		ignored = append(ignored, strings.Join(target.Ignore, ","))
+	}
+	slices.Sort(ignored)
+	if want := []string{"services/api/", "services/web/"}; !slices.Equal(ignored, want) {
+		t.Errorf("the scanner was handed ignore lists %q, want %q", ignored, want)
+	}
+}
+
 func TestSingleflightGroupRunsOnce(t *testing.T) {
+	// Callers arriving while the first is still running wait for its result and do not run the work
+	// again. The first caller's work blocks until every other caller has started, so they arrive
+	// while it is in flight on any schedule.
+	const followers = 11
 	g := &sfGroup{}
-	var calls int32
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	shared := make([]bool, 12)
-	for i := 0; i < 12; i++ {
+	var calls atomic.Int32
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	leader := make(chan bool)
+	go func() {
+		_, shared, _ := g.do("k", func() (any, error) {
+			calls.Add(1)
+			close(inFlight)
+			<-release
+			return "v", nil
+		})
+		leader <- shared
+	}()
+	<-inFlight
+
+	var started, wg sync.WaitGroup
+	var returned atomic.Int32
+	vals := make([]any, followers)
+	shared := make([]bool, followers)
+	for i := range followers {
+		started.Add(1)
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			<-start
-			_, sh, _ := g.do("k", func() (any, error) {
-				atomic.AddInt32(&calls, 1)
-				time.Sleep(10 * time.Millisecond)
-				return "v", nil
+			started.Done()
+			vals[i], shared[i], _ = g.do("k", func() (any, error) {
+				calls.Add(1)
+				return "ran again", nil
 			})
-			shared[i] = sh
-		}(i)
+			returned.Add(1)
+		}()
 	}
-	close(start)
+	started.Wait()
+	// Nothing can have returned yet, because the only value to return is still being computed.
+	if n := returned.Load(); n != 0 {
+		t.Errorf("%d callers returned while the first was still running", n)
+	}
+	close(release)
 	wg.Wait()
-	if calls != 1 {
-		t.Errorf("fn ran %d times, want 1", calls)
+
+	if <-leader {
+		t.Error("the caller that ran the work reported it as shared")
 	}
-	leaders := 0
-	for _, s := range shared {
-		if !s {
-			leaders++
+	if n := calls.Load(); n != 1 {
+		t.Errorf("the work ran %d times, want 1", n)
+	}
+	for i := range followers {
+		if !shared[i] || vals[i] != "v" {
+			t.Errorf("caller %d: shared=%v value=%v, want the first caller's result", i, shared[i], vals[i])
 		}
-	}
-	if leaders != 1 {
-		t.Errorf("exactly one caller should be the leader, got %d", leaders)
 	}
 }

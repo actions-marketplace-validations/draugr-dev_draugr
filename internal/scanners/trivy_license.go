@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/draugr-dev/draugr/internal/manifests"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/tooladapter"
@@ -35,20 +37,47 @@ const trivyLicenseConfigSchema = `{
   "properties": {
     "full": {
       "type": "boolean",
+      "default": false,
       "description": "Also read LICENSE files and source headers, not only package metadata. Finds licenses no manifest declares, and is markedly slower, it reads every file rather than the dependency list."
     },
     "deny": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]."
+      "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form."
     },
     "warn": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]."
-    }
+      "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form."
+    },` + licensePolicySourceProperties + trivyLicenseReadOnlyProperties + `
   }
 }`
+
+// licensePolicySourceProperties declares the keys the licenses control writes beside the lists,
+// for a finding to name the setting that listed its license. Read-only: the control resolves them
+// from the descriptor, and a descriptor may not write them.
+const licensePolicySourceProperties = `
+    "denyFrom": {
+      "type": "object",
+      "readOnly": true,
+      "description": "Set by the control: the settings that list each denied SPDX identifier."
+    },
+    "warnFrom": {
+      "type": "object",
+      "readOnly": true,
+      "description": "Set by the control: the settings that list each flagged SPDX identifier."
+    }`
+
+// trivyLicenseReadOnlyProperties declares the key the licenses control copies from
+// config.controls.sca.trivyFs.filePatterns, so one setting decides which requirements files Trivy
+// reads for both controls.
+const trivyLicenseReadOnlyProperties = `,
+    "filePatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "readOnly": true,
+      "description": "Set by the control from config.controls.sca.trivyFs.filePatterns: more files for an analyzer to read, each analyzer:regex."
+    }`
 
 // NewTrivyLicense returns a Scanner that reports licenses carrying an obligation, in a
 // component's repositories and in its images.
@@ -72,11 +101,18 @@ func NewTrivyLicense() plugin.Scanner {
 			plugin.TargetRepository, plugin.TargetImage,
 		},
 		ConfigSchema: json.RawMessage(trivyLicenseConfigSchema),
+		// A Go dependency's license is read from the module cache, and each of these loads a
+		// module's packages with `go`, which downloads every module it needs into that cache. Read
+		// after both, a repository's licenses come from the same cache state on every run rather
+		// than from whatever had landed by the time this job looked.
+		ReadsAfter: []string{govulncheckScanner, gosecScannerName},
+		// Every repository's, because the module cache is one for the whole run.
+		ReadsAfterRun: true,
 	}
 
-	repo := newRepoScannerWithParser(info, trivyLicenseArgs, parseTrivyLicenses)
+	repo := newRepoScannerWithParser(info, trivyLicenseRepoArgs, parseTrivyLicenses)
 	repo.cacheVersion = sharedTrivyVersion.cacheVersion
-	repo.run = retryingRunInDir("trivy", repo.run)
+	repo.runLogged = trivyFSRun(trivyFSExec)
 	repo.accounts = true
 
 	image := tooladapter.New(tooladapter.Config{
@@ -87,7 +123,7 @@ func NewTrivyLicense() plugin.Scanner {
 		TargetKinds:  []plugin.TargetKind{plugin.TargetImage},
 		ConfigSchema: info.ConfigSchema,
 		Argv:         trivyLicenseImageArgv,
-		Run:          retryingRun("trivy", execArgv),
+		Run:          trivyScanRun(),
 		Parse: func(out []byte, _ plugin.Target, cfg plugin.Config) (sarif.Report, error) {
 			// No directory: an image has no checkout to resolve a line number against, and Trivy
 			// reports an OS package's license without a file path at all.
@@ -138,13 +174,31 @@ func (s licenseScanner) CacheVersion(ctx context.Context) string {
 // is unharmed by it, and asking the question twice is what a thundering herd is made of.
 func (s licenseScanner) Prewarm(ctx context.Context) error { return sharedTrivyDB.warm(ctx) }
 
-// trivyLicenseArgs builds `trivy fs --quiet --scanners license --format json <dir>`.
+// DataState reports the vulnerability database's state (implements plugin.DataStater).
+func (s licenseScanner) DataState(ctx context.Context) []plugin.DataState {
+	return sharedTrivyData.database(ctx)
+}
+
+// trivyLicenseArgs builds `trivy fs --debug --scanners license --format json --include-dev-deps <dir>`.
 //
 // JSON rather than SARIF because Trivy's SARIF output contains no license findings at all. They
-// exist only under Results[].Licenses[] in the JSON.
+// exist only under Results[].Licenses[] in the JSON. --debug for the reason trivyFSArgs gives.
+//
+// --include-dev-deps for the reason trivyFSOptions gives it: without it Trivy drops a development
+// dependency inside the tool and reads a lockfile holding nothing else as one with no packages. With
+// it each such package arrives marked `Dev`, the mark reaches its license finding (devLicenses), and
+// config.controls.licenses.devDependencies decides whether the finding counts.
 func trivyLicenseArgs(dir string, cfg plugin.Config) []string {
-	argv := []string{"trivy", "fs", "--quiet", "--scanners", "license", "--format", "json"}
-	return offlineTrivyArgs(append(showSuppressedArgs(licenseFullArg(argv, cfg)), dir))
+	argv := []string{"trivy", "fs", "--debug", "--scanners", "license", "--format", "json", "--include-dev-deps"}
+	return trivyNetworkArgs(append(showSuppressedArgs(licenseFullArg(argv, cfg)), dir), false)
+}
+
+// trivyLicenseRepoArgs is trivyLicenseArgs with a --file-patterns for each pattern the control
+// passed, the ones sca's trivy-fs reads the same repository with, so a requirements file under
+// another name is read for its licenses as well as for its vulnerabilities.
+func trivyLicenseRepoArgs(dir string, cfg plugin.Config) []string {
+	argv := trivyLicenseArgs(dir, cfg)
+	return slices.Insert(argv, len(argv)-1, filePatternArgs(nil, cfg)...)
 }
 
 // trivyLicenseImageArgv builds `trivy image --quiet --scanners license --format json <ref>`.
@@ -158,7 +212,7 @@ func trivyLicenseImageArgv(target plugin.Target, cfg plugin.Config) ([]string, e
 		return nil, errors.New(trivyLicenseScannerName + ": image target has neither ref nor digest")
 	}
 	argv := []string{"trivy", "image", "--quiet", "--scanners", "license", "--format", "json"}
-	return offlineTrivyArgs(append(showSuppressedArgs(licenseFullArg(argv, cfg)), ref)), nil
+	return trivyNetworkArgs(append(showSuppressedArgs(licenseFullArg(argv, cfg)), ref), false), nil
 }
 
 // licenseFullArg adds --license-full when the descriptor asked for it.
@@ -175,8 +229,10 @@ func licenseFullArg(argv []string, cfg plugin.Config) []string {
 
 // Config keys carrying the Saga's license policy into the scanner.
 const (
-	denyKey = "deny"
-	warnKey = "warn"
+	denyKey     = "deny"
+	warnKey     = "warn"
+	denyFromKey = "denyFrom"
+	warnFromKey = "warnFrom"
 )
 
 // trivyLicenseDoc is the slice of Trivy's JSON this scanner reads.
@@ -187,6 +243,7 @@ type trivyLicenseDoc struct {
 		// package metadata arrives in a set of its own, class license-file, with no package name.
 		Target   string         `json:"Target"`
 		Class    string         `json:"Class"`
+		Type     string         `json:"Type"`
 		Packages []trivyPackage `json:"Packages"`
 		Licenses []trivyLicense `json:"Licenses"`
 		// Modified is what Trivy set aside under a rule of its own, reported only when it runs with
@@ -248,22 +305,33 @@ func parseTrivyLicenses(out []byte, dir string, cfg plugin.Config) (sarif.Report
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return sarif.Report{}, fmt.Errorf("decode trivy license json: %w", err)
 	}
-	deny, warn := stringList(cfg, denyKey), stringList(cfg, warnKey)
+	policy := readLicensePolicy(cfg)
 
 	report := sarif.Report{Tool: trivyLicenseScannerName, Rules: map[string]sarif.Rule{}}
 	lineOf := doc.lineFinder(dir)
+	withPackage := doc.licensePackages()
 
 	for _, res := range doc.Results {
 		if in, ok := trivyInput(dir, res.Class, res.Target, len(res.Packages)); ok {
+			// Trivy's type, so the report can fold a component's files of one format into one row
+			// whatever each is named: nuget covers a packages.lock.json and a packages.config.
+			in.Kind = res.Type
+			// Always under --offline-scan, so a dependency's license is read only where its pom is in
+			// the local Maven repository, and its own dependencies with it.
+			if reason, ok := pomUnread(res.Type, res.Packages, true); ok {
+				in.Unread = reason
+			} else if reason, ok := licenseUnread(res.Type, res.Packages); ok {
+				in.Unread = reason
+			}
 			report.Inputs = append(report.Inputs, in)
 		}
 		for _, lic := range res.Licenses {
-			level, why, ok := licenseLevel(lic, deny, warn)
+			level, why, ok := licenseLevel(lic, policy)
 			if !ok {
 				continue
 			}
-			report.Results = append(report.Results, licenseResult(lic, level, why, lineOf))
-			report.Rules[licenseRuleID(lic.Name, lic.PkgName)] = licenseRule(lic)
+			report.Results = append(report.Results, withPackage(licenseResult(lic, level, why, lineOf), lic))
+			report.Rules[licenseRuleID(licenseID(lic), lic.PkgName)] = licenseRule(lic)
 		}
 		for _, m := range res.Modified {
 			if m.Status != "ignored" || m.Type != "license" || m.Finding.Name == "" {
@@ -272,11 +340,11 @@ func parseTrivyLicenses(out []byte, dir string, cfg plugin.Config) (sarif.Report
 			// Held to the same policy as a license Trivy reported. An excluded permissive license is
 			// one this scanner would never have raised, and marking it suppressed would record an
 			// acceptance of something that was never a finding.
-			level, why, ok := licenseLevel(m.Finding, deny, warn)
+			level, why, ok := licenseLevel(m.Finding, policy)
 			if !ok {
 				continue
 			}
-			found := licenseResult(m.Finding, level, why, lineOf)
+			found := withPackage(licenseResult(m.Finding, level, why, lineOf), m.Finding)
 			found.Suppression = &sarif.Suppression{
 				Kind:          "external",
 				Origin:        sarif.OriginScanner,
@@ -290,13 +358,82 @@ func parseTrivyLicenses(out []byte, dir string, cfg plugin.Config) (sarif.Report
 	return report, nil
 }
 
+// unlicensedRemedy is the act that fills the cache Trivy reads a dependency's license from, by
+// Trivy's type for the file, for the types whose licenses come from outside the checkout.
+//
+// A lockfile that records no license, such as a Cargo.lock or a Gemfile.lock, has nothing to run,
+// and Trivy reads no installed copy for it. The node_modules a pnpm-lock.yaml or a yarn.lock takes
+// its licenses from is never in what Draugr scans: a clone holds none, and a working-tree copy
+// leaves out what git ignores. A NuGet restore and a Go module download land in the home directory, where Trivy looks.
+var unlicensedRemedy = map[string]string{
+	"nuget": "dotnet restore",  // the .nuspec files in ~/.nuget/packages
+	"gomod": "go mod download", // the module cache under $GOPATH/pkg/mod
+}
+
+// licenseUnread is why a result set Trivy read packages from had some of their licenses unchecked,
+// naming how many, or false where every package carries a license.
+//
+// Trivy lists a lockfile's packages under the license scan whether or not it found a license for
+// each, and a package with none is one whose license was not checked, though it was read. A file
+// where some entries carry a license and others do not is reported too: npm leaves the field out
+// of some package-lock.json entries, and a copyleft package among them would otherwise pass with
+// the file counted as read. The project's own entries, root and workspace, are left out of both the
+// count and the test: a workspace's package.json carries its own license beside a yarn.lock that
+// records none for its dependencies.
+func licenseUnread(typ string, pkgs []trivyPackage) (string, bool) {
+	unlicensed := 0
+	for _, p := range pkgs {
+		if p.Relationship == "root" || p.Relationship == "workspace" {
+			continue
+		}
+		if len(p.Licenses) == 0 {
+			unlicensed++
+		}
+	}
+	if unlicensed == 0 {
+		return "", false
+	}
+	// With a command, the licenses are somewhere Trivy looks once it has run. Without one, the file
+	// is all Trivy reads, and it records none for these: a Cargo.lock never does, a package-lock.json
+	// at lockfileVersion 1 does not, and npm leaves some entries without one, while the node_modules
+	// Trivy would fall back to is never scanned.
+	return manifests.LicensesNotRead(unlicensed, unlicensedRemedy[typ]), true
+}
+
+// unknownLicense is the id a license takes when the scanner could not identify it, and the value a
+// deny or warn list writes to select every such license.
+const unknownLicense = "unknown"
+
+// licenseID is the identifier a license finding is keyed on: the SPDX id Trivy reported, or
+// `unknown` where Trivy could not identify the license. The text Trivy found for an unidentified
+// one is whatever a file or a manifest said, which is not an identifier, and keyed on it a policy
+// over unknown licenses could not select them.
+func licenseID(lic trivyLicense) string {
+	if strings.EqualFold(lic.Category, unknownLicense) {
+		return unknownLicense
+	}
+	return lic.Name
+}
+
+// licenseNamed is how a finding's message names its license: the id, or for an unidentified one,
+// the text Trivy found, quoted, so nothing reads it as an SPDX id.
+func licenseNamed(lic trivyLicense) string {
+	if licenseID(lic) != unknownLicense {
+		return lic.Name
+	}
+	if lic.Name == "" {
+		return "under a license Trivy could not identify"
+	}
+	return fmt.Sprintf("under a license Trivy could not identify (found %q)", lic.Name)
+}
+
 // licenseResult builds one license finding.
 func licenseResult(lic trivyLicense, level sarif.Level, why string, lineOf func(trivyLicense) int) sarif.Result {
 	return sarif.Result{
 		Tool:     trivyLicenseScannerName,
-		RuleID:   licenseRuleID(lic.Name, lic.PkgName),
+		RuleID:   licenseRuleID(licenseID(lic), lic.PkgName),
 		Level:    level,
-		Message:  fmt.Sprintf("%s is %s. %s", licenseSubject(lic), lic.Name, why),
+		Message:  fmt.Sprintf("%s is %s. %s", licenseSubject(lic), licenseNamed(lic), why),
 		Location: sarif.Location{URI: lic.FilePath, StartLine: lineOf(lic)},
 	}
 }
@@ -317,12 +454,17 @@ func licenseSubject(lic trivyLicense) string {
 // licenseRule describes a license rule. A file-level rule, `license/<spdx>`, is shared by every
 // file carrying that license, so its description names none of them; the finding's message does.
 func licenseRule(lic trivyLicense) sarif.Rule {
-	short := fmt.Sprintf("%s is licensed %s", lic.PkgName, lic.Name)
+	id := licenseID(lic)
+	licensed := "licensed " + lic.Name
+	if id == unknownLicense {
+		licensed = "under a license Trivy could not identify"
+	}
+	short := fmt.Sprintf("%s is %s", lic.PkgName, licensed)
 	if lic.PkgName == "" {
-		short = "A file is licensed " + lic.Name
+		short = "A file is " + licensed
 	}
 	return sarif.Rule{
-		Name:             lic.Name,
+		Name:             id,
 		ShortDescription: short,
 		FullDescription:  categoryLevel[strings.ToLower(lic.Category)].why,
 		HelpURI:          licenseHelpURI(lic),
@@ -360,21 +502,209 @@ func (d trivyLicenseDoc) lineFinder(dir string) func(trivyLicense) int {
 	}
 }
 
+// licensePackages returns a function that gives a license finding the package Trivy tied it to: its
+// name, its version where the manifest holds one version of it, and the development mark where
+// every package of its name in the manifest is a development dependency.
+//
+// Trivy reports a license with its package's name and manifest, and the version and the mark only on
+// the package list it reports for the same manifest. Every copy of the name, because a license
+// carries no version: a lockfile can hold one version as a development dependency and another at
+// runtime, and a license read from either is then one the shipped code may carry. For the same
+// reason two versions of the name leave the version out, rather than naming one of them.
+//
+// The package travels in the SARIF a consumer reads. Draugr's own reports read it as a license's
+// package, never as a dependency to upgrade: no version changes a license.
+func (d trivyLicenseDoc) licensePackages() func(sarif.Result, trivyLicense) sarif.Result {
+	type key struct{ file, name string }
+	type seen struct {
+		dev      bool
+		versions []string
+	}
+	packages := map[key]*seen{}
+	for _, res := range d.Results {
+		for _, p := range res.Packages {
+			k := key{res.Target, p.Name}
+			s, ok := packages[k]
+			if !ok {
+				s = &seen{dev: true}
+				packages[k] = s
+			}
+			s.dev = s.dev && p.Dev
+			if p.Version != "" && !slices.Contains(s.versions, p.Version) {
+				s.versions = append(s.versions, p.Version)
+			}
+		}
+	}
+	return func(r sarif.Result, lic trivyLicense) sarif.Result {
+		if lic.PkgName == "" {
+			return r
+		}
+		pkg := &sarif.Package{Name: lic.PkgName}
+		if s, ok := packages[key{lic.FilePath, lic.PkgName}]; ok {
+			pkg.Dev = s.dev
+			if len(s.versions) == 1 {
+				pkg.Version = s.versions[0]
+			}
+		}
+		r.Package = pkg
+		return r
+	}
+}
+
 // licenseLevel decides how loudly to report a license, and why. The Saga's deny/warn lists name
 // SPDX ids directly and beat Trivy's category, because whether a license is acceptable depends on
 // what you do with your software. Something Trivy cannot know and the team always does.
-func licenseLevel(lic trivyLicense, deny, warn []string) (sarif.Level, string, bool) {
-	switch {
-	case slices.Contains(deny, lic.Name):
-		return sarif.LevelError, "Denied by this project's license policy (config.controls.licenses.deny).", true
-	case slices.Contains(warn, lic.Name):
-		return sarif.LevelWarning, "Flagged by this project's license policy (config.controls.licenses.warn).", true
+func licenseLevel(lic trivyLicense, policy licensePolicy) (sarif.Level, string, bool) {
+	if notALicense(lic) {
+		return "", "", false
+	}
+	// The name first, then `unknown`. Trivy files a license under its `unknown` category whenever
+	// its classifier does not know the name, which can still be a real id a policy lists, and a
+	// deny that stopped matching because Trivy could not classify the license would fail silently.
+	if level, why, ok := policy.match(lic.Name); ok {
+		return level, why, true
+	}
+	if licenseID(lic) == unknownLicense {
+		if level, why, ok := policy.match(unknownLicense); ok {
+			return level, why, true
+		}
 	}
 	meta, ok := categoryLevel[strings.ToLower(lic.Category)]
 	if !ok {
 		return "", "", false // permissive, notice, unencumbered: inventory, not a finding
 	}
 	return meta.level, meta.why, true
+}
+
+// trivyCopyrightName is the name Trivy gives a file it reads a copyright notice in. It is not an
+// SPDX identifier, and its link names a page SPDX does not have.
+const trivyCopyrightName = "Copyright"
+
+// notALicense reports whether Trivy's result names no license at all: a file it read under
+// --license-full and named `Copyright`, filed as unknown. Trivy names a file so on a © sign or a
+// field called Copyright, with no license in it, and reported it would send a reader to read terms
+// that do not exist. A package's license keeps whatever name its metadata gave, and any other name
+// Trivy could not identify is still reported, since that one may be a license.
+func notALicense(lic trivyLicense) bool {
+	return lic.PkgName == "" && lic.Name == trivyCopyrightName
+}
+
+// licensePolicy is the deny/warn policy a job carries, and the settings each listed id came from.
+type licensePolicy struct {
+	deny, warn         []string
+	denyFrom, warnFrom map[string]string
+}
+
+// readLicensePolicy reads the policy the licenses control wrote into a job's config.
+func readLicensePolicy(cfg plugin.Config) licensePolicy {
+	return licensePolicy{
+		deny: stringList(cfg, denyKey), warn: stringList(cfg, warnKey),
+		denyFrom: stringMap(cfg, denyFromKey), warnFrom: stringMap(cfg, warnFromKey),
+	}
+}
+
+// match reports the level the policy gives an SPDX id, and a reason naming the setting that listed
+// it.
+//
+// The setting rather than the policy in general, because the lists a job carries are the union of
+// the project's, the component's and the scanner block's, and a reader sent to a key that does not
+// mention the license has nowhere to go next. The rule stays policy-free: one rule id is shared by
+// every component, and the components' lists differ.
+func (p licensePolicy) match(id string) (sarif.Level, string, bool) {
+	if entry, ok := listedAs(p.deny, id); ok {
+		return sarif.LevelError, policyReason("Denied", denyKey, p.denyFrom[entry]), true
+	}
+	if entry, ok := listedAs(p.warn, id); ok {
+		return sarif.LevelWarning, policyReason("Flagged", warnKey, p.warnFrom[entry]), true
+	}
+	return "", "", false
+}
+
+// listedAs returns the entry of list that names the license id, and whether one does.
+//
+// An entry names an id when the two are the same, or when they are one GNU license at one version
+// and either is the bare identifier SPDX deprecated, such as `GPL-3.0`. Trivy names license files
+// and source headers with the bare form, which says nothing of whether the grant is for that version
+// only or that version or any later one, so it matches an entry for either: a list naming
+// `GPL-3.0-only` has to deny a file Trivy calls `GPL-3.0`, or a denied license passes. An entry
+// naming the bare form matches both suffixed forms for the same reason. `-only` and `-or-later`
+// stay apart from each other, and every other identifier matches only itself.
+func listedAs(list []string, id string) (string, bool) {
+	for _, entry := range list {
+		if entry == id || sameGNULicense(entry, id) {
+			return entry, true
+		}
+	}
+	return "", false
+}
+
+// gnuBareIDs are the GNU licenses whose bare SPDX identifier is deprecated in favor of an `-only`
+// and an `-or-later` form.
+var gnuBareIDs = map[string]bool{
+	"GPL-1.0": true, "GPL-2.0": true, "GPL-3.0": true,
+	"LGPL-2.0": true, "LGPL-2.1": true, "LGPL-3.0": true,
+	"AGPL-1.0": true, "AGPL-3.0": true,
+	"GFDL-1.1": true, "GFDL-1.2": true, "GFDL-1.3": true,
+}
+
+// gnuForm splits a GNU license identifier into its license and version, and the range of versions
+// it grants: "only", "later", or "" for the bare form. ok is false for any other identifier.
+func gnuForm(id string) (base, form string, ok bool) {
+	switch {
+	case strings.HasSuffix(id, "-only"):
+		base, form = strings.TrimSuffix(id, "-only"), "only"
+	case strings.HasSuffix(id, "-or-later"):
+		base, form = strings.TrimSuffix(id, "-or-later"), "later"
+	case strings.HasSuffix(id, "+"):
+		base, form = strings.TrimSuffix(id, "+"), "later"
+	default:
+		base = id
+	}
+	return base, form, gnuBareIDs[base]
+}
+
+// sameGNULicense reports whether a and b are one GNU license at one version, with the same range or
+// with either in the bare form, which may stand for either range.
+func sameGNULicense(a, b string) bool {
+	baseA, formA, okA := gnuForm(a)
+	baseB, formB, okB := gnuForm(b)
+	return okA && okB && baseA == baseB && (formA == formB || formA == "" || formB == "")
+}
+
+// policyReason is the sentence a policy finding ends with. A job the control did not plan carries
+// no sources, and names the project's key.
+//
+// It says whose policy it is before the settings that list the license, because a console cut to
+// the column keeps the first words: a license only a component denies is that component's
+// decision, and calling it the project's sends a reviewer to a key that does not list it.
+func policyReason(verb, key, from string) string {
+	if from == "" {
+		from = "config.controls.licenses." + key
+	}
+	return fmt.Sprintf("%s by %s license policy (%s).", verb, policyOwner(from), from)
+}
+
+// policyOwner is whose license policy the settings in from are: the project's where any of them is
+// under config.controls, the component's, by the name its key carries, as `the "api" component's`,
+// where all of them are one component's, and plain "the" where from says neither, so the sentence
+// never names an owner it cannot read.
+func policyOwner(from string) string {
+	name := ""
+	for _, where := range strings.Split(from, ", ") {
+		if strings.HasPrefix(where, "config.") {
+			return "this project's"
+		}
+	}
+	for _, where := range strings.Split(from, ", ") {
+		rest, ok := strings.CutPrefix(where, "components[")
+		quoted, _, cut := strings.Cut(rest, "]")
+		n, err := strconv.Unquote(quoted)
+		if !ok || !cut || err != nil || (name != "" && n != name) {
+			return "the"
+		}
+		name = n
+	}
+	return fmt.Sprintf("the %q component's", name)
 }
 
 // licenseRuleID names a finding as `license/<spdx>/<package>`.
@@ -425,6 +755,24 @@ func stringList(cfg plugin.Config, key string) []string {
 	return nil
 }
 
+// stringMap reads a map of strings from a job config, tolerating the map[string]any a decoded
+// copy of it holds.
+func stringMap(cfg plugin.Config, key string) map[string]string {
+	switch v := cfg[key].(type) {
+	case map[string]string:
+		return v
+	case map[string]any:
+		out := make(map[string]string, len(v))
+		for k, item := range v {
+			if s, ok := item.(string); ok {
+				out[k] = s
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // lineIndex finds the line a dependency is declared on, lazily and once per manifest.
 //
 // Trivy reports licenses against a manifest with no line number, unlike its vulnerability
@@ -438,6 +786,27 @@ type lineIndex struct {
 
 func newLineIndex(dir string) *lineIndex {
 	return &lineIndex{dir: dir, files: map[string][]string{}}
+}
+
+// lines is the manifest's lines, read once, and nil where it cannot be read.
+func (l *lineIndex) lines(relPath string) []string {
+	lines, ok := l.files[relPath]
+	if !ok {
+		lines = readLines(filepath.Join(l.dir, relPath))
+		l.files[relPath] = lines
+	}
+	return lines
+}
+
+// at is the text of the manifest's 1-based line n, and "" where there is no such line.
+func (l *lineIndex) at(relPath string, n int) string {
+	if relPath == "" || n < 1 {
+		return ""
+	}
+	if lines := l.lines(relPath); n <= len(lines) {
+		return lines[n-1]
+	}
+	return ""
 }
 
 // maxManifestBytes caps what will be read looking for a declaration. A lockfile can be large, and
@@ -464,11 +833,7 @@ func (l *lineIndex) find(relPath, pkg, version string) int {
 	if relPath == "" || pkg == "" {
 		return 0
 	}
-	lines, ok := l.files[relPath]
-	if !ok {
-		lines = readLines(filepath.Join(l.dir, relPath))
-		l.files[relPath] = lines
-	}
+	lines := l.lines(relPath)
 	var best [3]int
 	for i, line := range lines {
 		if isCommentLine(line) || !containsName(line, pkg) {
@@ -496,9 +861,11 @@ func (l *lineIndex) find(relPath, pkg, version string) int {
 }
 
 // versionFollowsName reports whether version comes right after a whole-name occurrence of name in
-// line, with only separators between them.
+// line, with only separators between them. A leading "v" counts as a separator on both sides, so Go's
+// `golang.org/x/text v0.3.0` matches the version written either way.
 func versionFollowsName(line, name, version string) bool {
 	lower, want := strings.ToLower(line), strings.ToLower(name)
+	version = strings.TrimPrefix(strings.ToLower(version), "v")
 	for from := 0; ; {
 		i := strings.Index(lower[from:], want)
 		if i < 0 {
@@ -510,7 +877,7 @@ func versionFollowsName(line, name, version string) bool {
 			continue
 		}
 		rest := strings.TrimLeft(lower[end:], "@=:~^<>!( \t\"'v")
-		if strings.HasPrefix(rest, strings.ToLower(version)) {
+		if strings.HasPrefix(rest, version) {
 			return true
 		}
 	}

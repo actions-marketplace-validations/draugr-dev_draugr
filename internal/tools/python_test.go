@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/draugr-dev/draugr/internal/standin"
 )
 
 // Every Python-packaged tool has pins built in, at the version it is pinned to.
@@ -202,9 +204,7 @@ DRAUGRPIP
 esac
 `
 	for _, name := range []string{"python3.14", "python3"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o750); err != nil { // #nosec G306 -- a stub has to run
-			t.Fatal(err)
-		}
+		standin.Write(t, filepath.Join(dir, name), []byte(script), 0o750)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -214,7 +214,7 @@ func TestInstallPythonBuildsAnEnvironmentAndLinksIt(t *testing.T) {
 	root := t.TempDir()
 
 	shim, level, err := installPython(context.Background(), root, "semgrep",
-		pythonInstallable["semgrep"], "1.177.0")
+		pythonInstallable["semgrep"], PythonVersion("semgrep"))
 	if err != nil {
 		t.Fatalf("installPython: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestInstallPythonBuildsAnEnvironmentAndLinksIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no requirements file: %v", err)
 	}
-	if !strings.Contains(string(reqs), "semgrep==1.177.0") {
+	if !strings.Contains(string(reqs), "semgrep=="+PythonVersion("semgrep")) {
 		t.Error("the requirements written are not the pinned ones")
 	}
 }
@@ -256,7 +256,7 @@ done
 exit 0`)
 
 	_, level, err := installPython(context.Background(), t.TempDir(), "semgrep",
-		pythonInstallable["semgrep"], "1.177.0")
+		pythonInstallable["semgrep"], PythonVersion("semgrep"))
 	if err != nil {
 		t.Fatalf("installPython should fall back rather than fail: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestInstallPythonReportsWhatPipSaid(t *testing.T) {
 	stubPython(t, "#!/bin/sh\necho \"no matching distribution\" >&2\nexit 1")
 
 	_, _, err := installPython(context.Background(), t.TempDir(), "semgrep",
-		pythonInstallable["semgrep"], "1.177.0")
+		pythonInstallable["semgrep"], PythonVersion("semgrep"))
 	if err == nil {
 		t.Fatal("a failed install was reported as a success")
 	}
@@ -288,9 +288,7 @@ func TestInstallPythonReportsWhatPipSaid(t *testing.T) {
 func TestFindPythonNamesAnInterpreterThatIsTooOld(t *testing.T) {
 	dir := t.TempDir()
 	script := "#!/bin/sh\ncase \"$1\" in -c) echo \"3.8\";; esac\n"
-	if err := os.WriteFile(filepath.Join(dir, "python3"), []byte(script), 0o750); err != nil { // #nosec G306 -- a stub has to run
-		t.Fatal(err)
-	}
+	standin.Write(t, filepath.Join(dir, "python3"), []byte(script), 0o750)
 	t.Setenv("PATH", dir)
 
 	_, err := findPython(context.Background(), 10)
@@ -306,24 +304,18 @@ func TestFindPythonNamesAnInterpreterThatIsTooOld(t *testing.T) {
 func TestPythonAtLeastOnSomethingThatIsNotPython(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "python3")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 3\n"), 0o750); err != nil { // #nosec G306 -- a stub has to run
-		t.Fatal(err)
-	}
+	standin.Write(t, path, []byte("#!/bin/sh\nexit 3\n"), 0o750)
 	if ok, version := pythonAtLeast(context.Background(), path, 10); ok || version != "" {
 		t.Errorf("a failing interpreter reported ok=%v version=%q", ok, version)
 	}
 
 	// And one that answers with something that is not a version.
-	if err := os.WriteFile(path, []byte("#!/bin/sh\necho banana\n"), 0o750); err != nil { // #nosec G306 -- a stub has to run
-		t.Fatal(err)
-	}
+	standin.Write(t, path, []byte("#!/bin/sh\necho banana\n"), 0o750)
 	if ok, version := pythonAtLeast(context.Background(), path, 10); ok {
 		t.Errorf("%q was accepted as a version", version)
 	}
 	// A Python 2 answers in the same shape and must still be refused.
-	if err := os.WriteFile(path, []byte("#!/bin/sh\necho 2.7\n"), 0o750); err != nil { // #nosec G306 -- a stub has to run
-		t.Fatal(err)
-	}
+	standin.Write(t, path, []byte("#!/bin/sh\necho 2.7\n"), 0o750)
 	if ok, _ := pythonAtLeast(context.Background(), path, 10); ok {
 		t.Error("Python 2.7 was accepted")
 	}
@@ -361,7 +353,7 @@ func TestInstallPythonClearsTheOldEnvironment(t *testing.T) {
 	}
 
 	if _, _, err := installPython(context.Background(), root, "semgrep",
-		pythonInstallable["semgrep"], "1.177.0"); err != nil {
+		pythonInstallable["semgrep"], PythonVersion("semgrep")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
@@ -390,9 +382,7 @@ func fakePython(t *testing.T, log string, pipSucceeds ...string) {
 	pip := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + strconv.Quote(log) + "\ncase \"$*\" in\n" +
 		cases + "  *) echo 'pip refused' >&2; exit 1 ;;\nesac\n"
 	pipPath := filepath.Join(dir, "pip-template")
-	if err := os.WriteFile(pipPath, []byte(pip), 0o700); err != nil { // #nosec G306 -- must execute
-		t.Fatal(err)
-	}
+	standin.Write(t, pipPath, []byte(pip), 0o700)
 
 	python := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
@@ -412,9 +402,7 @@ func fakePython(t *testing.T, log string, pipSucceeds ...string) {
 		names = append(names, "python3."+strconv.Itoa(minor))
 	}
 	for _, name := range names {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(python), 0o700); err != nil { // #nosec G306 -- must execute
-			t.Fatal(err)
-		}
+		standin.Write(t, filepath.Join(dir, name), []byte(python), 0o700)
 	}
 	// Ahead of the real PATH rather than instead of it. The fake is a shell script, and it needs mkdir
 	// and friends to do its job.
@@ -430,7 +418,7 @@ func TestInstallPythonToolRecordsWhatEndedUpOnPath(t *testing.T) {
 	root := t.TempDir()
 	destDir := filepath.Join(root, "bin")
 	log := filepath.Join(t.TempDir(), "calls")
-	fakePython(t, log, "--require-hashes")
+	fakePython(t, log, "--require-hashes", "check")
 
 	// An empty version asks for the pinned one, which is how `tools install semgrep` arrives here.
 	got, err := installPythonTool(t.Context(), "semgrep", "", destDir, pythonInstallable["semgrep"])
@@ -482,6 +470,35 @@ func TestInstallPythonToolDropsToUnverifiedOnFallback(t *testing.T) {
 	}
 }
 
+// The hashed install succeeding is not enough to be pinned: with --no-deps pip never asks whether
+// the set is the whole tree, and a platform whose dependencies differ from the ones the set was
+// resolved on would get a tool missing a package. `pip check` failing sends the install to the
+// fallback, which fills the gap and drops the claim.
+func TestInstallPythonToolDropsToUnverifiedWhenTheTreeIsIncomplete(t *testing.T) {
+	root := t.TempDir()
+	log := filepath.Join(t.TempDir(), "calls")
+	fakePython(t, log, "--require-hashes", "semgrep==") // every install works, `pip check` does not
+
+	got, err := installPythonTool(t.Context(), "semgrep", "", filepath.Join(root, "bin"),
+		pythonInstallable["semgrep"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verified != LevelUnverified || got.ProvenanceNote == "" {
+		t.Errorf("level = %q, note = %q, want %q with a reason, `pip check` found the tree incomplete",
+			got.Verified, got.ProvenanceNote, LevelUnverified)
+	}
+	calls, err := os.ReadFile(log) // #nosec G304 -- a path this test just created
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], "--require-hashes") || lines[1] != "check" ||
+		!strings.Contains(lines[2], "semgrep==") {
+		t.Errorf("pip calls = %q, want the hashed install, `pip check`, then the fallback", lines)
+	}
+}
+
 func TestInstallPythonToolFailsWhenPipCannotInstall(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "calls")
 	fakePython(t, log) // nothing succeeds
@@ -523,11 +540,11 @@ func TestFindPythonExplainsWhatToDo(t *testing.T) {
 			names = append(names, "python3."+strconv.Itoa(minor))
 		}
 		for _, name := range names {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil { // #nosec G306 -- must execute
-				t.Fatal(err)
-			}
+			standin.Write(t, filepath.Join(dir, name), []byte(script), 0o700)
 		}
-		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// Only this folder: findPython tries every interpreter of a name on PATH, so a real one
+		// further along would answer. The script needs no command from PATH.
+		t.Setenv("PATH", dir)
 
 		_, err := findPython(t.Context(), minPythonMinor)
 		if err == nil {
@@ -538,4 +555,129 @@ func TestFindPythonExplainsWhatToDo(t *testing.T) {
 			t.Errorf("the error should name the version found: %v", err)
 		}
 	})
+}
+
+// loaderBound writes an interpreter that reports release `with` while LD_LIBRARY_PATH is set and
+// `without` in its absence, the way an interpreter built against a shared libpython picks up
+// another release's library in a job that lacks its variable. An empty `without` crashes instead.
+func loaderBound(t *testing.T, path, with, without string) {
+	t.Helper()
+	alone := "echo " + without
+	if without == "" {
+		alone = "exit 139"
+	}
+	script := "#!/bin/sh\ncase \"$LD_LIBRARY_PATH\" in\n  '') " + alone + " ;;\n  *) echo " + with + " ;;\nesac\n"
+	standin.Write(t, path, []byte(script), 0o700)
+}
+
+// An interpreter first on PATH that runs as another release once the installing job's loader
+// variables are gone is passed over for the next one on PATH of the same name, which runs alike in
+// both. A virtual environment links to the interpreter that built it, so building with the first
+// would leave a tool that crashes in every later job.
+func TestFindPythonPassesOverAnInterpreterThatNeedsTheJobsEnvironment(t *testing.T) {
+	for _, tc := range []struct{ name, without string }{
+		{"reports another release", "3.12.3"},
+		{"crashes", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, system := t.TempDir(), t.TempDir()
+			loaderBound(t, filepath.Join(cache, "python3.12"), "3.12.16", tc.without)
+			loaderBound(t, filepath.Join(system, "python3.12"), "3.12.3", "3.12.3")
+			t.Setenv("PATH", cache+string(os.PathListSeparator)+system)
+			t.Setenv("LD_LIBRARY_PATH", filepath.Join(cache, "lib"))
+
+			got, err := findPython(t.Context(), 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(system, "python3.12"); got != want {
+				t.Errorf("findPython = %q, want %q, the interpreter that runs without the job's variables", got, want)
+			}
+		})
+	}
+}
+
+// With nothing else on PATH, the error names the interpreter and why it was refused, rather than
+// saying no Python was found while one plainly is.
+func TestFindPythonNamesTheInterpreterThatNeedsTheJobsEnvironment(t *testing.T) {
+	cache := t.TempDir()
+	loaderBound(t, filepath.Join(cache, "python3.12"), "3.12.16", "3.12.3")
+	t.Setenv("PATH", cache)
+	t.Setenv("LD_LIBRARY_PATH", filepath.Join(cache, "lib"))
+
+	_, err := findPython(t.Context(), 10)
+	if err == nil {
+		t.Fatal("expected an error with only an interpreter that needs LD_LIBRARY_PATH")
+	}
+	for _, want := range []string{filepath.Join(cache, "python3.12"), "LD_LIBRARY_PATH"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error should mention %q: %v", want, err)
+		}
+	}
+}
+
+// The same file reached through two PATH entries is probed once, and a relative entry is passed
+// over, as exec.LookPath would.
+func TestLookAllListsEachInterpreterOnce(t *testing.T) {
+	dir, link := t.TempDir(), t.TempDir()
+	loaderBound(t, filepath.Join(dir, "python3.12"), "3.12.3", "3.12.3")
+	if err := os.Symlink(filepath.Join(dir, "python3.12"), filepath.Join(link, "python3.12")); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", "."+sep+dir+sep+link+sep+filepath.Join(dir, "missing"))
+
+	got := lookAll("python3.12")
+	if len(got) != 1 || got[0] != filepath.Join(dir, "python3.12") {
+		t.Errorf("lookAll = %q, want only the file in %s", got, dir)
+	}
+}
+
+func TestReleaseAtLeast(t *testing.T) {
+	for _, tc := range []struct {
+		release string
+		ok      bool
+		version string
+	}{
+		{"3.12.16", true, "3.12"},
+		{"3.9.2", false, "3.9"},
+		{"3.10", true, "3.10"},
+		{"2.7.18", false, "2.7"},
+		{"3", false, "3"},
+		{"3.x.1", false, "3.x"},
+	} {
+		ok, version := releaseAtLeast(tc.release, 10)
+		if ok != tc.ok || version != tc.version {
+			t.Errorf("releaseAtLeast(%q) = %v, %q, want %v, %q", tc.release, ok, version, tc.ok, tc.version)
+		}
+	}
+}
+
+// A tool installed at its pinned version, unchanged since, is still not current once it fails to
+// start without the loader variables: its record matches byte for byte while every scan in a later
+// job crashes, so only running it tells, and the install has to build it again.
+func TestAPythonToolThatStartsOnlyWithTheJobsEnvironmentIsNotCurrent(t *testing.T) {
+	root := t.TempDir()
+	destDir := filepath.Join(root, "bin")
+	fakePython(t, filepath.Join(t.TempDir(), "calls"), "--require-hashes", "check")
+	if _, err := installPythonTool(t.Context(), "semgrep", "", destDir, pythonInstallable["semgrep"]); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LD_LIBRARY_PATH", filepath.Join(root, "lib"))
+	if _, ok := Current(destDir, "semgrep", ""); !ok {
+		t.Fatal("a tool that starts should be current")
+	}
+
+	entry := filepath.Join(pythonEnvDir(root, "semgrep"), "bin", "semgrep")
+	loaderBound(t, entry, "1.188.0", "")
+	if _, ok := Current(destDir, "semgrep", ""); ok {
+		t.Error("a tool that crashes without LD_LIBRARY_PATH was reported current, so it would never be reinstalled")
+	}
+}
+
+// A tool with no version probe has nothing to run, so its record stands.
+func TestStartsAloneTakesAToolWithoutAProbeOnItsRecord(t *testing.T) {
+	if !startsAlone(filepath.Join(t.TempDir(), "absent"), "no-such-tool") {
+		t.Error("a tool outside the catalog should be taken on its record")
+	}
 }

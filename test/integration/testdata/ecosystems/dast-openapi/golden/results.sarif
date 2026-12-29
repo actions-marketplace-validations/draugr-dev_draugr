@@ -5,14 +5,77 @@
       "automationDetails": {
         "id": "dast-openapi/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "hosts: controls off: headers, tls"
+              },
+              "properties": {
+                "component": "dast-openapi",
+                "controls": [
+                  "headers",
+                  "tls"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "dast-openapi",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            }
+          ]
+        }
+      ],
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "dast-openapi",
+            "fields": {
+              "controls": "[\"dast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./dast-openapi\"]",
+              "repositoryScopes": "[{\"url\":\"./dast-openapi\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "fields": {
               "endpoint": "http://127.0.0.1:18080",
               "excluded": "1 operation not scanned: delete (1)",
+              "left out": "javascript and tcp templates",
               "methods": "get, head",
               "operations": "1",
+              "runs": "fuzzing only; no template runs at the endpoint",
               "spec": "./dast-openapi/openapi.yaml"
             },
             "tool": "nuclei"
@@ -37,7 +100,9 @@
           "properties": {
             "component": "dast-openapi",
             "control": "dast",
+            "fingerprint": "<cleared>",
             "priority": "P2",
+            "scanner": "nuclei",
             "security-severity": "5",
             "tool": "nuclei"
           },

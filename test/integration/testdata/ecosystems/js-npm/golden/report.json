@@ -1,4 +1,126 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "js-npm",
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "deploy/aws.env",
+          "repository": "./js-npm"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "deploy/aws.env:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "js-npm",
+      "control": "sca",
+      "ecosystem": "npm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "b453bc49ddb8b269",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 15,
+          "path": "package-lock.json",
+          "repository": "./js-npm"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "package-lock.json:15"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "js-npm",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "383267aa7819648d",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 4,
+          "path": "src/index.js",
+          "repository": "./js-npm"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "draugr-fixture-eval"
+      ],
+      "severity": "high",
+      "title": "Fix “eval runs its argument as code”",
+      "where": [
+        "src/index.js:4"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "js-npm",
+      "control": "sca",
+      "ecosystem": "npm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.9.0"
+      ],
+      "from": "1.8.3",
+      "id": "e5adb11b801d7695",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "vendored",
+          "path": "static/jquery-1.8.3.min.js",
+          "repository": "./js-npm"
+        }
+      ],
+      "package": "jquery",
+      "priority": "P2",
+      "ruleIds": [
+        "CVE-2012-6708"
+      ],
+      "severity": "medium",
+      "target": "1.9.0",
+      "title": "Upgrade jquery 1.8.3",
+      "versioning": "npm",
+      "where": [
+        "static/jquery-1.8.3.min.js vendored"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "js-npm": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -74,6 +196,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -91,6 +218,20 @@
     {
       "revision": "<cleared>",
       "url": "./js-npm"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    },
+    {
+      "data": "advisory database",
+      "downloaded": "<cleared>",
+      "tool": "retire"
     }
   ],
   "scanners": [
@@ -126,7 +267,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 5,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 5
   },
+  "targets": [
+    {
+      "components": [
+        "js-npm"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./js-npm"
+    }
+  ],
   "verdict": "fail"
 }

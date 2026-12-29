@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "jvm-maven",
+      "control": "sca",
+      "ecosystem": "pom",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "2.15.0"
+      ],
+      "from": "2.14.1",
+      "id": "74d24ac5d5178575",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 8,
+          "path": "pom.xml",
+          "repository": "./jvm-maven"
+        }
+      ],
+      "package": "org.apache.logging.log4j:log4j-core",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44228"
+      ],
+      "severity": "high",
+      "target": "2.15.0",
+      "title": "Upgrade org.apache.logging.log4j:log4j-core 2.14.1",
+      "versioning": "maven",
+      "where": [
+        "pom.xml:8"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "jvm-maven": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -16,9 +54,17 @@
     {
       "component": "jvm-maven",
       "control": "sca",
-      "read": 1,
+      "read": 0,
       "scanners": [
         "trivy-fs"
+      ],
+      "unread": [
+        {
+          "partly": true,
+          "path": "pom.xml",
+          "reason": "transitive dependencies not resolved, run mvn dependency:resolve",
+          "repository": "./jvm-maven"
+        }
       ]
     }
   ],
@@ -34,6 +80,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -53,6 +104,15 @@
       "url": "./jvm-maven"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "trivy-fs",
@@ -70,7 +130,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "jvm-maven"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./jvm-maven"
+    }
+  ],
   "verdict": "fail"
 }

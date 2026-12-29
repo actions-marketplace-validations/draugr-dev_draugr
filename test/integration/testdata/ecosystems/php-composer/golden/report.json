@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "php-composer",
+      "control": "sca",
+      "ecosystem": "composer",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "7.4.3"
+      ],
+      "from": "7.4.0",
+      "id": "4ad7ad78432658ac",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 9,
+          "path": "composer.lock",
+          "repository": "./php-composer"
+        }
+      ],
+      "package": "guzzlehttp/guzzle",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2022-29248"
+      ],
+      "severity": "high",
+      "target": "7.4.3",
+      "title": "Upgrade guzzlehttp/guzzle 7.4.0",
+      "versioning": "packagist",
+      "where": [
+        "composer.lock:9"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "php-composer": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -34,6 +72,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -53,6 +96,15 @@
       "url": "./php-composer"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "trivy-fs",
@@ -70,7 +122,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "php-composer"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./php-composer"
+    }
+  ],
   "verdict": "fail"
 }

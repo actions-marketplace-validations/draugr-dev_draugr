@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -42,6 +43,7 @@ var openStrings = map[string]string{
 	"$defs.control_licenses.properties.trivyLicense.properties.deny.items":                                               "a license identifier, SPDX or as a scanner reports it",
 	"$defs.control_licenses.properties.trivyLicense.properties.warn.items":                                               "a license identifier, SPDX or as a scanner reports it",
 	"$defs.control_sast.properties.gosec.properties.tags.items":                                                          "a Go build tag the project defines",
+	"$defs.control_dast.properties.nuclei.properties.templates.items":                                                    "a path to a Nuclei template file or directory the organization writes",
 	"$defs.control_provenance.properties.signers.items.properties.name":                                                  "the name somebody gave one of their signers",
 	"$defs.fragmentControls.properties.provenance.properties.signers.items.properties.name":                              "the name somebody gave one of their signers",
 	"$defs.control_provenance.properties.signers.items.properties.images.items":                                          "an image reference, with * matching a run of characters",
@@ -63,69 +65,89 @@ var openStrings = map[string]string{
 	"$defs.control_provenance.properties.signers.items.properties.github.properties.ref":                                 "a git ref",
 	"$defs.fragmentControls.properties.provenance.properties.signers.items.properties.github.properties.ref":             "a git ref",
 	// Identities and names. The organization's vocabulary, not ours.
-	"$defs.component.properties.name":                        "the component's own name",
-	"$defs.host.properties.name":                             "the endpoint's own name",
-	"$defs.release.properties.version":                       "the project's version string, in whatever scheme it uses",
-	"$defs.infrastructure.properties.ref":                    "a cluster name, chosen by whoever runs it",
-	"$defs.vexConfig.properties.author":                      "who is asserting, free text",
-	"$defs.vexConfig.properties.product":                     "the product identifier a consumer will match on",
-	"$defs.excludeRule.properties.reason":                    "why somebody excused a finding, in their words",
-	"$defs.excludeRule.properties.acceptedBy":                "who accepted it: an address or a name",
-	"$defs.component.properties.labels.additionalProperties": "the organization's own label values",
+	"$defs.component.properties.name":                                "the component's own name",
+	"$defs.host.properties.name":                                     "the endpoint's own name",
+	"$defs.release.properties.version":                               "the project's version string, in whatever scheme it uses",
+	"$defs.cluster.properties.context":                               "a kubeconfig context name",
+	"$defs.cluster.properties.benchmark":                             "kube-bench's own benchmark names",
+	"$defs.cluster.properties.version":                               "a Kubernetes version",
+	"$defs.clusterRef.properties.cluster":                            "a cluster name, chosen by whoever writes the descriptor",
+	"$defs.account.properties.project":                               "a Google Cloud project ID, which the project's owner chose",
+	"$defs.accountRef.properties.account":                            "an account name, chosen by whoever writes the descriptor",
+	"$defs.vexConfig.properties.author":                              "who is asserting, free text",
+	"$defs.vexConfig.properties.product":                             "the product identifier a consumer will match on",
+	"$defs.excludeRule.properties.reason":                            "why somebody excused a finding, in their words",
+	"$defs.component.properties.labels.additionalProperties":         "the organization's own label values",
+	"$defs.fragmentComponent.properties.name":                        "the component's own name",
+	"$defs.fragmentComponent.properties.labels.additionalProperties": "the organization's own label values",
 
 	// Locations. Paths, URLs and refs cannot be enumerated.
-	"$defs.repository.properties.url":                  "a git URL or a local path",
-	"$defs.repository.properties.revision":             "a branch, tag or commit",
-	"$defs.repository.properties.paths.items":          "a path within the repository",
-	"$defs.repository.properties.ignore.items":         "a path within the repository",
-	"$defs.fragmentRef.properties.path":                "a path to a fragment",
-	"$defs.fragmentRef.properties.url":                 "a repository holding fragments",
-	"$defs.fragmentRef.properties.revision":            "a branch, tag or commit",
-	"$defs.hostSpec.properties.path":                   "a path to an OpenAPI document",
-	"$defs.host.properties.url":                        "the endpoint's address",
-	"$defs.image.properties.image":                     "an image reference",
-	"$defs.vexSource.properties.path":                  "a path to a VEX document",
-	"$defs.vexSource.properties.url":                   "a URL to a VEX document",
-	"$defs.vexRepository.properties.url":               "a repository holding VEX documents",
-	"$defs.vexRepository.properties.path":              "a path within it",
-	"$defs.vexRepository.properties.ref":               "a branch, tag or commit",
-	"$defs.reference.properties.link":                  "a link to a document",
-	"$defs.excludeRule.properties.paths.items":         "a path the rule applies to",
-	"$defs.infrastructure.properties.namespaces.items": "a namespace name",
-	"$defs.publisherConfig.properties.dir":             "a directory to write into",
-	"$defs.publisherConfig.properties.url":             "a forge's base URL",
-	"$defs.publisherConfig.properties.org":             "an organization on that forge",
-	"$defs.publisherConfig.properties.project":         "a project on that forge",
-	"$defs.publisherConfig.properties.repo":            "a repository on that forge",
-	"$defs.publisherConfig.properties.ref":             "a branch, tag or commit",
-	"$defs.publisherConfig.properties.commit":          "a commit to attach a comment to",
-	"$defs.publisherConfig.properties.marker":          "the marker identifying our own comment",
-	"$defs.reportConfig.properties.filename":           "what to call the file",
-	"$defs.control_provenance.properties.trustRoot":    "a path to a Sigstore trusted-root file",
-	"$defs.image.properties.signedBy":                  "the name somebody gave one of their signers",
-	"$defs.reportConfig.properties.template":           "an inline Go template",
-	"$defs.reportConfig.properties.templateFile":       "a path to one",
+	"$defs.repository.properties.url":                              "a git URL or a local path",
+	"$defs.repository.properties.revision":                         "a branch, tag or commit",
+	"$defs.repository.properties.paths.items":                      "a path within the repository",
+	"$defs.repository.properties.ignore.items":                     "a path within the repository",
+	"$defs.fragmentRef.properties.path":                            "a path to a fragment",
+	"$defs.fragmentRef.properties.url":                             "a repository holding fragments",
+	"$defs.fragmentRef.properties.revision":                        "a branch, tag or commit",
+	"$defs.hostSpec.properties.path":                               "a path to an OpenAPI document",
+	"$defs.host.properties.url":                                    "the endpoint's address",
+	"$defs.image.properties.image":                                 "an image reference",
+	"$defs.vexSource.properties.path":                              "a path to a VEX document",
+	"$defs.import.properties.file":                                 "a path to the SARIF file another tool wrote",
+	"$defs.fragmentImport.properties.file":                         "a path to the SARIF file another tool wrote",
+	"$defs.import.properties.project":                              "a SonarQube project key, which the server names",
+	"$defs.fragmentImport.properties.project":                      "a SonarQube project key, which the server names",
+	"$defs.importSeverity.properties.property":                     "a property name another tool chose",
+	"$defs.vexSource.properties.url":                               "a URL to a VEX document",
+	"$defs.vexRepository.properties.url":                           "a repository holding VEX documents",
+	"$defs.vexRepository.properties.path":                          "a path within it",
+	"$defs.vexRepository.properties.ref":                           "a branch, tag or commit",
+	"$defs.reference.properties.link":                              "a link to a document",
+	"$defs.excludeRule.properties.paths.items":                     "a path the rule applies to",
+	"$defs.clusterRef.properties.namespaces.items":                 "a namespace name",
+	"$defs.accountRef.properties.regions.items":                    "a provider's region name",
+	"$defs.publisherConfig.properties.dir":                         "a directory to write into",
+	"$defs.publisherConfig.properties.url":                         "a forge's base URL",
+	"$defs.publisherConfig.properties.org":                         "an organization on that forge",
+	"$defs.publisherConfig.properties.project":                     "a project on that forge",
+	"$defs.publisherConfig.properties.repo":                        "a repository on that forge",
+	"$defs.publisherConfig.properties.ref":                         "a branch, tag or commit",
+	"$defs.publisherConfig.properties.commit":                      "a commit to attach a comment to",
+	"$defs.publisherConfig.properties.marker":                      "the marker identifying our own comment",
+	"$defs.publisherConfig.properties.label":                       "a label on the forge",
+	"$defs.publisherConfig.properties.branches.items":              "a branch name or glob",
+	"$defs.publisherSelect.properties.components.items":            "a component name",
+	"$defs.publisherSelect.properties.labels.additionalProperties": "a component label's value",
+	"$defs.issueItem.properties.labels.items":                      "a label on the forge",
+	"$defs.issueItem.properties.assignees.items":                   "a forge login",
+	"$defs.issueItem.properties.milestone":                         "a milestone's title",
+	"$defs.issueItem.properties.type":                              "an issue type the organization defines",
+	"$defs.issueItem.properties.tags.items":                        "a tag in the organization",
+	"$defs.issueItem.properties.assignedTo":                        "an identity in the organization",
+	"$defs.issueItem.properties.areaPath":                          "an area path the project defines",
+	"$defs.issueItem.properties.iterationPath":                     "an iteration path the project defines",
+	"$defs.issueItem.properties.fields.additionalProperties":       "a value for a field the process defines",
+	"$defs.reportConfig.properties.filename":                       "what to call the file",
+	"$defs.control_provenance.properties.trustRoot":                "a path to a Sigstore trusted-root file",
+	"$defs.image.properties.signedBy":                              "the name somebody gave one of their signers",
+	"$defs.reportConfig.properties.template":                       "an inline Go template",
+	"$defs.reportConfig.properties.templateFile":                   "a path to one",
 
 	// Another tool's vocabulary. Enumerating it here would freeze a list that tool owns and that
 	// changes on its release schedule, not ours, and the schema would then reject a value the
 	// tool accepts.
-	"$defs.control_sast.properties.semgrep.properties.config":                      "a Semgrep registry ref or a path",
-	"$defs.control_secrets.properties.gitleaks.properties.config":                  "a path to a gitleaks ruleset",
-	"$defs.control_infrastructure.properties.kubeBench.properties.benchmark":       "kube-bench's own benchmark names",
-	"$defs.control_infrastructure.properties.kubeBench.properties.targets":         "kube-bench's own target names",
-	"$defs.control_infrastructure.properties.kubeBench.properties.version":         "a Kubernetes version",
-	"$defs.control_infrastructure.properties.kubeBench.properties.context":         "a kubeconfig context name",
-	"$defs.control_infrastructure.properties.kubeBench.properties.configDir":       "a path inside the image",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.benchmark":    "kube-bench's own benchmark names",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.targets":      "kube-bench's own target names",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.context":      "a kubeconfig context name",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.image":        "an image reference",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.namespace":    "a namespace name",
-	"$defs.control_infrastructure.properties.kubeBenchJob.properties.nodeSelector": "a node label selector",
-	"$defs.control_licenses.properties.mendLicenses.properties.project":            "a project name in Mend",
-	"$defs.control_licenses.properties.mendLicenses.properties.productToken":       "a token identifying a Mend product",
-	"$defs.control_sca.properties.mendSca.properties.project":                      "a project name in Mend",
-	"$defs.control_sca.properties.mendSca.properties.productToken":                 "a token identifying a Mend product",
+	"$defs.control_sast.properties.semgrep.properties.config":                  "a Semgrep registry ref or a path",
+	"$defs.control_secrets.properties.gitleaks.properties.config":              "a path to a gitleaks ruleset",
+	"$defs.control_kubernetes.properties.kubeBench.properties.targets":         "kube-bench's own target names",
+	"$defs.control_kubernetes.properties.kubeBench.properties.configDir":       "a path inside the image",
+	"$defs.control_kubernetes.properties.kubeBenchJob.properties.targets":      "kube-bench's own target names",
+	"$defs.control_kubernetes.properties.kubeBenchJob.properties.image":        "an image reference",
+	"$defs.control_kubernetes.properties.kubeBenchJob.properties.namespace":    "a namespace name",
+	"$defs.control_kubernetes.properties.kubeBenchJob.properties.nodeSelector": "a node label selector",
+	"$defs.control_licenses.properties.mendLicenses.properties.project":        "a project name in Mend",
+	"$defs.control_licenses.properties.mendLicenses.properties.productToken":   "a token identifying a Mend product",
+	"$defs.control_sca.properties.mendSca.properties.project":                  "a project name in Mend",
+	"$defs.control_sca.properties.mendSca.properties.productToken":             "a token identifying a Mend product",
 
 	// A keyword or a path. The keywords are in `examples`, which offers them without rejecting
 	// the path, and an enum here would reject every real file.
@@ -136,6 +158,8 @@ var openStrings = map[string]string{
 	// is the author's choice.
 	"$defs.hostAuth.properties.tokenEnv":        "the environment variable holding the credential",
 	"$defs.publisherConfig.properties.tokenEnv": "the environment variable holding the credential",
+	"$defs.import.properties.tokenEnv":          "the environment variable holding the credential",
+	"$defs.fragmentImport.properties.tokenEnv":  "the environment variable holding the credential",
 	"$defs.hostAuth.properties.header":          "a header name",
 
 	// The author's own taxonomy rather than ours: a reference is whatever document they keep.
@@ -169,6 +193,47 @@ func isObject(n map[string]any) bool {
 	}
 	_, has := n["properties"]
 	return has
+}
+
+// narrows reports whether the node n at path is inside an `if`, `then`, `else` or `not`, or is a
+// branch of an `anyOf`, `oneOf` or `allOf` that declares no type of its own.
+//
+// Those subschemas apply beside the object they sit in and constrain keys it already declares, so
+// the object's own `additionalProperties: false` still closes it. Closing one of them as well would
+// refuse every key it does not repeat. A branch with a type is a shape of its own rather than a
+// constraint on its parent's, and is held to the rule.
+func narrows(path string, n map[string]any) bool {
+	segs := strings.Split(path, ".")
+	for _, seg := range segs {
+		switch seg {
+		case "if", "then", "else", "not":
+			return true
+		}
+	}
+	_, typed := n["type"]
+	return !typed && combinatorBranch.MatchString(segs[len(segs)-1])
+}
+
+// combinatorBranch matches the path segment walkSchema names a branch of an anyOf, oneOf or allOf.
+var combinatorBranch = regexp.MustCompile(`^(anyOf|oneOf|allOf)\[\d+\]$`)
+
+// isString reports whether a node accepts a string, alone or beside a number.
+//
+// A free-form field YAML may read as a number, a version or a name, is `["string", "number"]`,
+// because draugr keeps the text either way. It is as open as a plain string, so it is held to the
+// same rule.
+func isString(n map[string]any) bool {
+	switch t := n["type"].(type) {
+	case string:
+		return t == "string"
+	case []any:
+		for _, v := range t {
+			if v == "string" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // closed reports whether a node enumerates its values, in any of the spellings this schema uses.
@@ -259,7 +324,7 @@ func loadSchema(t *testing.T) map[string]any {
 func TestEveryStringIsClosedOrSaysWhyNot(t *testing.T) {
 	var loose []string
 	walkSchema(loadSchema(t), "", func(path string, n map[string]any) {
-		if n["type"] != "string" || closed(n) {
+		if !isString(n) || closed(n) {
 			return
 		}
 		if _, ok := n["$ref"]; ok {
@@ -288,7 +353,7 @@ func TestEveryStringIsClosedOrSaysWhyNot(t *testing.T) {
 func TestEveryObjectIsClosedOrSaysWhyNot(t *testing.T) {
 	var open []string
 	walkSchema(loadSchema(t), "", func(path string, n map[string]any) {
-		if !isObject(n) {
+		if !isObject(n) || narrows(path, n) {
 			return
 		}
 		switch ap := n["additionalProperties"].(type) {
@@ -322,7 +387,7 @@ func TestNothingIsExcusedThatIsNoLongerThere(t *testing.T) {
 	seenString := map[string]bool{}
 	seenObject := map[string]bool{}
 	walkSchema(loadSchema(t), "", func(path string, n map[string]any) {
-		if n["type"] == "string" {
+		if isString(n) {
 			seenString[path] = true
 		}
 		if isObject(n) {
@@ -357,7 +422,7 @@ func TestTheFragmentSchemaIsHeldToTheSameRule(t *testing.T) {
 	}
 	var loose []string
 	walkSchema(doc, "", func(path string, n map[string]any) {
-		if n["type"] != "string" || closed(n) {
+		if !isString(n) || closed(n) {
 			return
 		}
 		if _, ok := n["$ref"]; ok {
@@ -383,7 +448,7 @@ func TestTheFragmentSchemaIsHeldToTheSameRule(t *testing.T) {
 // again, which is the thing the rest of this file exists to prevent.
 func TestApplyRefusesASchemaItCannotFillIn(t *testing.T) {
 	for _, def := range []string{
-		"$defs", "controllers", "config", "reportConfig", "reachabilityConfig", "infrastructure",
+		"$defs", "controllers", "config", "reportConfig", "reachabilityConfig",
 	} {
 		t.Run(def, func(t *testing.T) {
 			doc := loadSchema(t)

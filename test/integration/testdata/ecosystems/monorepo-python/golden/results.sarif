@@ -5,6 +5,42 @@
       "automationDetails": {
         "id": "monorepo-python/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "unread-files"
+              },
+              "level": "warning",
+              "locations": [
+                {
+                  "physicalLocation": {
+                    "artifactLocation": {
+                      "uri": "services/legacy/setup.py",
+                      "uriBaseId": "%SRCROOT%"
+                    }
+                  },
+                  "properties": {
+                    "repository": "./monorepo-python"
+                  }
+                }
+              ],
+              "message": {
+                "text": "services/legacy/setup.py: no packages read"
+              },
+              "properties": {
+                "component": "legacy",
+                "controls": [
+                  "sca"
+                ],
+                "kind": "unread-files"
+              }
+            }
+          ]
+        }
+      ],
       "originalUriBaseIds": {
         "%SRCROOT%": {
           "description": {
@@ -14,6 +50,50 @@
       },
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sast\",\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-python\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-python\",\"paths\":[\"services/api\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "legacy",
+            "fields": {
+              "controls": "[\"sast\",\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-python\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-python\",\"paths\":[\"services/legacy\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "tools",
+            "fields": {
+              "controls": "[\"sast\",\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-python\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-python\",\"paths\":[\"services/tools\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "fields": {
               "repository": "./monorepo-python",
@@ -57,8 +137,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "poetry",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -66,6 +148,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-python",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"
@@ -94,8 +177,10 @@
           "properties": {
             "component": "legacy",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-python",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-os-popen"
@@ -124,8 +209,10 @@
           "properties": {
             "component": "tools",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -133,6 +220,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-python",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

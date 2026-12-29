@@ -1,4 +1,77 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "by-advisory",
+      "control": "sca",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "5.4"
+      ],
+      "from": "5.3.1",
+      "id": "c06e6ac8c1213ea9",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 1,
+          "path": "by-advisory/requirements.txt",
+          "repository": "./options-grype-fs"
+        }
+      ],
+      "package": "pyyaml",
+      "priority": "P1",
+      "ruleIds": [
+        "GHSA-8q59-q68h-6hv4-pyyaml"
+      ],
+      "severity": "critical",
+      "target": "5.4",
+      "title": "Upgrade pyyaml 5.3.1",
+      "versioning": "pypi",
+      "where": [
+        "by-advisory/requirements.txt:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "default",
+      "control": "sca",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "5.4"
+      ],
+      "from": "5.3.1",
+      "id": "d4fc615d29ad3309",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 1,
+          "path": "default/requirements.txt",
+          "repository": "./options-grype-fs"
+        }
+      ],
+      "package": "pyyaml",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-14343-pyyaml"
+      ],
+      "severity": "critical",
+      "target": "5.4",
+      "title": "Upgrade pyyaml 5.3.1",
+      "versioning": "pypi",
+      "where": [
+        "default/requirements.txt:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "by-advisory": {},
+    "default": {},
+    "grype-yaml": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -50,6 +123,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -69,6 +147,15 @@
       "url": "./options-grype-fs"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "grype",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "grype-fs",
@@ -86,6 +173,7 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 3,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 3
   },
   "suppressed": {
@@ -95,5 +183,17 @@
     "p4": 0,
     "total": 1
   },
+  "targets": [
+    {
+      "components": [
+        "by-advisory",
+        "default",
+        "grype-yaml"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./options-grype-fs"
+    }
+  ],
   "verdict": "fail"
 }

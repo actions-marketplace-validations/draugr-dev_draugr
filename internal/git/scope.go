@@ -97,16 +97,63 @@ func (s Scope) Contains(rel string) bool {
 	return !matchesAny(s.Ignore, rel, false)
 }
 
+// Whole reports whether a checkout under this scope holds every file beneath dir, a
+// repository-relative directory, "." for the root: Paths selects dir or a directory above it, and
+// no Ignore pattern could remove anything inside it.
+//
+// A reader that judges a directory by every file in it, rather than by one file, asks this first.
+// A file the scope left out is absent from the checkout, and its absence reads exactly like a
+// directory that never had it. So where an Ignore pattern could reach inside dir, whether or not it
+// removed anything, the answer is false. A pattern's fixed text before its first wildcard says where
+// it can match, because every pattern is matched against the whole repository-relative path.
+func (s Scope) Whole(dir string) bool {
+	dir = strings.Trim(path.Clean(filepath.ToSlash(dir)), "/")
+	if dir == "." {
+		dir = ""
+	}
+	if dir == ".." || strings.HasPrefix(dir, "../") {
+		return false
+	}
+	if keep := selected(s.Paths); keep != nil {
+		// A scoped checkout keeps only the root files an entry names, so it never holds the root whole.
+		if dir == "" || !slices.ContainsFunc(keep, func(k string) bool {
+			return dir == k || strings.HasPrefix(dir, k+"/")
+		}) {
+			return false
+		}
+	}
+	for _, p := range s.Ignore {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		fixed := p
+		if i := strings.IndexAny(p, `*?[\`); i >= 0 {
+			fixed = p[:i]
+		}
+		if dir == "" || strings.HasPrefix(dir+"/", fixed) || strings.HasPrefix(fixed, dir+"/") {
+			return false
+		}
+	}
+	return true
+}
+
 // rootConfig is the scanners' own configuration: the root files every scoped checkout keeps,
 // whatever Paths names.
 //
 // Each tool reads its file from the root of the tree it is handed. They configure how a component
 // is scanned rather than being part of one, so dropping them from a scoped checkout would bring
-// back findings the repository already suppressed.
+// back findings the repository already suppressed. Grype reads `.grype/config.yaml` where it finds
+// no `.grype.yaml`.
 var rootConfig = []string{
-	".gitleaks.toml", ".gitleaksignore", ".grype.yaml", ".semgrepignore",
+	".gitleaks.toml", ".gitleaksignore", ".grype.yaml", ".grype/config.yaml", ".semgrepignore",
 	".trivyignore", ".trivyignore.yaml", "trivy.yaml",
 }
+
+// RootConfig names the scanners' own configuration files, as paths from the root of a checkout:
+// the files each tool reads from the root of the tree it is handed, which every scoped checkout
+// keeps. Each can set findings aside or change what a scanner finds.
+func RootConfig() []string { return slices.Clone(rootConfig) }
 
 // selected normalizes Paths into the repository-relative entries a scoped checkout keeps. Nil
 // means the whole repository: no entries, or an entry naming the root.
@@ -242,6 +289,9 @@ func prune(dir string, scope Scope, enforcePaths bool) error {
 func withinPaths(rel string, keep []string, isDir bool) bool {
 	if !isDir && slices.Contains(rootConfig, rel) {
 		return true
+	}
+	if isDir && slices.ContainsFunc(rootConfig, func(c string) bool { return strings.HasPrefix(c, rel+"/") }) {
+		return true // the directory holding a configuration file, .grype
 	}
 	for _, k := range keep {
 		if rel == k || strings.HasPrefix(rel, k+"/") {

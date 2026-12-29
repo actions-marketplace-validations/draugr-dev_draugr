@@ -47,6 +47,59 @@ func TestOfflineFromFlag(t *testing.T) {
 	}
 }
 
+// The configuration answers only when the flag and the environment are silent, and a refusal on
+// its account names the file rather than a flag nobody typed.
+func TestOfflineFromConfiguration(t *testing.T) {
+	t.Setenv(EnvVar, "")
+	t.Cleanup(func() { Decide(nil, "") })
+	const by = "~/.draugr/config.yaml"
+	yes, no := true, false
+
+	Decide(nil, by)
+	if !Offline() {
+		t.Fatal("offline: true in the configuration did not take effect")
+	}
+	if got, want := Because(), by+" sets offline: true"; got != want {
+		t.Errorf("Because() = %q, want %q", got, want)
+	}
+	if got := Refuse("tools install", "").Error(); got != "tools install needs the network; "+by+" sets offline: true" {
+		t.Errorf("refusal = %q", got)
+	}
+
+	// The environment outranks the file, in both directions.
+	t.Setenv(EnvVar, "0")
+	if Offline() {
+		t.Error("DRAUGR_OFFLINE=0 did not outrank the configuration")
+	}
+	t.Setenv(EnvVar, "1")
+	if !Offline() {
+		t.Error("DRAUGR_OFFLINE=1 is not offline")
+	}
+	if got := Because(); got != "--offline or "+EnvVar+" is set" {
+		t.Errorf("Because() = %q, want the variable named, which is what is in force", got)
+	}
+
+	// The flag as typed outranks both, in both directions.
+	Decide(&no, by)
+	if Offline() {
+		t.Error("--offline=false did not outrank DRAUGR_OFFLINE=1 and the configuration")
+	}
+	t.Setenv(EnvVar, "")
+	Decide(&yes, "")
+	if !Offline() {
+		t.Error("--offline did not take effect")
+	}
+	if got := Because(); got != "--offline or "+EnvVar+" is set" {
+		t.Errorf("Because() = %q, want the flag named", got)
+	}
+
+	// A later Decide replaces what an earlier one recorded.
+	Decide(nil, "")
+	if Offline() {
+		t.Error("offline outlived the Decide that cleared it")
+	}
+}
+
 func TestSkipUpdateCheck(t *testing.T) {
 	t.Cleanup(func() { SetOffline(false) })
 	t.Setenv(EnvVar, "")
@@ -73,11 +126,15 @@ func TestSkipUpdateCheck(t *testing.T) {
 }
 
 func TestRefuse(t *testing.T) {
-	err := Refuse("draugr tools install", "https://example.test/tool.tar.gz")
+	err := Refuse("tools install", "https://example.test/tool.tar.gz")
 	msg := err.Error()
+	// The CLI prints "draugr: " before every error, so the message starts with the command alone.
+	if want := "tools install needs the network; --offline or " + EnvVar + " is set"; !strings.HasPrefix(msg, want) {
+		t.Errorf("message = %q, want it to start %q", msg, want)
+	}
 	// The message has to name what would have been fetched. "Offline" alone leaves the reader
 	// to work out which of several network calls they just prevented.
-	for _, want := range []string{"draugr tools install", EnvVar, "https://example.test/tool.tar.gz"} {
+	for _, want := range []string{"tools install", EnvVar, "https://example.test/tool.tar.gz"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message does not mention %q: %s", want, msg)
 		}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 
@@ -76,6 +75,9 @@ func (s mendLicensesScanner) Scan(ctx context.Context, target plugin.Target, cfg
 	if !ok {
 		return sarif.Report{}, fmt.Errorf("%s scans repositories, not a %s", mendLicensesScannerName, target.Kind())
 	}
+	if err := mendOfflineRefusal(s.env); err != nil {
+		return sarif.Report{}, err
+	}
 	settings, err := mendSettings(cfg, s.env)
 	if err != nil {
 		return sarif.Report{}, err
@@ -125,8 +127,14 @@ func (s mendLicensesScanner) Scan(ctx context.Context, target plugin.Target, cfg
 }
 
 // mendLicenseReport turns an inventory into license findings.
+//
+// Only what the policy names. Trivy also carries a category, so it can flag a copyleft license a
+// project never listed; Mend supplies none, so this scanner reports exactly the licenses a
+// descriptor asked about and nothing else. That is a real difference between the two scanners on
+// one control, and the colocated doc says so, a project running only this one and expecting
+// category-based flagging would get silence.
 func mendLicenseReport(ctx context.Context, libs []mendapi.InventoryLibrary, cfg plugin.Config) sarif.Report {
-	deny, warn := stringList(cfg, denyKey), stringList(cfg, warnKey)
+	policy := readLicensePolicy(cfg)
 	var rep sarif.Report
 	unmapped := map[string]bool{}
 
@@ -134,10 +142,10 @@ func mendLicenseReport(ctx context.Context, libs []mendapi.InventoryLibrary, cfg
 		pkg := mendPackageName(lib)
 		for _, lic := range lib.Licenses {
 			id, isSPDX := mendLicenseID(lic)
-			if !isSPDX && id != "" {
+			if !isSPDX && id != unknownLicense {
 				unmapped[id] = true
 			}
-			level, why, matched := mendLicenseLevel(id, deny, warn)
+			level, why, matched := policy.match(id)
 			if !matched {
 				continue
 			}
@@ -154,23 +162,6 @@ func mendLicenseReport(ctx context.Context, libs []mendapi.InventoryLibrary, cfg
 	return rep
 }
 
-// mendLicenseLevel decides how loudly to report a license.
-//
-// Only what the policy names. Trivy also carries a category, so it can flag a copyleft license a
-// project never listed; Mend supplies none, so this scanner reports exactly the licenses a
-// descriptor asked about and nothing else. That is a real difference between the two scanners on
-// one control, and the colocated doc says so, a project running only this one and expecting
-// category-based flagging would get silence.
-func mendLicenseLevel(id string, deny, warn []string) (sarif.Level, string, bool) {
-	switch {
-	case slices.Contains(deny, id):
-		return sarif.LevelError, "Denied by this project's license policy (config.controls.licenses.deny).", true
-	case slices.Contains(warn, id):
-		return sarif.LevelWarning, "Flagged by this project's license policy (config.controls.licenses.warn).", true
-	}
-	return "", "", false
-}
-
 // mendLicenseID is the identifier a finding is keyed on, and whether it is really SPDX.
 //
 // Mend's own vocabulary is used when it offers no SPDX name, "BSD 3" rather than "BSD-3-Clause".
@@ -178,11 +169,17 @@ func mendLicenseLevel(id string, deny, warn []string) (sarif.Level, string, bool
 // where there is least evidence, and a wrong entry applies a policy to the *wrong* license, which
 // is worse than one applying to nothing. So the finding says what Mend said, and the operator is
 // told that it did.
+//
+// A license Mend names neither way is `unknown`, the id a deny or warn list writes to select every
+// license its scanner could not identify, on either of the control's scanners.
 func mendLicenseID(lic mendapi.InventoryLicense) (id string, isSPDX bool) {
 	if s := strings.TrimSpace(lic.SPDXName); s != "" {
 		return s, true
 	}
-	return strings.TrimSpace(lic.Name), false
+	if s := strings.TrimSpace(lic.Name); s != "" {
+		return s, false
+	}
+	return unknownLicense, false
 }
 
 // warnUnmappedLicenses tells the operator, once per scan, which identifiers this run produced.

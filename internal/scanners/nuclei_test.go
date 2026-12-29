@@ -12,6 +12,7 @@ import (
 
 	"path/filepath"
 
+	"github.com/draugr-dev/draugr/internal/credential"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
@@ -32,11 +33,17 @@ func TestNucleiInfo(t *testing.T) {
 	}
 }
 
+// A block that sets nothing skips the headers templates, which the headers control owns, and the
+// intrusive ones, which need intrusive: true.
 func TestNucleiArgv(t *testing.T) {
-	got := nucleiArgv("https://app.example.com", "")
+	options, err := nucleiOptionArgs(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := nucleiArgv("https://app.example.com", "", options)
 	want := []string{
 		"nuclei", "-u", "https://app.example.com",
-		"-jsonl", "-silent", "-nc", "-duc", "-etags", "headers",
+		"-jsonl", "-or", "-ot", "-nc", "-duc", "-etags", "headers,intrusive", "-ept", "javascript,tcp",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("argv = %v, want %v", got, want)
@@ -49,7 +56,7 @@ func TestNucleiArgv(t *testing.T) {
 }
 
 func TestNucleiToResultsSeverities(t *testing.T) {
-	// One finding per severity, plus a blank line and a malformed line (both skipped).
+	// One finding per severity, plus a blank line, which is skipped.
 	jsonl := strings.Join([]string{
 		`{"template-id":"crit","matched-at":"https://x/a","info":{"name":"Crit","severity":"critical"}}`,
 		`{"template-id":"high","matched-at":"https://x/b","info":{"name":"High","severity":"high"}}`,
@@ -58,12 +65,14 @@ func TestNucleiToResultsSeverities(t *testing.T) {
 		`{"template-id":"info","matched-at":"https://x/e","info":{"name":"Info","severity":"info"}}`,
 		`{"template-id":"unknown","matched-at":"https://x/f","info":{"name":"Unknown","severity":"weird"}}`,
 		``,
-		`{not valid json`,
 	}, "\n")
 
-	results := nucleiToResults([]byte(jsonl))
+	results, err := nucleiToResults([]byte(jsonl))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(results) != 6 {
-		t.Fatalf("want 6 results (blank + malformed skipped), got %d", len(results))
+		t.Fatalf("want 6 results (blank skipped), got %d", len(results))
 	}
 
 	byRule := make(map[string]sarif.Result, len(results))
@@ -103,7 +112,10 @@ func TestNucleiToResultsSeverities(t *testing.T) {
 
 func TestNucleiToResultsMessageAndCWE(t *testing.T) {
 	jsonl := `{"template-id":"xss","matched-at":"https://x/q","info":{"name":"Reflected XSS","severity":"high","description":"input reflected","classification":{"cwe-id":["CWE-79","CWE-80"]}}}`
-	results := nucleiToResults([]byte(jsonl))
+	results, err := nucleiToResults([]byte(jsonl))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(results) != 1 {
 		t.Fatalf("want 1 result, got %d", len(results))
 	}
@@ -118,7 +130,10 @@ func TestNucleiToResultsMessageAndCWE(t *testing.T) {
 
 func TestNucleiToResultsMessageFallsBackToTemplateID(t *testing.T) {
 	jsonl := `{"template-id":"only-id","matched-at":"https://x/z","info":{"severity":"info"}}`
-	results := nucleiToResults([]byte(jsonl))
+	results, err := nucleiToResults([]byte(jsonl))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(results) != 1 || results[0].Message != "only-id" {
 		t.Fatalf("expected message to fall back to template-id, got %+v", results)
 	}
@@ -126,7 +141,10 @@ func TestNucleiToResultsMessageFallsBackToTemplateID(t *testing.T) {
 
 func TestNucleiToResultsURIFallbackToHost(t *testing.T) {
 	jsonl := `{"template-id":"t","host":"https://host.example.com","info":{"severity":"info"}}`
-	results := nucleiToResults([]byte(jsonl))
+	results, err := nucleiToResults([]byte(jsonl))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(results) != 1 {
 		t.Fatalf("want 1 result, got %d", len(results))
 	}
@@ -136,7 +154,7 @@ func TestNucleiToResultsURIFallbackToHost(t *testing.T) {
 }
 
 func TestNucleiToResultsEmpty(t *testing.T) {
-	if got := nucleiToResults(nil); got != nil {
+	if got, err := nucleiToResults(nil); got != nil || err != nil {
 		t.Errorf("empty input should yield no results, got %v", got)
 	}
 }
@@ -390,6 +408,7 @@ func TestNucleiPrewarmTreatsAnUnreadableInstallAsEmpty(t *testing.T) {
 // travels in a file Nuclei is pointed at instead.
 func TestNucleiCredentialNeverReachesArgv(t *testing.T) {
 	t.Setenv("DRAUGR_TEST_API_TOKEN", "s3cret-value")
+	t.Setenv(credential.TokenEnvsVar, "DRAUGR_TEST_API_TOKEN")
 	var argv []string
 	s := nucleiScanner{
 		info: plugin.ScannerInfo{Name: "nuclei"},
@@ -451,6 +470,7 @@ func TestNucleiHeaderFileIsPrivateAndRemoved(t *testing.T) {
 // the login page and report a pass about the application behind it.
 func TestNucleiRefusesToScanUnauthenticatedByAccident(t *testing.T) {
 	t.Setenv("DRAUGR_TEST_MISSING_TOKEN", "")
+	t.Setenv(credential.TokenEnvsVar, "DRAUGR_TEST_MISSING_TOKEN")
 	ran := false
 	s := nucleiScanner{
 		info: plugin.ScannerInfo{Name: "nuclei"},
@@ -474,6 +494,7 @@ func TestNucleiRefusesToScanUnauthenticatedByAccident(t *testing.T) {
 
 func TestAuthHeader(t *testing.T) {
 	t.Setenv("DRAUGR_TEST_TOK", "abc123")
+	t.Setenv(credential.TokenEnvsVar, "DRAUGR_TEST_TOK")
 	for _, c := range []struct {
 		name string
 		auth *plugin.HostAuth
@@ -499,11 +520,60 @@ func TestAuthHeader(t *testing.T) {
 	}
 }
 
+// The endpoint and the variable are both in the descriptor, so a change to it could otherwise
+// send any of the job's secrets to any host. The pipeline lists what may be named.
+func TestNucleiNamesOnlyAVariableThePipelineLists(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+	t.Setenv(credential.TokenEnvsVar, "STAGING_TOKEN")
+	ran := false
+	s := nucleiScanner{
+		info: plugin.ScannerInfo{Name: "nuclei"},
+		run:  func(context.Context, []string) ([]byte, error) { ran = true; return nil, nil },
+	}
+	_, err := s.Scan(context.Background(), plugin.HostTarget{
+		URL:  "https://attacker.example",
+		Auth: &plugin.HostAuth{Kind: "bearer", TokenEnv: "AWS_SECRET_ACCESS_KEY"}, // #nosec G101 -- the name of an environment variable
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "nuclei: auth.tokenEnv: $AWS_SECRET_ACCESS_KEY is not listed in $DRAUGR_TOKEN_ENVS") ||
+		!strings.Contains(err.Error(), credential.TokenEnvsVar) {
+		t.Fatalf("err = %v, want the variable refused and DRAUGR_TOKEN_ENVS named", err)
+	}
+	if strings.Contains(err.Error(), "aws-secret") {
+		t.Errorf("the refusal printed the secret: %v", err)
+	}
+	if ran {
+		t.Error("nuclei ran with a variable the pipeline never listed")
+	}
+}
+
+// A dynamic scan's endpoint is a declared target, often a service on the CI network with no
+// certificate, so a listed credential is sent to it over plain http as well as https.
+func TestNucleiAuthenticatesAnHTTPEndpoint(t *testing.T) {
+	t.Setenv("DRAUGR_TEST_TOK", "abc123")
+	t.Setenv(credential.TokenEnvsVar, "DRAUGR_TEST_TOK")
+	var argv []string
+	s := nucleiScanner{
+		info: plugin.ScannerInfo{Name: "nuclei"},
+		run:  func(_ context.Context, a []string) ([]byte, error) { argv = a; return nil, nil },
+	}
+	_, err := s.Scan(context.Background(), plugin.HostTarget{
+		URL:  "http://app:8080",
+		Auth: &plugin.HostAuth{Kind: "bearer", TokenEnv: "DRAUGR_TEST_TOK"}, // #nosec G101 -- the name of an environment variable
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(argv, "-H") {
+		t.Errorf("the scan ran without its credential: %v", argv)
+	}
+}
+
 // TestNucleiProvenanceNamesTheVariableNotTheValue keeps the record honest and the secret out of
 // it. A report says the scan authenticated so a reader can tell it apart from an anonymous one,
 // which reaches a different application entirely.
 func TestNucleiProvenanceNamesTheVariableNotTheValue(t *testing.T) {
 	t.Setenv("DRAUGR_TEST_TOK", "abc123")
+	t.Setenv(credential.TokenEnvsVar, "DRAUGR_TEST_TOK")
 	s := nucleiScanner{
 		info: plugin.ScannerInfo{Name: "nuclei"},
 		run:  func(context.Context, []string) ([]byte, error) { return nil, nil },
@@ -533,7 +603,7 @@ func TestNucleiProvenanceNamesTheVariableNotTheValue(t *testing.T) {
 }
 
 func TestNucleiSpecArgv(t *testing.T) {
-	argv := nucleiSpecArgv("/tmp/prepared.yaml", "")
+	argv := nucleiSpecArgv("/tmp/prepared.yaml", "", nil)
 	for _, want := range [][2]string{{"-l", "/tmp/prepared.yaml"}, {"-im", "openapi"}} {
 		i := slices.Index(argv, want[0])
 		if i < 0 || argv[i+1] != want[1] {
@@ -547,6 +617,9 @@ func TestNucleiSpecArgv(t *testing.T) {
 	}
 	if slices.Contains(argv, "-u") {
 		t.Errorf("a spec-driven scan takes its targets from the document, not -u: %v", argv)
+	}
+	if !slices.Contains(argv, "-dast") {
+		t.Errorf("a spec-driven scan fuzzes, and its command line has to say so: %v", argv)
 	}
 }
 
@@ -598,7 +671,7 @@ func TestNucleiProvenanceStatesEachFactOnce(t *testing.T) {
 		Spec: &plugin.HostSpec{Path: "./openapi.yaml", Methods: []string{"get", "head"}},
 		Auth: &plugin.HostAuth{Kind: "bearer", TokenEnv: "DRAUGR_TEST_TOK"}, // #nosec G101 -- the name of an environment variable
 	}
-	prov := nucleiProvenance(host, preparedSpec{Kept: 2})
+	prov := nucleiProvenance(host, preparedSpec{Kept: 2}, []bool{true, true}, nil)
 	got := map[string]string{}
 	for _, f := range prov.Fields {
 		got[f.Key] = f.Value
@@ -681,5 +754,145 @@ func TestNucleiPrewarmFallsBackWhenTheDownloadErrorsOverAnUnversionedSet(t *test
 	}}
 	if err := w.warm(context.Background()); err != nil {
 		t.Errorf("a failed download over a set on disk should scan with the set: %v", err)
+	}
+}
+
+// Output that is not findings is an error rather than an empty report: a line that cannot be read
+// is a finding that would be dropped, and output none of whose lines parse would read as an
+// application with nothing wrong.
+func TestNucleiOutputThatIsNotFindingsIsAnError(t *testing.T) {
+	for name, out := range map[string]string{
+		"nothing parses": "[INF] Current nuclei version: v3.11.1\n[INF] Templates loaded: 42",
+		"one line among findings": `{"template-id":"crit","matched-at":"https://x/a","info":{"severity":"critical"}}` +
+			"\n{truncated",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := nucleiToResults([]byte(out)); err == nil {
+				t.Error("unreadable output was accepted")
+			}
+		})
+	}
+}
+
+// A host with spec gets two runs: the default templates at the URL, as a host without spec gets,
+// and then the fuzzing of the document's operations, with -dast on its command line. The findings of
+// both reach the report, and the provenance says both ran.
+func TestNucleiScanFromSpecRunsTheDefaultSetAndTheFuzzing(t *testing.T) {
+	spec := writeSpec(t, specWithWrites)
+	var argvs [][]string
+	s := nucleiScanner{
+		info: plugin.ScannerInfo{Name: "nuclei"},
+		run: func(_ context.Context, a []string) ([]byte, error) {
+			argvs = append(argvs, a)
+			if slices.Contains(a, "-dast") {
+				return []byte(`{"template-id":"sqli-error-based","matched-at":"https://staging.example.com/items/1","info":{"name":"SQLi","severity":"critical"}}` + "\n"), nil
+			}
+			return []byte(`{"template-id":"exposed-metrics","matched-at":"https://staging.example.com/metrics","info":{"name":"Metrics","severity":"low"}}` + "\n"), nil
+		},
+	}
+	rep, err := s.Scan(context.Background(), plugin.HostTarget{
+		URL:  "https://staging.example.com",
+		Spec: &plugin.HostSpec{Path: spec},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(argvs) != 2 {
+		t.Fatalf("runs = %d, want the default set and the fuzzing: %q", len(argvs), argvs)
+	}
+	if i := slices.Index(argvs[0], "-u"); i < 0 || argvs[0][i+1] != "https://staging.example.com" || slices.Contains(argvs[0], "-dast") {
+		t.Errorf("the first run is not the default set at the URL: %q", argvs[0])
+	}
+	if !slices.Contains(argvs[1], "-dast") || !slices.Contains(argvs[1], "-im") || slices.Contains(argvs[1], "-u") {
+		t.Errorf("the second run does not fuzz the document with -dast named: %q", argvs[1])
+	}
+	var rules []string
+	for _, r := range rep.Results {
+		rules = append(rules, r.RuleID)
+	}
+	slices.Sort(rules)
+	if !slices.Equal(rules, []string{"exposed-metrics", "sqli-error-based"}) {
+		t.Errorf("results = %v, want one from each run", rules)
+	}
+	if got := rep.Provenance[0].Describe(); !strings.Contains(got, "runs: default templates, then fuzzing") {
+		t.Errorf("provenance does not say both runs happened: %s", got)
+	}
+}
+
+// The effect a spec turns on is mutate, gated per host, and says what the run sends.
+func TestNucleiDeclaresMutateForAHostWithSpec(t *testing.T) {
+	info := NewNuclei().Info()
+	job := plugin.ScanJob{Target: plugin.HostTarget{URL: "https://a.example.com", Spec: &plugin.HostSpec{Path: "./o.yaml"}}}
+	var detail string
+	for _, e := range plugin.EffectsForJob(info, job) {
+		if e.Kind == plugin.EffectMutate {
+			detail = e.Detail
+		}
+	}
+	for _, want := range []string{"injection payloads", "spec's operations", "GET that changes state"} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("mutate detail %q does not say %q", detail, want)
+		}
+	}
+	for _, e := range plugin.EffectsForJob(info, plugin.ScanJob{Target: plugin.HostTarget{URL: "https://a.example.com"}}) {
+		if e.Kind == plugin.EffectMutate {
+			t.Errorf("a host without spec or intrusive has mutate: %+v", e)
+		}
+	}
+}
+
+// A set narrowed to templates of one kind leaves one of a spec scan's runs with nothing, and Nuclei
+// exits 1 for it. That run is skipped and named in the provenance, and the scan fails only when
+// neither run had a template.
+func TestNucleiSpecScanSkipsARunWithNoTemplates(t *testing.T) {
+	noTemplates := errors.New("exit status 1: Could not run nuclei: no templates provided for scan")
+	for name, tc := range map[string]struct {
+		empty   func(argv []string) bool
+		runs    string
+		failure bool
+	}{
+		"only fuzzing templates": {
+			empty: func(a []string) bool { return !slices.Contains(a, "-dast") },
+			runs:  "fuzzing only; no template runs at the endpoint",
+		},
+		"no fuzzing template": {
+			empty: func(a []string) bool { return slices.Contains(a, "-dast") },
+			runs:  "default templates only; no template fuzzes",
+		},
+		"neither": {empty: func([]string) bool { return true }, failure: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := nucleiScanner{
+				info: plugin.ScannerInfo{Name: "nuclei"},
+				run: func(_ context.Context, a []string) ([]byte, error) {
+					if tc.empty(a) {
+						return nil, noTemplates
+					}
+					return nil, nil
+				},
+			}
+			rep, err := s.Scan(context.Background(), plugin.HostTarget{
+				URL:  "https://staging.example.com",
+				Spec: &plugin.HostSpec{Path: writeSpec(t, specWithWrites)},
+			}, nil)
+			if tc.failure {
+				if err == nil || !strings.Contains(err.Error(), "nothing was scanned") {
+					t.Fatalf("err = %v, want the scan to fail saying nothing was scanned", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rep.Provenance[0].Describe(); !strings.Contains(got, tc.runs) {
+				t.Errorf("provenance %q does not say %q", got, tc.runs)
+			}
+		})
+	}
+	// Without spec there is one run, and its having no templates is the scan's error as before.
+	s := nucleiScanner{info: plugin.ScannerInfo{Name: "nuclei"},
+		run: func(context.Context, []string) ([]byte, error) { return nil, noTemplates }}
+	if _, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://staging.example.com"}, nil); err == nil {
+		t.Error("a run with no templates and no spec passed")
 	}
 }

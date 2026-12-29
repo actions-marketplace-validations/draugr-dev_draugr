@@ -16,7 +16,7 @@ questions](#10-open-questions)
 ## 1. One-paragraph model
 
 A developer writes a **Saga** (`draugr.saga.yaml`) describing their app's surface, repos,
-images, endpoints, infrastructure. Optionally, **Surveyors** discover that surface and write the
+images, endpoints, clusters. Optionally, **Surveyors** discover that surface and write the
 Saga for them. The **engine** builds an execution plan (which **Controllers** apply to which
 components), runs the relevant **Scanners** concurrently, and normalizes every result to
 **SARIF**. The **Norn** evaluates results against policy to produce a pass/fail verdict, and the
@@ -65,6 +65,9 @@ config:                                # global controller config, overridable p
     images:    { enabled: true }
     dast:      { enabled: true }
 
+clusters:        # each Kubernetes cluster once; components refer to it by name
+  prod-cluster: { context: prod-eu-admin }
+
 components:
   - name: backend
     repositories:
@@ -76,16 +79,15 @@ components:
       - name: api
         url: https://api.acme.com
         type: api
-    infrastructure:
-      - kind: kubernetes
-        ref: prod-cluster
+    kubernetes:
+      - cluster: prod-cluster       # declared under clusters:
     controls:                       # per-component overrides
       sast: { semgrep: { config: p/owasp-top-ten } }
 
 references:      # links to manual/human controls (threat model, arch diagram, …)
 ```
 
-Component surface types (`repositories`, `images`, `hosts`, `infrastructure`) map to scanner
+Component surface types (`repositories`, `images`, `hosts`, `kubernetes`) map to scanner
 **Target** kinds. `fragments:` lets each service keep its own **Saga fragment** next to its
 source, locally or in another repository, and the loader assembles them before anything runs.
 Surveyors contribute the same `saga.Fragment` type through the same merge, so a discovered
@@ -95,30 +97,9 @@ component and an authored one are folded in the same way.
 
 ## 4. Plugin model
 
-Three plugin kinds, **Scanner**, **Controller**, **Surveyor**, delivered through a layered
-extension mechanism so the common case is trivial and the hard case is possible.
-
-### Tier 1, Declarative tool adapters (zero code)
-Most scanners are already CLIs or containers, and many already emit SARIF (Trivy, Grype,
-Semgrep, ZAP…). A **tool adapter** is a small manifest describing how to invoke a tool
-and map its output to SARIF. Covers the majority of integrations and the "bring the tool
-you already pay for" case with no compilation.
-
-### Tier 2, gRPC plugins (real logic)
-For scanners/controllers/surveyors that need genuine logic, API clients (Snyk, Mend), cloud/k8s
-surveyors, custom aggregation, use out-of-process **gRPC plugins** on the [HashiCorp
-go-plugin](https://github.com/hashicorp/go-plugin) pattern (proven by Terraform/Vault/Nomad).
-Benefits: language-agnostic, process isolation, a versioned contract, crash containment.
-
-### Built-ins
-A curated set compiles into the core so `draugr` is useful out of the box: scanners
-`trivy`/`trivy-fs`/`trivy-config`, `gitleaks`, `semgrep`, `gosec`, and a native
-`draugr-headers`; surveyors `k8s-images` and `github-org-repos`.
-
-### Distribution, "the Hoard"
-Plugins are packaged as **OCI artifacts** and pulled from a registry (the Hoard),
-**signed with Sigstore/cosign** for provenance. OCI distribution + signing is standard,
-registry-native, and dovetails with the supply-chain-security positioning.
+Scanner, Controller and Surveyor are Go interfaces in [`pkg/plugin`](../../pkg/plugin), compiled
+into the binary and registered in [`internal/builtins`](../../internal/builtins/builtins.go). How to
+add one, and the no-code SARIF route, is in [`plugin-api.md`](plugin-api.md#adding-a-plugin).
 
 ---
 
@@ -129,7 +110,7 @@ Every scanner normalizes to **SARIF 2.1.0**. The engine carries an internal supe
 lossless core. Consequences:
 
 - Plugins interoperate without N×M adapters.
-- Results push straight into GitHub / ADO / GitLab security dashboards.
+- GitHub code scanning reads it directly; GitLab and Azure DevOps get the formats they read.
 - Third-party tools already speak it.
 
 ---
@@ -139,8 +120,9 @@ lossless core. Consequences:
 - **Concurrency:** per-controller worker pools; the whole plan runs as a bounded-parallel
   DAG. Wall-clock ≈ slowest job, not the sum.
 - **Content-hash caching:** cache key = `hash(target identity + scanner id + scanner
-  version + effective config)`. Target identity is a repo commit, an image *digest*, or a
-  normalized endpoint config. Cache hit → skip the scan, reuse the SARIF. Configurable
+  version + effective config)`, scoped to the Draugr build. Target identity is a repo commit,
+  an image *digest*, or a normalized endpoint config. Cache hit → skip the scan, reuse the
+  SARIF. Configurable
   TTL/expiry (new CVEs can affect an unchanged artifact, so caching must be explicit and
   time-bounded). First-class, not an afterthought: at any real scale the cost of a scan is
   what decides whether it runs on every change or once a week.
@@ -161,7 +143,7 @@ draugr/
   pkg/saga/              # descriptor: schema, parse, validate, meta-sources, env subst
   pkg/engine/            # plan, schedule, bounded-concurrency scan, cache, prioritize
   pkg/plugin/            # plugin SDK: interfaces + value types + cache keys
-  pkg/tooladapter/       # declarative exec-a-CLI-and-parse-SARIF Scanner runtime
+  pkg/tooladapter/       # Scanner that execs a CLI and decodes its SARIF (or custom) output
   pkg/sarif/             # SARIF model + superset + merge/dedup
   pkg/norn/              # policy evaluation (thresholds + priority gate)
   pkg/skald/             # JSON + merged-SARIF evidence rendering
@@ -229,7 +211,6 @@ with provenance. Draugr should meet the bar it holds others to.
 
 ## 10. Open questions
 
-- gRPC plugin contract versioning + compatibility policy.
 - Cache backend abstraction (local dir → shared/remote for CI and the control plane).
 - How much SARIF superset is needed for compliance evidence vs. a separate schema.
 - Consuming VEX to suppress non-exploitable CVEs (false-positive reduction).

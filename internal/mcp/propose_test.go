@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -65,8 +66,9 @@ func propose(t *testing.T, root string, in ProposeInput) ProposeOutput {
 	return out
 }
 
-// A Go module and a package.json propose the controls init enables for them, and the tool writes
-// nothing.
+// A Go module and a package.json propose the descriptor init writes, which sets config.detect, and
+// name the controls detect turns on for them, iac left off with no infrastructure file to read. The
+// tool writes nothing.
 func TestProposeSagaReturnsWhatInitWouldWrite(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "Shop.API")
@@ -79,7 +81,7 @@ func TestProposeSagaReturnsWhatInitWouldWrite(t *testing.T) {
 
 	out := propose(t, root, ProposeInput{Path: "Shop.API"})
 
-	if want := []string{"iac", "sast", "sca", "secrets"}; !slices.Equal(out.Controls, want) {
+	if want := []string{"sast", "sca", "secrets"}; !slices.Equal(out.Controls, want) {
 		t.Errorf("controls = %v, want %v", out.Controls, want)
 	}
 	if !slices.Equal(out.Components, []string{"shop-api"}) {
@@ -87,8 +89,7 @@ func TestProposeSagaReturnsWhatInitWouldWrite(t *testing.T) {
 	}
 	for _, want := range []string{
 		"project: shop-api\n",
-		"analyzers: [govulncheck]",
-		"gosec:\n        enabled: true     # Go-specific checks · go.mod\n",
+		"  detect: true",
 		"# Unread · package.json no lockfile",
 	} {
 		if !strings.Contains(out.Saga, want) {
@@ -108,6 +109,42 @@ func TestProposeSagaReturnsWhatInitWouldWrite(t *testing.T) {
 	}
 	if after := listing(t, root); !slices.Equal(before, after) {
 		t.Errorf("propose_saga wrote to disk:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+// What an assistant reads about propose_saga describes the descriptor it returns. The descriptions
+// are a copy of what init writes that no other test reads, so a change to the scaffold leaves them
+// promising a file the assistant then does not find.
+func TestProposeSagaDescribesTheDescriptorItReturns(t *testing.T) {
+	root := t.TempDir()
+	tree(t, root, map[string]string{"go.mod": "module x\n", "main.go": "package main\n", "Dockerfile": "FROM alpine\n"})
+	out := propose(t, root, ProposeInput{})
+	// The shape the descriptions describe: detect on, no control named in the text, and the
+	// controls returned beside it.
+	if !strings.Contains(out.Saga, "config:\n  detect: true") || strings.Contains(out.Saga, "\n  controls:") ||
+		len(out.Controls) == 0 {
+		t.Fatalf("propose_saga no longer returns detect, no controls in the text and the controls beside it; "+
+			"rewrite its descriptions and this test for what it returns:\n%s\ncontrols %v", out.Saga, out.Controls)
+	}
+
+	field, ok := reflect.TypeFor[ProposeOutput]().FieldByName("Saga")
+	if !ok {
+		t.Fatal("ProposeOutput has no Saga field")
+	}
+	saga := field.Tag.Get("jsonschema")
+	if !strings.Contains(saga, "config.detect: true") || !strings.Contains(saga, "controls") {
+		t.Errorf("the saga field's description does not say the descriptor sets config.detect and the controls come beside it: %q", saga)
+	}
+	if !strings.Contains(proposeSagaDescription, "the controls a scan of it turns on") {
+		t.Errorf("the tool's description does not say the controls are the ones a scan turns on: %q", proposeSagaDescription)
+	}
+	// What init wrote before detect: a scanner per file found, each with a comment naming the files.
+	for _, text := range []string{saga, proposeSagaDescription} {
+		for _, stale := range []string{"comment naming the files", "each scanner it enables", "as YAML, with the controls"} {
+			if strings.Contains(text, stale) {
+				t.Errorf("propose_saga still says %q, which describes a descriptor init no longer writes", stale)
+			}
+		}
 	}
 }
 

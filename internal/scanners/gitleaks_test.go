@@ -1,6 +1,11 @@
 package scanners
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/draugr-dev/draugr/pkg/plugin"
@@ -23,7 +28,9 @@ func TestGitleaksArgs(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	argv := gitleaksArgs("/work/repo", nil)
 	want := []string{
-		"gitleaks", "dir", "/work/repo",
+		// ".", not the checkout's path: Gitleaks runs inside the checkout, and a fingerprint built
+		// from "." is the one a `.gitleaksignore` entry was recorded against.
+		"gitleaks", "dir", ".",
 		"--report-format", "sarif",
 		"--report-path", ReportPathToken,
 		"--exit-code", "0",
@@ -31,14 +38,22 @@ func TestGitleaksArgs(t *testing.T) {
 	}
 	// Plus `--config <composed ruleset>`, which every invocation carries and which
 	// TestEveryGitleaksInvocationCarriesTheRuleset checks the contents of. Compared as a prefix so
-	// this test stays about the invocation's shape.
-	if len(argv) != len(want)+2 {
+	// this test stays about the invocation's shape. Then the trace level, at which Gitleaks names
+	// the files it skips.
+	if len(argv) != len(want)+4 {
 		t.Fatalf("argv = %v", argv)
 	}
 	for i := range want {
 		if argv[i] != want[i] {
 			t.Fatalf("argv[%d] = %q, want %q", i, argv[i], want[i])
 		}
+	}
+	if tail := argv[len(argv)-2:]; tail[0] != "--log-level" || tail[1] != "trace" {
+		t.Errorf("argv ends %v, want the trace level", tail)
+	}
+	// The history pass does not need it: it reads a text file's commits whatever its name.
+	if hist := gitleaksHistoryArgs("/work/repo", plugin.Config{"history": true}); slices.Contains(hist, "--log-level") {
+		t.Errorf("history argv %v sets a log level", hist)
 	}
 }
 
@@ -68,5 +83,48 @@ func TestAScannerWithNoHistoryModeReadsTheTree(t *testing.T) {
 	}
 	if s.ReadsHistory(plugin.Config{"history": true}) {
 		t.Error("semgrep claims to read history")
+	}
+}
+
+// What a secret finding leaves behind, in the report and in a cache entry, holds neither the
+// secret nor who committed it. The fixture is Gitleaks 8.30.1's own SARIF for a token committed
+// and then removed, so found only in history, its rule list cut to the rule that fired; the token
+// is written into it at run time, so this file holds no credential for a scanner to report.
+//
+// Gitleaks puts the secret in the region's snippet and the commit's author name, email, date and
+// message in the partial fingerprints. A report, and a cache entry, which is the same report
+// serialized, would otherwise carry personal data and could carry the credential itself.
+func TestASecretFindingCarriesNeitherTheSecretNorItsAuthor(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "gitleaks-history.sarif"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "ghp_" + strings.Repeat("Dr4ugrFixtur3", 3)[:36]
+	out := []byte(strings.ReplaceAll(string(fixture), "__TOKEN__", token))
+
+	report, err := NewGitleaks().(repoScanner).decode(out, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Results) != 1 {
+		t.Fatalf("results = %d, want the one finding", len(report.Results))
+	}
+	if got := report.Results[0].PartialFingerprints["commitSha"]; got != "4dd0b35ce7497770369b24c3e860be3954b27b3c" {
+		t.Errorf("commitSha = %q, want the commit kept", got)
+	}
+	asSARIF, err := report.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	asCacheEntry, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, doc := range map[string][]byte{"results.sarif": asSARIF, "a cache entry": asCacheEntry} {
+		for _, leaked := range []string{token, "jane.doe@example.com", "Jane Doe", "temporary token for the release job", "2026-10-05T05:47:11Z"} {
+			if strings.Contains(string(doc), leaked) {
+				t.Errorf("%s carries %q", name, leaked)
+			}
+		}
 	}
 }

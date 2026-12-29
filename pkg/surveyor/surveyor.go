@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
 )
@@ -51,7 +53,19 @@ type Request struct {
 
 // Run executes each request in order and merges the resulting fragments. Errors (unknown
 // surveyor, survey failure) are collected and returned alongside whatever was discovered.
+//
+// Offline it runs none of them. Every surveyor asks something off this machine what exists, a code
+// host, a cluster or a registry, and a survey is not a scan of a target the descriptor names.
 func (r *Registry) Run(ctx context.Context, requests []Request) (saga.Fragment, error) {
+	if netpolicy.Offline() {
+		names := make([]string, 0, len(requests))
+		for _, req := range requests {
+			names = append(names, req.Surveyor)
+		}
+		return saga.Fragment{}, fmt.Errorf("%w\n\nSurveyors asked: %s. Each asks a code host, a cluster "+
+			"or a registry what exists. Run `draugr survey` on a machine with a network and copy the "+
+			"descriptor it writes", netpolicy.Refuse("survey", ""), strings.Join(names, ", "))
+	}
 	var (
 		frags []saga.Fragment
 		errs  []error
@@ -83,6 +97,17 @@ func MergeFragments(frags ...saga.Fragment) saga.Fragment {
 	for _, frag := range frags {
 		for _, comp := range frag.Components {
 			out.Components = saga.UpsertComponent(out.Components, comp)
+		}
+		// Clusters by name, first wins as for the components. Two surveys of one cluster agree on
+		// it, and a disagreement surfaces when the merged fragment reaches a descriptor and is
+		// validated there.
+		for name, cluster := range frag.Clusters {
+			if out.Clusters == nil {
+				out.Clusters = map[string]saga.Cluster{}
+			}
+			if _, seen := out.Clusters[name]; !seen {
+				out.Clusters[name] = cluster
+			}
 		}
 		for name, reason := range frag.ExposureReasons {
 			// First wins, matching the component merge: the surface unions, but a value already

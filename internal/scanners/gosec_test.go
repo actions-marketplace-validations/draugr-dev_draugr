@@ -2,13 +2,17 @@ package scanners
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/toolexec"
 	"github.com/draugr-dev/draugr/pkg/plugin"
+	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
 func TestGosecInfo(t *testing.T) {
@@ -32,6 +36,9 @@ func twoGoModules(t *testing.T) string {
 		}
 		body := "module example.com/" + m + "\n\ngo 1.21\n"
 		if err := os.WriteFile(filepath.Join(dir, m, "go.mod"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, m, "main.go"), []byte(goMain), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,6 +108,11 @@ func TestParseGosec(t *testing.T) {
 		t.Errorf("err = %v, want the missing report named", err)
 	}
 
+	// Nothing at all over a tree that holds modules is runs that wrote nothing, not a tree with none.
+	if _, err := parseGosec(nil, twoGoModules(t), nil); err == nil || !strings.Contains(err.Error(), "0 reports for 2 modules") {
+		t.Errorf("err = %v, want the missing reports named", err)
+	}
+
 	rep, err = parseGosec(nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +126,40 @@ func TestParseGosec(t *testing.T) {
 	if _, err := parseGosec([]byte(`{"runs":"x"}`), "", nil); err == nil {
 		t.Error("a document that is not SARIF was accepted")
 	}
+}
+
+// gosec writes level error for MEDIUM and HIGH rules alike, so the level comes from the rating tag
+// on the rule. A rule without one keeps the level gosec wrote.
+func TestParseGosecRatesByGosecSeverity(t *testing.T) {
+	rule := func(id, tags string) string {
+		return `{"id":"` + id + `","defaultConfiguration":{"level":"error"},"properties":{"tags":[` + tags + `]}}`
+	}
+	result := func(id string) string {
+		return `{"ruleId":"` + id + `","level":"error","message":{"text":"m"},"locations":[{"physicalLocation":` +
+			`{"artifactLocation":{"uri":"main.go"},"region":{"startLine":3}}}]}`
+	}
+	doc := `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"gosec","rules":[` +
+		rule("G703", `"security","HIGH"`) + "," + rule("G304", `"security","MEDIUM"`) + "," +
+		rule("G104", `"security","LOW"`) + "," + rule("G999", `"security"`) + `]}},"results":[` +
+		result("G703") + "," + result("G304") + "," + result("G104") + "," + result("G999") + `]}]}`
+	rep, err := parseGosec([]byte(doc), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]sarif.Severity{}
+	for _, r := range rep.Results {
+		got[r.RuleID] = r.Severity("")
+	}
+	want := map[string]sarif.Severity{
+		"G703": sarif.SeverityHigh,
+		"G304": sarif.SeverityMedium,
+		"G104": sarif.SeverityLow,
+		"G999": sarif.SeverityHigh,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("severities = %v, want %v", got, want)
+	}
+
 }
 
 // A rule include or exclude left out comes back from gosec as an external suppression, and is
@@ -165,5 +211,37 @@ func TestExecArgvInDirSetsCwd(t *testing.T) {
 	}
 	if _, err := execArgvInDir(context.Background(), "", nil); err == nil {
 		t.Error("empty argv should error")
+	}
+}
+
+// Under the limit, gosec loads packages from the job's share of the bound: alone, two at once when
+// the bound allows, and beside more jobs than the bound, one, with -p at one.
+func TestGosecLoadsFromTheJobsShareOfTheBound(t *testing.T) {
+	t.Setenv("GOFLAGS", "")
+	var argv, env []string
+	run := gosecBounded(func(_ context.Context, _ string, a, e []string) ([]byte, error) {
+		argv, env = a, e
+		return nil, nil
+	})
+	n := toolexec.Parallelism()
+	for _, tc := range []struct {
+		jobs      int
+		wantLoads int
+		wantP     int
+	}{
+		{jobs: 1, wantLoads: min(gosecLoads, n), wantP: max(1, n/min(gosecLoads, n))},
+		{jobs: n + 1, wantLoads: 1, wantP: 1},
+	} {
+		ctx := toolexec.WithJobs(toolexec.WithThreadLimit(context.Background()), tc.jobs)
+		if _, err := run(ctx, "", []string{"gosec", "-fmt", "sarif", "./..."}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"gosec", "-concurrency", strconv.Itoa(tc.wantLoads), "-fmt", "sarif", "./..."}
+		if !slices.Equal(argv, want) {
+			t.Errorf("%d jobs: argv = %v, want %v", tc.jobs, argv, want)
+		}
+		if wantEnv := []string{"GOFLAGS=-p=" + strconv.Itoa(tc.wantP)}; !slices.Equal(env, wantEnv) {
+			t.Errorf("%d jobs: env = %v, want %v", tc.jobs, env, wantEnv)
+		}
 	}
 }

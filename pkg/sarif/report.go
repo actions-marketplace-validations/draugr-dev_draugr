@@ -47,15 +47,44 @@ func (l Level) AtLeast(other Level) bool { return l.Rank() >= other.Rank() }
 type Location struct {
 	URI       string `json:"uri,omitempty"`
 	StartLine int    `json:"startLine,omitempty"`
+	// EndLine is the last line of the region the scanner reported, where it reported one that spans
+	// more than StartLine: Trivy gives a Kubernetes container's check the lines of the whole container.
+	// Zero where the scanner gave no end. Not part of Fingerprint, which has always keyed on the start.
+	//
+	// Read so that a finding another scanner reports at one line inside that region can be recognized
+	// as the same setting on the same resource (see SameCheckAs). Draugr's own SARIF does not write it.
+	EndLine int `json:"endLine,omitempty"`
+}
+
+// Resource names what a finding is about, as the scanner wrote the names. Either may be empty.
+//
+// The JSON names are for the cache, which stores it beside a report (see Result.Resource).
+type Resource struct {
+	// Name is the resource's own name, such as a Kubernetes workload's metadata.name.
+	Name string `json:"name,omitempty"`
+	// Container is the container inside it, for a setting of one container.
+	Container string `json:"container,omitempty"`
 }
 
 // Result is a single finding.
 type Result struct {
-	// Tool is the scanner that produced the finding.
-	Tool     string   `json:"tool,omitempty"`
-	RuleID   string   `json:"ruleId"`
-	Level    Level    `json:"level"`
-	Message  string   `json:"message"`
+	// Tool is the scanner that produced the finding, as the tool names itself: the SARIF driver name,
+	// such as `Trivy` or `Semgrep OSS`, or the name the scanner's parser writes. It is part of
+	// Fingerprint, so it never changes for a finding that already exists.
+	Tool string `json:"tool,omitempty"`
+	// Scanner is the name of the Draugr scanner whose job reported the finding, such as
+	// `trivy-config` or `trivy-fs`, as `draugr controls` lists it. Stamped by the engine, and left
+	// out of Fingerprint. Two scanners can run one tool, as `trivy-fs` and `trivy-config` both run
+	// Trivy, and only this tells them apart.
+	Scanner string `json:"scanner,omitempty"`
+	RuleID  string `json:"ruleId"`
+	Level   Level  `json:"level"`
+	Message string `json:"message"`
+	// Detail is what the scanner wrote about this one occurrence, where Message is the rule's title
+	// because the scanner's message was a list of fields. It stays out of Fingerprint: Message is what a
+	// finding has always been identified by, and a sentence naming a pod would make every finding read
+	// as new the first time it appeared.
+	Detail   string   `json:"detail,omitempty"`
 	Location Location `json:"location,omitempty"`
 	// Score is the finding's numeric CVSS-style severity (0–10), sourced from the SARIF
 	// "security-severity" property. HasScore reports whether a score was present; without
@@ -72,6 +101,83 @@ type Result struct {
 	// Which is exactly backwards, because a credential in history is still fetchable by anyone who
 	// can clone and still needs rotating, whatever the tree looks like now.
 	Historical bool `json:"historical,omitempty"`
+	// NonShipping is the kind of directory the finding's file sits under where that directory holds
+	// documentation, examples or tests rather than shipped code: "docs", "example" or "test", and
+	// "test" for a Go test file wherever it sits. Empty for a finding in shipped code, and for every
+	// control that does not mark one.
+	//
+	// Stamped by the engine on the controls that report a location in a repository's own files, so
+	// a reader can tell a flaw in what ships from the same flaw in a test fixture. Whether a marked
+	// finding counts is the control's nonShippingPaths setting, where it has one; the mark is there
+	// either way, and secrets, which has none, counts every one.
+	NonShipping string `json:"nonShipping,omitempty"`
+	// Aside is what makes a finding in shipped code, or in a repository's own dependency files, one
+	// to fix after the rest while it still counts at its priority: AsideGenerated, AsideTooling,
+	// AsidePinned, AsideKernelHeaders or AsideWriteAccess. Empty for every other finding.
+	//
+	// Apart from NonShipping because what it marks may ship, as generated code does, so no
+	// nonShippingPaths setting reaches it. A report lists these findings after the rest and names
+	// the reason beside each.
+	Aside string `json:"aside,omitempty"`
+	// Uses is the `uses:` reference a GitHub Actions mutable-tag finding is on, as the workflow wrote
+	// it, such as `codecov/codecov-action@v5`. Empty for every other finding, and where the line could
+	// not be read.
+	//
+	// Held for the run and never written: a row standing for several such findings shows one whose
+	// action somebody outside GitHub publishes, and nothing else reads it.
+	Uses string `json:"-"`
+	// ImportedRepository is, on a finding read from another tool's SARIF file, the repository of its
+	// component that the file is about, in the form Repository takes on a native finding: the one
+	// repository the component declares, or the one of several that the file's
+	// versionControlProvenance names. Empty where neither says, and on every native finding.
+	//
+	// Held for the run and never written. Repository stays empty on an imported finding from a file
+	// about one repository, and its fingerprint and every report read it that way; correlation reads
+	// this to join the finding to the native copy in the same repository. Where a file's runs are about
+	// several of the component's repositories, the import sets Repository to this too, since only the
+	// repository tells the same result about two of them apart.
+	ImportedRepository string `json:"-"`
+	// ImportFormat is, on a finding read from a tool's own JSON rather than its SARIF, the format the
+	// import named, such as trivy-json. Empty on a finding from a SARIF file and on every native one.
+	//
+	// Held for the run and never written, as ImportedRepository is: Reporter names it beside the tool,
+	// so a row that counts a native copy says which file the other copy came from.
+	ImportFormat string `json:"-"`
+	// ImportedTool is, on a finding read from GitHub's code-scanning alerts that Draugr itself
+	// uploaded, the tool the alert's rule names in the one `scanner:` tag Draugr's SARIF writes, such
+	// as gosec. Tool stays Draugr, the tool GitHub names. Empty on every other finding.
+	//
+	// Held for the run and never written. The engine reads it to find the native finding of that tool
+	// at the same line, whose suppression in the code at this commit then applies to the alert.
+	ImportedTool string `json:"-"`
+	// Resource is the resource the scanner says the finding is about, by name: the workload, and the
+	// container inside it for a setting of one container. Empty where the scanner names none, or names
+	// it in a form Draugr does not read.
+	//
+	// Held for the run and never written, as Uses is. Correlation reads it to keep two tools' copies of
+	// one check apart when they are about two resources: a scanner can report a line inside a
+	// neighboring resource while naming the right one, and the line alone would count the finding
+	// under the other resource's copy.
+	Resource Resource `json:"-"`
+	// Platforms are the platforms, as GOOS/GOARCH, whose build alone holds the code a finding lies
+	// in, where a Go analyzer found it in a run for a platform beside the machine's own: a gosec
+	// finding in a file behind `//go:build windows`, read on Linux by a run for windows/amd64. Empty
+	// for a finding in code the machine's own build holds, and for every analyzer that reads source
+	// without building it.
+	Platforms []string `json:"platforms,omitempty"`
+	// DetectSecretsBaseline marks a secrets finding on a `hashed_secret` field of a detect-secrets
+	// baseline, a `.secrets.baseline` file, where the value is the 40-character SHA-1 detect-secrets
+	// recorded in place of what it found. The value is a digest, not a credential, and whether such a
+	// finding counts is the secrets control's detectSecretsBaselines setting; the mark is there
+	// either way.
+	DetectSecretsBaseline bool `json:"detectSecretsBaseline,omitempty"`
+	// Undecided marks a benchmark check the scanner could not settle and refers to a person, such as
+	// one the benchmark scores as a manual check. It is a check left to review rather than something
+	// the run found: nothing was seen to fail.
+	//
+	// Where two scanners report one check, a copy that reached a verdict is counted in preference to
+	// one that did not, so a check one scanner decided is not ranked by another's referral of it.
+	Undecided bool `json:"undecided,omitempty"`
 	// PriorityFloor explains a band the component's classification alone does not account for.
 	//
 	// Some findings are not bounded by where the component sits. A leaked credential is valid
@@ -83,6 +189,21 @@ type Result struct {
 	// Set only when the floor actually raised the band, so a reader asking "why is this P2 on a
 	// supporting internal component" has the answer in the report rather than in the source.
 	PriorityFloor string `json:"priorityFloor,omitempty"`
+	// PriorityCap is why a band is lower than the finding's severity and context would make it: a
+	// GitHub Actions mutable-tag finding on a reference `.github/workflows/actions.lock` pins to a
+	// commit, held at P3. Set only when the cap lowered the band, so a reader asking why a P3 sits
+	// under a critical component has the answer in the report.
+	PriorityCap string `json:"priorityCap,omitempty"`
+	// SeverityFloor is the minimum severity the finding's control holds its findings at, recorded
+	// only where it raised the rating the band was computed from. A `secrets` finding its scanner
+	// rated medium carries `high` here; one the scanner already rated high or critical carries
+	// nothing, because the floor moved nothing.
+	//
+	// Recorded on the finding so RankedSeverity can be computed from the finding alone. A report
+	// read back from results.sarif, by `draugr diff` or a gate on new findings, has no control
+	// table to consult, and judging it without the floor gives a different verdict from the run
+	// that wrote it.
+	SeverityFloor Severity `json:"severityFloor,omitempty"`
 	// Control names the check this finding came from, sca, sast, secrets. Stamped when a run's
 	// per-control reports are merged into one document.
 	//
@@ -123,6 +244,14 @@ type Result struct {
 	// values.
 	Exposure    string `json:"exposure,omitempty"`
 	Criticality string `json:"criticality,omitempty"`
+	// UpgradePolicy is the largest version step the fix list may propose for this finding's
+	// package, `patch` or `minor`, from the component's fixes.upgrade. Empty means major, the
+	// default. Carried for the reason Exposure is: a report read back without the descriptor gives
+	// the same advice.
+	UpgradePolicy string `json:"upgradePolicy,omitempty"`
+	// UpgradePolicyFrom is the descriptor key that set UpgradePolicy, `config.fixes.upgrade` or
+	// `components["web"].fixes.upgrade`, so the fix list names the setting a reader would change.
+	UpgradePolicyFrom string `json:"upgradePolicyFrom,omitempty"`
 	// Labels are the component's own metadata, carried so a consumer holding many components can
 	// narrow to the ones somebody is answerable for.
 	//
@@ -159,6 +288,59 @@ type Result struct {
 	// resource. Set by the scanners that know, which is those reading a package manifest or an
 	// image's installed set.
 	Package *Package `json:"package,omitempty"`
+	// Module is the downloaded Terraform module a finding lies in, when it lies in one. Its Location
+	// is then the `module` block in the repository that brought the module in, the one line the
+	// repository holds and its maintainer can change, and Module says where in the module the
+	// setting is.
+	Module *Module `json:"module,omitempty"`
+	// PrivilegeDrop is where the entrypoint script of an image a finding says runs as root starts the
+	// application as another user instead. Nil wherever that was not read in the script, which is
+	// every finding but a Dockerfile's "image user should not be root".
+	//
+	// Evidence, never a verdict: the band and the counts stay as they are, and the finding is listed
+	// after the others in its band. Not part of Fingerprint, for the reason Escalation is not.
+	PrivilegeDrop *PrivilegeDrop `json:"privilegeDrop,omitempty"`
+	// Aliases are the other identifiers the scanner reported for this same finding, beside the one
+	// its rule id carries. retire.js names an advisory's CVEs and its GitHub advisory id together,
+	// and a rule id holds one of them; govulncheck names the Go advisory id beside the CVE or GitHub
+	// advisory id it reports; Grype names the vulnerabilities it relates to the match; Trivy names a
+	// language package's other advisory ids, such as the GitHub advisory id, beside the CVE.
+	//
+	// Correlation reads them, so the finding is counted once with another scanner's copy of the flaw
+	// keyed on any of them, and so does the fold of a reachability verdict onto that copy. Only what
+	// the scanner said about this one finding, never an identifier looked up afterwards: two
+	// advisories a database links are not always one flaw, and only the scanner reporting the
+	// finding is asserting that its identifiers are.
+	//
+	// One exception, in correlation alone: a finding that names no CVE joins another scanner's copy
+	// keyed on the CVE its CVELookup holds, where that lookup answered from one record and the record
+	// lists exactly one CVE among its aliases, the Go vulnerability database's statement that the two
+	// ids are one vulnerability. The copies must still share the component, the repository or image, and
+	// the package and its version, and come from two scanners. The reachability fold reads Aliases alone.
+	//
+	// Not part of Fingerprint, for the reason Package is not. Kept in the cache, so a cached scan
+	// correlates as a fresh one does, and not written to results.sarif, which carries the
+	// correlation they decided.
+	Aliases []string `json:"aliases,omitempty"`
+	// CVELookup is the CVEs Draugr found for this finding in an advisory database, where neither its
+	// rule id nor its Aliases name one, and the record that lists them. KEV and EPSS are keyed on a
+	// CVE, so a finding named only by its Go advisory id is otherwise one neither can raise.
+	//
+	// Apart from Aliases, which are only what the scanner stated: a reader, and correlation, can tell
+	// an identifier the scanner asserted from one looked up afterwards. Set only where exactly one
+	// record answers, and never from a record other than the one the finding names.
+	CVELookup *CVELookup `json:"cveLookup,omitempty"`
+	// Objects are the things at fault, each named as the message names it, for a finding that
+	// stands for every object failing one check: a Kubernetes check reported once per cluster with
+	// its offending pods listed in the message.
+	//
+	// The message of such a finding changes whenever one object joins or leaves the list, so a
+	// comparison keyed on the message alone takes a check that still fails for a check that was
+	// fixed and a new one. `draugr diff` reads these instead, to tell a check that gained an object
+	// from one nothing changed in. Every object, never the shortened list a message may print.
+	//
+	// Not part of Fingerprint: the message already carries what they add within one run.
+	Objects []string `json:"objects,omitempty"`
 	// Image is the container image a finding is about, for the scanners that scan one.
 	//
 	// It travels on the finding rather than being recovered from the component afterwards,
@@ -210,6 +392,16 @@ type Result struct {
 	// reported but not counted: it does not reach Counts, the verdict, or the fix-first list.
 	// Nil for an active finding.
 	Suppression *Suppression `json:"suppression,omitempty"`
+	// Rating is set when the scanner published its own rating of this finding beside the SARIF
+	// level, and that rating decided the severity. Nil where the level or a numeric score did.
+	Rating *Rating `json:"rating,omitempty"`
+	// DistroRating is the distribution's own rating of the flaw in the package it built, where that is
+	// lower than the severity of the score Draugr ranks the finding by. Shown and never ranked on: a
+	// distribution rating a flaw low is a statement about its build, for a person to weigh. Nil on a
+	// finding about anything but an operating system package, and wherever the two agree.
+	//
+	// Not part of Fingerprint, for the reason Escalation is not.
+	DistroRating *DistroRating `json:"distroRating,omitempty"`
 	// Escalation is set when exploitability enrichment raised this finding's severity, and says
 	// which signal did it. Nil when nothing moved it.
 	//
@@ -218,16 +410,97 @@ type Result struct {
 	// conclusion and withholds its premise is a hint rather than evidence, and "critical because CISA
 	// observed this being exploited, as of a date you can check" is the premise.
 	Escalation *Escalation `json:"escalation,omitempty"`
+	// Exploited is the catalog of observed exploitation that lists this finding's CVE, CISA's KEV,
+	// with the day it was fetched. Set whether or not the listing moved the severity. Nil where the
+	// CVE is not listed or no catalog was consulted.
+	//
+	// Kept apart from Escalation, which records that a band moved. A finding the scanner already
+	// rated critical is listed and moves nothing, and the fix list still orders the action that
+	// clears it first in its band.
+	Exploited *Match `json:"exploited,omitempty"`
 	// Reachability is set when a reachability analyzer covered this finding's dependency, and
 	// says whether this project's code can actually reach the vulnerable code. Nil when no
 	// analyzer ran; ReachabilityUnknown when one ran but could not tell.
 	//
 	// Only ever set on a finding about a dependency, so it is nil wherever Package is.
 	Reachability *Reachability `json:"reachability,omitempty"`
+	// Shipped is what the binaries built from the finding's dependency file install of its package,
+	// where the component declares images and a binary in one was built from that file. Nil wherever
+	// no binary was paired with the file.
+	Shipped *Shipped `json:"shipped,omitempty"`
 	// Correlation is set when more than one scanner reported this same flaw: on the finding that
 	// is counted it names who else found it, and on the others it names the one they are counted
 	// under. Nil when only one scanner reported it.
 	Correlation *Correlation `json:"correlation,omitempty"`
+	// CWE are the CWE ids of the flaw, such as CWE-79, where a converter that may set them stated
+	// them, or a tool's own file names them, as Checkmarx's, GitLab's, Semgrep's JSON, SonarQube's
+	// and Veracode Pipeline Scan's do. Empty on every other finding.
+	CWE []string `json:"cwe,omitempty"`
+	// Converter is set on every finding read from a converter's file, and says which converter wrote
+	// it, under which contract, from which file, and which of Draugr's properties it set. Nil on
+	// every other finding.
+	//
+	// A converter's properties are trusted because the descriptor declared it, and the stamp is what
+	// lets a reader see which properties rest on that trust rather than on a scanner's own output.
+	Converter *Converter `json:"converter,omitempty"`
+	// WriteAccess is what Draugr read in the workflow of a GitHub Actions shell-injection finding:
+	// the values its step inserts into the script where only people with write access to the
+	// repository set each of them, which marks the finding AsideWriteAccess, or why the finding keeps
+	// its band. Nil on every other finding.
+	WriteAccess *WriteAccess `json:"writeAccess,omitempty"`
+}
+
+// WriteAccess is how Draugr read the step a GitHub Actions shell-injection finding is on. One of
+// its fields is set: Values where the finding is marked AsideWriteAccess, NotLowered where it
+// keeps its band.
+type WriteAccess struct {
+	// Values are the `${{ }}` expressions the step inserts into its script, each once, in the order
+	// the script first inserts them, such as `github.event_name` and `inputs.version`.
+	Values []string `json:"values,omitempty"`
+	// NotLowered is why the finding keeps its band, such as "a workflow in this repository
+	// dispatches workflows: .github/workflows/bot.yml".
+	NotLowered string `json:"notLowered,omitempty"`
+}
+
+// Converter records that a declared converter wrote a finding, and what it set on it.
+type Converter struct {
+	// Name is the converter's name, as the descriptor declares it and the file states it.
+	Name string `json:"name"`
+	// Version is the converter's own version, where the file states one.
+	Version string `json:"version,omitempty"`
+	// Contract is the contract version the file follows.
+	Contract int `json:"contract"`
+	// SHA256 is the SHA-256 of the file Draugr read.
+	SHA256 string `json:"sha256"`
+	// Set are the properties the converter set on this finding, such as package and cwe. Empty where
+	// it set none, and the finding is only what the tool reported.
+	Set []string `json:"set,omitempty"`
+	// Raise is the band the converter asked the finding be ranked at least at, nil where it asked
+	// none. The priority's floor says whether it moved the band.
+	Raise *Raise `json:"raise,omitempty"`
+}
+
+// RaiseNote is what a finding's PriorityFloor says where the converter's raise moved its band:
+// "raised to P1 by converter acme-deps, on the internal exploited list". Empty where it asked none.
+func (c *Converter) RaiseNote() string {
+	if c == nil || c.Raise == nil {
+		return ""
+	}
+	return "raised to " + c.Raise.Priority + " by converter " + c.Name + ", " + c.Raise.Reason
+}
+
+// RaisedByConverter reports whether the finding's band is where it is because a declared
+// converter's raise moved it, rather than a control's floor.
+func (r Result) RaisedByConverter() bool {
+	return r.PriorityFloor != "" && r.PriorityFloor == r.Converter.RaiseNote()
+}
+
+// Raise is a band a converter asked a finding be ranked at least at, and why.
+type Raise struct {
+	// Priority is the band, P1 to P4.
+	Priority string `json:"priority"`
+	// Reason is why, in the converter's words.
+	Reason string `json:"reason"`
 }
 
 // Remediation says who can resolve a finding and by what kind of action. It is the answer to
@@ -246,8 +519,10 @@ const (
 	// still counted, never presented as something to go and fix, because telling a reader to change a
 	// file on a control plane they cannot reach is worse than saying nothing.
 	RemediationExternal Remediation = "external"
-	// RemediationNone: no fix is published anywhere, and the thing it is in is the reader's.
-	// Mitigation or acceptance, rather than an upgrade.
+	// RemediationNone: no package version clears it, and the thing it is in is the reader's. For a
+	// package, no fix is published anywhere: mitigation or acceptance, rather than an upgrade. A
+	// finding about no package, in the reader's own code, configuration or a committed secret, has it
+	// too, and is cleared by an edit the reader makes.
 	RemediationNone Remediation = "none"
 )
 
@@ -287,6 +562,35 @@ type Layer struct {
 	CreatedBy string `json:"createdBy,omitempty"`
 }
 
+// Module is a downloaded Terraform module a finding lies in.
+type Module struct {
+	// Source is the module block's `source`, such as terraform-aws-modules/s3-bucket/aws.
+	Source string `json:"source"`
+	// Version is the block's `version`, empty where it gives none.
+	Version string `json:"version,omitempty"`
+	// File and Line are where in the module the finding is, the path relative to the module.
+	File string `json:"file,omitempty"`
+	Line int    `json:"line,omitempty"`
+}
+
+// PrivilegeDrop is the line of an image's entrypoint script that starts the application as a user
+// other than root, on every path a start as root takes through the script.
+//
+// It answers a check that reads only the Dockerfile. A Dockerfile without `USER` runs its entrypoint
+// as root, and a script that chowns a volume and then hands over with `exec su-exec app "$@"` needs
+// to start that way. The record says which line of which file hands over, so a reader can check it.
+type PrivilegeDrop struct {
+	// Command is the program that switches user: su-exec, gosu, setpriv, runuser, s6-setuidgid or
+	// chpst.
+	Command string `json:"command"`
+	// User is the user it switches to, as the script writes it with its quotes removed: `app`,
+	// `1000:1000` or `$PUID:$PGID`.
+	User string `json:"user"`
+	// File is the script, relative to the repository root, and Line the line of the switch.
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
 // Package is the dependency a finding is about.
 //
 // Scanners have always known this and only ever said it in prose. Trivy's message reads "Package:
@@ -308,6 +612,12 @@ type Package struct {
 	// a different and more alarming answer than "unknown", and the reason this is reported rather
 	// than inferred from the absence of a fix.
 	FixedVersion string `json:"fixedVersion,omitempty"`
+	// FixedRelease is the one release to move to: of the releases FixedVersion names, one per release
+	// line where a scanner lists several, the lowest that clears the finding by the package's own
+	// ecosystem's order. A scan sets it. Empty where there is no fix, where FixedVersion names several
+	// releases for an ecosystem Draugr does not order, and, in one it does, where a version cannot be
+	// read or none is newer than Version, so a reader can tell a chosen release from the first of a list.
+	FixedRelease string `json:"fixedRelease,omitempty"`
 	// PURL is the package URL, e.g. "pkg:pypi/flask@0.12.2". The one identifier that is portable
 	// across ecosystems and the one every consumer of this asked for first.
 	PURL string `json:"purl,omitempty"`
@@ -315,6 +625,43 @@ type Package struct {
 	// "npm", "gem". A name alone is ambiguous. There is a `request` on npm and a `requests` on PyPI,
 	// and neither is the other.
 	Ecosystem string `json:"ecosystem,omitempty"`
+	// Dev says the manifest declares the package as a development dependency only: a test runner, a
+	// build tool, a linter. False where the scanner reported it as a runtime dependency, and where
+	// the scanner cannot tell the two apart, so false is not a claim that it ships.
+	Dev bool `json:"dev,omitempty"`
+	// Provided says the manifest declares the package as supplied by the runtime the application is
+	// deployed into: a pom.xml dependency in Maven's provided or system scope, which is compiled
+	// against and left out of what is packaged. False where the manifest puts it on the
+	// application's own classpath, and where nothing read the manifest's scope.
+	Provided bool `json:"provided,omitempty"`
+	// CPEMatch says the scanner matched the package to the advisory only through a CPE, a product
+	// identifier it built from the package's name and version, and found no advisory for the package
+	// in its own ecosystem. A package named like a product then inherits that product's advisories at
+	// whatever version it carries. False where any match of the finding used the package's ecosystem,
+	// and on a binary the scanner identified by its contents, where the CPE is the only identifier.
+	CPEMatch bool `json:"cpeMatch,omitempty"`
+	// Own says the package is the project itself rather than a dependency: the root of a
+	// package-lock.json, a Cargo workspace member, a Dart package that is never published, a pod
+	// taken from a directory of the repository. Its name can still be a published package's, and a
+	// scanner then matches it against that package's advisories. False for every package the
+	// project fetches from somewhere else.
+	Own bool `json:"own,omitempty"`
+	// Range is the version requirement Version was read from, where the manifest states a range
+	// rather than a pin: `>=10.4,<11` in a requirements.txt, written without spaces, read as 10.4.
+	// Version is then the lowest release the range admits, which is not necessarily what installs; a
+	// lockfile beside the manifest says what does. Empty where the version was pinned, and wherever
+	// the scanner read no range.
+	Range string `json:"range,omitempty"`
+	// Affected is the range of versions an advisory affects, as the service that reported the
+	// finding wrote it, on a finding that names no installed version: a Dependabot alert's
+	// `>= 2.0-beta9, < 2.15.0`. Correlation reads it to tell whether a native scanner's copy of the
+	// same advisory, which names the version installed, is the same flaw. Empty wherever a version
+	// was read.
+	Affected string `json:"affected,omitempty"`
+	// Upstream is the source package the scanner matched the advisory through, where that is the
+	// kernel source of a kernel headers package: `linux` for Debian's linux-libc-dev. Set with
+	// Result.Aside AsideKernelHeaders and empty on every other package.
+	Upstream string `json:"upstream,omitempty"`
 }
 
 // Escalation records that exploitability data raised a finding's severity, and on what grounds.
@@ -344,6 +691,54 @@ type Escalation struct {
 	// counting how often a dataset reached a finding reads EPSS as having done less than it did, by
 	// an amount nothing in the record reveals.
 	AlsoMatched []Match `json:"alsoMatched,omitempty"`
+	// CVE is the CVE the dataset matched, where the finding's rule id names none and the CVE came
+	// from its aliases. Empty where the rule id names it, which is then the CVE matched.
+	//
+	// A finding named by its advisory, `GHSA-4rgh-jx4f-qfcq-http`, raised on KEV says nothing a
+	// reader can look up in the catalog, which lists CVEs.
+	CVE string `json:"cve,omitempty"`
+}
+
+// Rating is a scanner's own rating of a finding, finer than the SARIF level it also wrote, and the
+// severity a table written for that scanner gives it.
+//
+// A SARIF level has three rungs and gives no reason for the one it picks. Semgrep publishes each
+// rule's impact and likelihood, and Bandit each result's severity and confidence, and both still
+// write `error` for a confirmed injection and for a pattern flagged only for review, which a level
+// reads as the same severity.
+//
+// The scanner's words are kept beside the conclusion, the way Escalation keeps From beside To: the
+// level stays what the scanner wrote, and a reader can check the severity against the fields it was
+// read from. Deliberately not part of Fingerprint, for the reason Escalation is not.
+//
+// One control replaces the level: `secrets` reports every finding at `error`, the value code
+// scanning and JUnit read. Where the scanner's level was what rated the finding, the control keeps
+// it here first, as the severity that level gives and the field "level", with no Detail.
+type Rating struct {
+	// Severity is the band the scanner's table gives the rating.
+	Severity Severity `json:"severity"`
+	// Detail is the part of the rating that decided Severity, as the report prints it:
+	// "impact high · likelihood high". Empty for a level kept by the control that replaced it.
+	Detail string `json:"detail,omitempty"`
+	// Fields are the rating fields the scanner published, under the scanner's own names and
+	// with the scanner's own values: "impact": "HIGH".
+	Fields map[string]string `json:"fields,omitempty"`
+}
+
+// DistroRating is a distribution's rating of one flaw in a package it builds, beside the score the
+// finding ranks by, so a reader deciding whether to accept the finding sees both.
+type DistroRating struct {
+	// Distro is the distribution as a sentence names it: "Debian".
+	Distro string `json:"distro"`
+	// Severity is its rating, in the four words the scanner maps every distribution's own onto.
+	Severity Severity `json:"severity"`
+	// URL is the distribution's page for the CVE. Empty where Draugr knows of none.
+	URL string `json:"url,omitempty"`
+	// ScoreSource is who published the higher CVSS score, as a sentence names them: "NVD", "Red Hat".
+	ScoreSource string `json:"scoreSource,omitempty"`
+	// Score is that score. Kept here because the finding's own may be another scanner's, where two
+	// reported the flaw and the copy counted is not the one that read the rating.
+	Score float64 `json:"score,omitempty"`
 }
 
 // Match is a dataset that applied to a finding.
@@ -358,11 +753,40 @@ type Match struct {
 	Detail string `json:"detail"`
 	// AsOf is the day the data was fetched, as YYYY-MM-DD.
 	AsOf string `json:"asOf,omitempty"`
+	// CVE is the CVE the dataset matched, where the finding's rule id names none, as on Escalation.
+	CVE string `json:"cve,omitempty"`
+}
+
+// CVELookup is a finding's CVEs as an advisory database lists them, and where that came from.
+//
+// Recorded whole, so a reader of a `GO-…` row raised on KEV can open the record that named the CVE
+// and check it, as they can check the KEV listing by its date.
+type CVELookup struct {
+	// CVEs are the CVEs the record lists as its aliases, in the record's order.
+	CVEs []string `json:"cves"`
+	// ID is the identifier the finding named and the lookup was keyed on: a Go advisory id, or a
+	// GitHub advisory id the database lists as an alias.
+	ID string `json:"id"`
+	// Record is the database record that lists the CVEs, `GO-2020-0001`.
+	Record string `json:"record"`
+	// Dataset names the database, as the run's `consulted` names it: "govulndb".
+	Dataset string `json:"dataset"`
+	// AsOf is the day the copy was fetched, as YYYY-MM-DD.
+	AsOf string `json:"asOf,omitempty"`
+	// Source names the database the record came from, where the dataset gathers several, as an
+	// OSV.dev one does: "GitHub Advisory Database", "RustSec Advisory Database".
+	Source string `json:"source,omitempty"`
+	// License is the license the record is published under, as an SPDX id: "CC-BY-4.0".
+	License string `json:"license,omitempty"`
+	// LicenseURL is the license's deed.
+	LicenseURL string `json:"licenseUrl,omitempty"`
+	// URL links the record, where its source is credited.
+	URL string `json:"url,omitempty"`
 }
 
 // ReachabilityState says whether this project's own code can reach a dependency's vulnerable
 // code. Three values rather than two, because the third is the one that keeps the other two
-// honest.
+// honest, and a fourth that is evidence rather than a verdict.
 type ReachabilityState string
 
 const (
@@ -383,6 +807,16 @@ const (
 	// "we did not check" into "you are fine". Which is the failure this codebase refuses everywhere
 	// else. A tool that cannot say which of the two it means may only report this.
 	ReachabilityUnknown ReachabilityState = "unknown"
+	// ReachabilityNotBuilt means the analyzer read the build it analyzed and the dependency is in
+	// none of the packages that build compiled. Build names the platforms and build tags read.
+	//
+	// A state of its own rather than unreachable with a weaker method, so that everything which
+	// counts, ranks or marks unreachable findings leaves it alone without a case of its own. It
+	// moves nothing: the platforms analyzed may not be every platform the module ships for, and a
+	// dependency compiled only for one nobody analyzed is still in that binary. Lowering on it would
+	// take the safer reading of a build nobody looked at. It is shown beside the finding, and the
+	// finding is ranked as though no analyzer had spoken.
+	ReachabilityNotBuilt ReachabilityState = "not-built"
 )
 
 // Reachability records whether this project's code can reach a dependency's vulnerable code,
@@ -423,6 +857,44 @@ type Reachability struct {
 	// revision of the code and stops being true when the code changes, so a claim without a date
 	// is not one a reader can check.
 	AsOf string `json:"asOf,omitempty"`
+	// Platforms are the platforms, as GOOS/GOARCH, whose build the verdict was reached over, where
+	// it was not the machine's own: a call into the vulnerable code from a file behind
+	// `//go:build windows`, found on Linux by a run for windows/amd64. Empty for a verdict over the
+	// machine's own build.
+	Platforms []string `json:"platforms,omitempty"`
+	// Build is the build a ReachabilityNotBuilt or ReachabilityUnreachable state was read from, and nil
+	// for any other state. A
+	// module missing from a build is missing from that build only: one built only under a tag nobody
+	// set, or only for a platform nobody analyzed, is still in somebody's binary, so the evidence
+	// names what it looked at.
+	Build *AnalyzedBuild `json:"build,omitempty"`
+}
+
+// AnalyzedBuild is the build an analyzer compiled: the platforms it built for and the build tags set
+// beyond the go command's defaults.
+type AnalyzedBuild struct {
+	// Platforms are the platforms, as GOOS/GOARCH, the machine's own first.
+	Platforms []string `json:"platforms"`
+	// Tags are the build tags set, from `-tags` in GOFLAGS. Empty means none beyond the defaults.
+	Tags []string `json:"tags,omitempty"`
+}
+
+// PackageVerdict is a reachability verdict about every finding on one package declared in one
+// dependency file, rather than about one advisory.
+//
+// An analyzer reports advisories only for what it analyzed, so a package it never compiled has no
+// finding of its own for a verdict to travel on. The verdict about that package travels here, and
+// the engine moves it onto the findings other scanners reported for the package in that file.
+type PackageVerdict struct {
+	// Repository and Component say whose file it is, stamped after the scan as an Input's are.
+	Repository string `json:"repository,omitempty"`
+	Component  string `json:"component,omitempty"`
+	// Path is the dependency file that declares the package, relative to the repository root.
+	Path string `json:"path"`
+	// Package is the package's name as the file declares it: a Go module path.
+	Package string `json:"package"`
+	// Reachability is the verdict.
+	Reachability Reachability `json:"reachability"`
 }
 
 // CallPath is one route from this project's code to a vulnerable symbol, ordered caller first
@@ -484,6 +956,59 @@ type Observation struct {
 	// report decides what is worth showing; the record does not get to be selective.
 	Severity Severity `json:"severity,omitempty"`
 	Score    float64  `json:"score,omitempty"`
+	// Location is the file this copy is in, for the row that names the counted copy's. Not written:
+	// each copy is a result of its own in the report, with its location.
+	Location string `json:"-"`
+}
+
+// ImportScanner is the name of Draugr's scanner that reads a SARIF file another tool wrote, which
+// the engine stamps as the Scanner of every finding read from one.
+const ImportScanner = "sarif-import"
+
+// The keys of the counts the import scanner records in its Provenance.Detail, each a decimal count of
+// one file's findings in one component, present only where it is above zero.
+const (
+	// ImportOutsidePaths counts the findings left out because their file is outside the paths: of
+	// the repository they were placed in.
+	ImportOutsidePaths = "outsidePaths"
+	// ImportIgnored counts the findings left out because the repository's ignore: matches their file.
+	ImportIgnored = "ignored"
+	// ImportNotScoped counts the findings kept whole in a component whose repositories declare paths:
+	// or ignore:, because the file establishes no one repository whose scope would apply.
+	ImportNotScoped = "notScoped"
+	// ImportUnbound is, for an import of a service's alerts that nothing binds to the commit the
+	// run reads, the sentence its unbound-imports caveat says why in. Not a count.
+	ImportUnbound = "unbound"
+	// ImportFolded counts the findings that repeated another of the file's in every respect its
+	// fingerprint compares, and were counted once.
+	ImportFolded = "folded"
+)
+
+// ImportAnalysesElsewhere is the key of the import scanner's provenance field naming the code-scanning
+// analyses GitHub last ran at another commit than the one the run reads. Reports show it only with
+// the evidence, since the commit field already counts them.
+const ImportAnalysesElsewhere = "analyses"
+
+// Reporter names who gave an account of a finding, for telling one flaw's copies apart: the tool,
+// and for a finding read from another tool's file, the tool marked as imported, with the format
+// where the file is the tool's own JSON: `imported trivy (trivy-json)`.
+//
+// The tool's name alone does not tell them apart. Semgrep's file names its tool `Semgrep OSS`, as
+// the Semgrep that Draugr runs does, and the two are separate runs that each found the flaw. Under
+// one name they would read as one scanner's two findings, which correlation keeps apart, and a row
+// counting one would name the other as itself.
+func (r Result) Reporter() string {
+	if r.Scanner != ImportScanner {
+		return r.Tool
+	}
+	name := "imported"
+	if r.Tool != "" {
+		name += " " + r.Tool
+	}
+	if r.ImportFormat != "" {
+		name += " (" + r.ImportFormat + ")"
+	}
+	return name
 }
 
 // Correlated reports whether another scanner's finding is the one being counted for this flaw.
@@ -502,10 +1027,6 @@ type Suppression struct {
 	// Justification is the reason the Saga gave. Required by Draugr even though SARIF allows
 	// it to be absent.
 	Justification string `json:"justification"`
-	// AcceptedBy is who decided this was acceptable, when the exclusion said. Empty means the
-	// suppression is unattributed, reported as such, because "who decided" is half the question an
-	// auditor is asking and a blank is an answer worth seeing.
-	AcceptedBy string `json:"acceptedBy,omitempty"`
 	// Expires is when the acceptance lapses, as YYYY-MM-DD. Empty means it does not.
 	Expires string `json:"expires,omitempty"`
 	// VEXStatus is what the exclusion declared this suppression means as a claim about the product:
@@ -524,7 +1045,7 @@ type Suppression struct {
 	// an auditor can ask them rather than you.
 	Origin string `json:"origin,omitempty"`
 	// Author is who asserted an imported claim, the VEX document's author. Empty for a descriptor
-	// rule, where AcceptedBy already answers "who decided".
+	// rule, whose author is the git history of the line Source and Line name.
 	Author string `json:"author,omitempty"`
 	// Asserted is when an imported claim was made, as the document wrote it. A supplier's
 	// statement is made on a date they chose, and a year-old `not_affected` about a package that
@@ -538,6 +1059,41 @@ type Suppression struct {
 	// authorized each one, otherwise composition trades a long descriptor for an unanswerable one,
 	// which is the worse of the two.
 	Source string `json:"source,omitempty"`
+	// StatementID is, for an imported claim, the statement's id within its VEX document, where the
+	// supplier gave one. Empty for a descriptor rule, and for a statement with no id.
+	StatementID string `json:"statementId,omitempty"`
+	// Digest is, for an imported claim, the sha256 of the VEX document as read, so a reader can tell
+	// which revision of a document excused the finding. Empty for a descriptor rule.
+	Digest string `json:"digest,omitempty"`
+	// Line is the line in Source the exclusion starts at, for a descriptor rule. Zero where it is
+	// not known. Source and Line together name the exclusion that set the finding aside, which is
+	// how report.json's descriptor.exclusions[] entry for it, and its git history, is found.
+	Line int `json:"line,omitempty"`
+	// Service is the service an imported finding was dismissed in, such as GitHub code scanning,
+	// where a person dismissed the alert there rather than a file recording a suppression. Author is
+	// then who dismissed it, Asserted when, and Source the alert. Empty for a suppression read from a
+	// file and for every one Draugr makes.
+	Service string `json:"service,omitempty"`
+}
+
+// Where says where a tool recorded that it suppressed a finding: dismissed in GitHub's service for an
+// alert dismissed there, set aside in another service for a decision made there, and otherwise as
+// SuppressedIn reads the kind.
+func (s Suppression) Where() string {
+	switch {
+	case GitHubService(s.Service):
+		return "dismissed in " + s.Service
+	case s.Service != "":
+		return "set aside in " + s.Service
+	}
+	return "suppressed " + SuppressedIn(s.Kind)
+}
+
+// GitHubService says whether a suppression's service is one of GitHub's, code scanning or
+// Dependabot, whose alerts a person dismisses on GitHub. Another service an import reads, such as
+// SonarQube, has its own words for the decision, and a statement about it says set aside.
+func GitHubService(service string) bool {
+	return strings.HasPrefix(service, "GitHub") || service == "Dependabot"
 }
 
 // Where a suppression's decision came from, for Suppression.Origin.
@@ -560,7 +1116,9 @@ const (
 	// Read off the absence of Draugr's own record rather than detected, because the alternative is
 	// a parser per scanner per comment syntax, all of them guessing at what the tool meant. Which
 	// of the two a scanner's suppression is comes from SARIF's own `kind`, a required field, so
-	// nothing here infers it either.
+	// nothing here infers it either. The one exception is gosec's scanner, which marks a result
+	// under a golangci-lint `nolint` directive naming gosec itself: golangci-lint, which most Go projects run gosec through,
+	// reads that directive, and gosec on its own does not.
 	//
 	// The weakest of the four, and kept apart for that reason. A descriptor rule was reviewed by
 	// whoever owns the descriptor and a supplier's claim is answerable by the supplier; this one
@@ -580,10 +1138,71 @@ const (
 	// SARIF calls this kind `external`, which is also what Draugr writes for its own; ours are told
 	// apart by the record they carry, never by the kind.
 	OriginScanner = "scanner"
+	// OriginSetting is a class of findings a control's setting sets aside, such as
+	// config.controls.sca.devDependencies setting aside the findings in development dependencies.
+	//
+	// Apart from OriginSaga because nobody judged the finding: the setting names a kind of
+	// finding, and Source names the setting rather than a file. It still lives in the descriptor or
+	// is the setting's default, so it is answerable here, and a reader changes it by editing the key.
+	OriginSetting = "setting"
 )
+
+// JustificationDevDependency is the reason recorded on a finding that
+// config.controls.sca.devDependencies set aside.
+const JustificationDevDependency = "development dependency"
+
+// JustificationProvidedByRuntime is the reason recorded on a finding that
+// config.controls.sca.providedDependencies set aside.
+const JustificationProvidedByRuntime = "provided by the runtime"
+
+// JustificationCPEMatch is the reason recorded on a finding that a control's cpeMatches set aside.
+const JustificationCPEMatch = "matched by CPE only"
+
+// JustificationOwnPackage is the reason recorded on a finding that config.controls.sca.ownPackages
+// set aside.
+const JustificationOwnPackage = "the project's own package"
+
+// JustificationDetectSecretsBaseline is the reason recorded on a finding that
+// config.controls.secrets.detectSecretsBaselines set aside.
+const JustificationDetectSecretsBaseline = "a hash in a detect-secrets baseline" // #nosec G101 -- a reason phrase naming a file format, not a credential
+
+// The values of Result.Aside.
+const (
+	// AsideGenerated marks a finding in a Go file whose header says a generator wrote it, the
+	// `// Code generated ... DO NOT EDIT.` line the go command defines. The fix is in the generator.
+	AsideGenerated = "generated"
+	// AsideTooling marks a finding in a dependency file of a tool the developers install rather than
+	// of the application: one under `.config/mise/`, or the go.mod or go.sum of a Go module that
+	// builds nothing but tools. The tool still runs on their machines and in CI.
+	AsideTooling = "tooling"
+	// AsidePinned marks a GitHub Actions mutable-tag finding on a `uses:` reference that the
+	// repository's `.github/workflows/actions.lock` pins to a commit for that workflow, or, in a
+	// composite action in the same repository, for every workflow that calls the action.
+	AsidePinned = "pinned"
+	// AsideKernelHeaders marks a finding on a kernel headers package in an image, such as Debian's
+	// linux-libc-dev, that the scanner matched to a kernel advisory through the kernel source package
+	// it is built from, which Package.Upstream names. The package holds the kernel's headers for
+	// building programs and none of the kernel's code, and a container runs its host's kernel.
+	AsideKernelHeaders = "kernel-headers"
+	// AsideWriteAccess marks a GitHub Actions shell-injection finding whose step inserts into its
+	// script only values that people with write access to the repository set, which
+	// Result.WriteAccess names: the event's name, the kind of ref, and inputs of a workflow
+	// dispatched by hand or called only by workflows that pass such values.
+	AsideWriteAccess = "write-access"
+)
+
+// JustificationNonShipping is the reason recorded on a finding that a control's nonShippingPaths
+// set aside, such as config.controls.iac.nonShippingPaths.
+const JustificationNonShipping = "in docs, examples or tests"
 
 // Suppressed reports whether this finding was excluded, by a Saga rule or by an imported claim.
 func (r Result) Suppressed() bool { return r.Suppression != nil }
+
+// SetAsideBySetting reports whether a control's setting set this finding aside rather than a rule
+// naming it: OriginSetting.
+func (r Result) SetAsideBySetting() bool {
+	return r.Suppression != nil && r.Suppression.Origin == OriginSetting
+}
 
 // SilencedInSource reports whether a suppression came from a directive in the code rather than
 // from a decision anybody recorded.
@@ -602,6 +1221,40 @@ func (r Result) SetAsideByScanner() bool {
 		(r.Suppression.Origin == OriginTool || r.Suppression.Origin == OriginScanner)
 }
 
+// SetAsideInImport reports whether Draugr set this finding aside because the tool that wrote an
+// imported SARIF file suppressed it, in a comment in the code or in its own settings.
+//
+// Apart from the scanners Draugr runs, because the reader's question is which tool to go and look
+// in, and for an imported finding that is a tool this run never started.
+func (r Result) SetAsideInImport() bool {
+	return r.Scanner == ImportScanner && r.SetAsideByScanner()
+}
+
+// SuppressedIn says where a tool recorded that it suppressed a finding, from the SARIF kind it
+// wrote: in a comment in the code for inSource, and in the tool's own settings for anything else,
+// as scannersOwn reads the kind.
+func SuppressedIn(kind string) string {
+	if kind == "inSource" {
+		return "in a comment in the code"
+	}
+	return "in the tool's own settings"
+}
+
+// WhoNotRecorded is who suppressed a finding, as a reader is shown it where the tool recorded
+// nobody. A SARIF suppression has no field for a person, and saying so tells an unknown author apart
+// from a field the report left out.
+const WhoNotRecorded = "who: not recorded by the tool"
+
+// GivenReason is a tool's justification for suppressing a finding as a reader is shown it, or that
+// it gave none. SARIF makes the justification optional, and a blank would read as a reason the report
+// failed to carry.
+func GivenReason(justification string) string {
+	if strings.TrimSpace(justification) == "" {
+		return "no reason given"
+	}
+	return "reason: " + justification
+}
+
 // Imported reports whether the decision to suppress came from outside this project.
 //
 // Worth asking separately from Suppressed: the two are counted apart in the report, because "we
@@ -614,7 +1267,7 @@ func (r Result) Imported() bool {
 // Fingerprint is a stable identifier for deduplication: two results with the same
 // fingerprint are considered the same finding.
 func (r Result) Fingerprint() string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{
+	parts := []string{
 		r.Tool, r.RuleID, string(r.Level), r.Message,
 		r.Location.URI, strconv.Itoa(r.Location.StartLine),
 		// The component is part of the identity, not decoration. Two components sharing a repository
@@ -627,8 +1280,34 @@ func (r Result) Fingerprint() string {
 		// fragment may contribute one from another project entirely. Two of them with the same file at
 		// the same line are two findings, one leaked credential per repository, not one between them.
 		r.Repository,
-	}, "\x00")))
+	}
+	// A finding inside a downloaded module is located at the block that calls the module, and every
+	// finding of one rule in that module would share the block's line. Where in the module each is
+	// tells them apart. Added only for such a finding, so no other finding's identity moves.
+	if r.Module != nil {
+		parts = append(parts, r.Module.Source, r.Module.File, strconv.Itoa(r.Module.Line))
+	}
+	if pkg := r.ImportedPackage(); pkg != "" {
+		parts = append(parts, pkg)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+// ImportedPackage is the package, name and version, that a dependency finding read from an imported
+// file is about, and "" for any other finding, for an identity that has to tell two such findings
+// apart.
+//
+// A tool's file may place every dependency finding at one line, Trivy's SARIF at the manifest's first,
+// and name the package only in a message the import replaces with the advisory's title. One advisory
+// in two packages is then two results alike in rule, place and message, and the package is all that
+// tells them apart. Draugr's own scanners name the package in each dependency finding's message, so
+// only an imported finding takes the package, and no native finding's identity moves.
+func (r Result) ImportedPackage() string {
+	if r.Scanner != ImportScanner || r.Package == nil || r.Package.Name == "" {
+		return ""
+	}
+	return r.Package.Name + "@" + r.Package.Version
 }
 
 // Report is a set of findings, normalized to SARIF semantics. Tool names the primary
@@ -637,6 +1316,22 @@ func (r Result) Fingerprint() string {
 type Report struct {
 	Tool    string   `json:"tool,omitempty"`
 	Results []Result `json:"results"`
+	// AutomationID is the analysis the log's first run names in automationDetails.id, read back by
+	// FromSARIF and FromSARIFFile, and empty where it names none. A file made from this report, the
+	// new findings of a pull request among them, can then be filed in code scanning under the same
+	// category as the scan it came from.
+	//
+	// Read only: MarshalSARIF writes no automationDetails from it, and MarshalOptions.AutomationID
+	// does, because which analysis a file is belongs to whoever writes the file. A report read from an
+	// imported log would otherwise file the scan that merged it under the imported tool's category.
+	// Left out of Draugr's own JSON, since it describes the log the report was read from rather than
+	// any finding.
+	AutomationID string `json:"-"`
+	// ScanErrors are the controls the run could not run, each with what stopped it, read back by
+	// FromSARIF from the scan-error notifications Draugr writes, and nil where there were none. A
+	// control with no findings and no entry here ran and found nothing; one with an entry was not
+	// read at all. Read only, like AutomationID: MarshalOptions.Notifications writes them.
+	ScanErrors map[string][]string `json:"-"`
 	// Rules is the metadata the scanner published about the rules it applied, keyed by rule id. A
 	// result names its rule; the rule is what explains it. Carrying this through is what lets a
 	// reader, in a terminal, an editor, or a pull request. Find out what "DS-0002" means. Not every
@@ -670,6 +1365,11 @@ type Report struct {
 	// consulted" without this. And silence reads as the second, which makes the whole ranking look
 	// like it came from nowhere.
 	Consulted []Consulted `json:"consulted,omitempty"`
+	// UnsettledChecks are the checks a scanner left for a person rather than decided. They are not
+	// findings: nothing was seen to fail, and nothing in the target clears them, so they are kept out
+	// of Results, the band counts and the gate, and listed here so the person who does the review
+	// can find them.
+	UnsettledChecks []UnsettledCheck `json:"unsettledChecks,omitempty"`
 	// Inputs are the dependency files a scan accounted for: those it read packages from, and those
 	// in its tree it did not, each with the reason.
 	//
@@ -678,6 +1378,111 @@ type Report struct {
 	// two produce the same empty report and the same PASS. Empty for a scanner that does not
 	// account for its reads, which says nothing either way.
 	Inputs []Input `json:"inputs,omitempty"`
+	// Inventory is every package a dependency scan listed, with or without a finding. A finding
+	// names only the packages a scanner had something to say about, and a package flagged as
+	// malicious usually has no advisory a vulnerability scanner would match, so a lookup that read
+	// the findings alone would never ask about it. Kept with a cached result so a cache hit carries
+	// it too. Empty for a scanner that does not list what it read.
+	Inventory []InventoryPackage `json:"inventory,omitempty"`
+	// Images are the programs an image scan read in each image, kept with a cached result as
+	// Inventory is. Empty for a scanner that does not list them.
+	Images []ImageContents `json:"images,omitempty"`
+	// PackageVerdicts are reachability verdicts about a whole package in one dependency file, for a
+	// package the analyzer has no finding of its own on: a Go module govulncheck's build never
+	// compiled. Folded onto other scanners' findings with the per-advisory verdicts, and kept with a
+	// cached result as Inventory is.
+	PackageVerdicts []PackageVerdict `json:"packageVerdicts,omitempty"`
+	// Unchecked are the checks a scan could not evaluate, or could evaluate only in part, each with the reason:
+	// a read the check needs that the scan's identity was denied.
+	//
+	// The argument Inputs makes, applied to checks. A denied read does not fail a check: depending on
+	// the check it passes, fails or produces nothing, so a check the scan could not evaluate and one
+	// it found clean have to be told apart here rather than read off the results.
+	Unchecked []Unchecked `json:"unchecked,omitempty"`
+	// ToolVersion is the version the first run's tool driver names, read back from a SARIF file: for
+	// a report Draugr wrote, the release that wrote it, which a comparison reads to know what an
+	// older release did not record. Empty for a report built in memory or written without one.
+	ToolVersion string `json:"toolVersion,omitempty"`
+}
+
+// Unchecked is one check a scan could not evaluate.
+type Unchecked struct {
+	// Scanner is the scanner whose check it is.
+	Scanner string `json:"scanner"`
+	// Component is whose check it was, stamped after the scan as an Input's is.
+	Component string `json:"component,omitempty"`
+	// Check is the check's identifier, and Group what it reads, which a reader grants access to:
+	// the cloud service, such as "compute".
+	Check string `json:"check"`
+	Group string `json:"group"`
+	// Reason is why it could not be evaluated, such as "denied compute.instances.list", or for a
+	// precondition, which no grant clears, where to scan from instead: "scan from the management
+	// account".
+	Reason string `json:"reason"`
+	// PartlyRead marks a check that returned results from the reads it was allowed. Its findings are
+	// in the report, and it is not decided: what the denied read held was not looked at.
+	PartlyRead bool `json:"partlyRead,omitempty"`
+	// Kind is why: UncheckedDenied for a read the credential was refused, UncheckedPrecondition for
+	// one the account cannot answer whatever it is granted. Empty where the scanner does not say.
+	Kind string `json:"kind,omitempty"`
+}
+
+// The kinds of an Unchecked. Each is cleared by somebody doing something: a grant for a denial, a
+// scan from another account for a precondition.
+const (
+	UncheckedDenied       = "denied"
+	UncheckedPrecondition = "precondition"
+)
+
+// UnsettledManual is the kind of an UnsettledCheck the benchmark leaves to a person to decide.
+const UnsettledManual = "manual"
+
+// UnsettledNoResources is the kind of an UnsettledCheck with nothing of its kind to check in the
+// account: it reads resources of one kind and there are none, so it neither passed nor failed.
+const UnsettledNoResources = "no-resources"
+
+// UnsettledCheck is one check a scan did not decide, and why.
+type UnsettledCheck struct {
+	// Scanner is the scanner whose check it is, and RuleID the rule it reports under, as a
+	// config.exclude rule names it.
+	Scanner string `json:"scanner"`
+	RuleID  string `json:"ruleId"`
+	// Title is the check as the benchmark words it.
+	Title string `json:"title,omitempty"`
+	// Control is the control the check belongs to. A run's checks of every control are written to
+	// one SARIF run, which says nothing about which control any of them is.
+	Control string `json:"control,omitempty"`
+	// Component and Location are whose check it was and what it read, the cluster.
+	Component string `json:"component,omitempty"`
+	Location  string `json:"location"`
+	// Kind is why it was not decided: UnsettledManual for a check the benchmark leaves to a person,
+	// UnsettledNoResources for one with nothing of its kind to check.
+	Kind string `json:"kind"`
+	// Suppression is the decision recorded about it, where a config.exclude rule names it: the
+	// reason somebody gave once they had reviewed it. Nil for a check still waiting on a person.
+	Suppression *Suppression `json:"suppression,omitempty"`
+}
+
+// InputOperatingSystem is the Kind of an Input that stands for an image's operating system rather
+// than a file: its packages, which an image scanner reads from the image's own package database.
+const InputOperatingSystem = "operating-system"
+
+// InventoryPackage is one package a dependency scan listed, and where it is declared.
+type InventoryPackage struct {
+	// PURL identifies the package and its version.
+	PURL string `json:"purl"`
+	// Scanner is the scanner that listed it.
+	Scanner string `json:"scanner,omitempty"`
+	// Repository and Component say whose package it is, stamped after the scan as an Input's are.
+	Repository string `json:"repository,omitempty"`
+	Component  string `json:"component,omitempty"`
+	// Path is the dependency file it was read from, relative to the repository root, and Line the
+	// first line of its entry there, or 0 where the scanner did not say.
+	Path string `json:"path,omitempty"`
+	Line int    `json:"line,omitempty"`
+	// Root marks the package the dependency file itself declares, such as a go.mod's own module,
+	// rather than one it depends on.
+	Root bool `json:"root,omitempty"`
 }
 
 // Input is one dependency file as a scan accounted for it.
@@ -692,9 +1497,32 @@ type Input struct {
 	Path string `json:"path"`
 	// Packages is how many packages the scanner read from the file.
 	Packages int `json:"packages,omitempty"`
+	// Kind is the scanner's name for the file's format, such as Trivy's `cargo` or `nuget`, which
+	// covers both a packages.lock.json and a packages.config. Empty where the scanner does not say.
+	Kind string `json:"kind,omitempty"`
 	// Unread is why the file contributed no packages, and empty when it was read: "no lockfile",
-	// "no pinned versions" or "no packages read".
+	// "no pinned versions", "no packages read", or "not parsed: " and the parser's error. For a
+	// Terraform file, the module blocks it calls that the scanner could not load, as `module "vpc"
+	// not loaded`. For a file searched for secrets, "archive extension, not read" and what to do about it, or "no files read" against the repository root.
+	// For a .gitleaksignore, how many of its entries naming a commit set nothing aside in the tree,
+	// and why.
+	// For a source file, why a SAST scanner did not check all of it, as `over 1 MB, not scanned`
+	// and what to do about it, or `1 rule timed out, not checked: "x"`. For a go.mod, why govulncheck could not load the
+	// module, as `not loaded by govulncheck: main.go:5:2: undefined: Assets`.
+	//
+	// With Packages above zero, the file was read in part and Unread names what was not read, as
+	// `1 requirement not pinned: urllib3` for a requirements file, or `transitive dependencies not
+	// resolved, run mvn dependency:resolve` for a pom.xml.
 	Unread string `json:"unread,omitempty"`
+	// Analysis says Unread is why an analysis of the code the file declares did not run, as for a Go
+	// module govulncheck could not load, rather than why its packages were not read. Another scanner
+	// reading the file's packages does not answer for it.
+	Analysis bool `json:"analysis,omitempty"`
+	// DraugrOutput marks a file Unread names that an earlier Draugr run wrote, a report in a folder
+	// holding a report Draugr wrote, such as a committed `.draugr/out/report.html`. It is recorded
+	// with the run's other unread files and is not a caveat: it is the tool's own output, not
+	// source, so nothing a reader should split or exclude.
+	DraugrOutput bool `json:"draugrOutput,omitempty"`
 }
 
 // Consulted is one exploitability dataset a run had available.
@@ -703,7 +1531,8 @@ type Input struct {
 // to the human-facing report, which has room for them. What a consumer of the evidence needs to
 // explain a band is narrower. Which signals could have fired, and as of when.
 type Consulted struct {
-	// Signal names the dataset: "kev" or "epss".
+	// Signal names the dataset: "kev", "epss", "dependency-health", or "govulndb", the Go
+	// vulnerability database a finding named only by a Go or GitHub advisory id is looked up in.
 	Signal string `json:"signal"`
 	// AsOf is the day the copy was obtained, as YYYY-MM-DD. Empty when the caller supplied a
 	// file with no fetch to record, which is itself worth seeing.
@@ -728,6 +1557,22 @@ type Consulted struct {
 	// governing: a threshold reachable by the team being gated is a gate that can be loosened without
 	// a record.
 	ThresholdFrom string `json:"thresholdFrom,omitempty"`
+	// Failed is why a dataset looked up during the run did not answer in full, as the lookup
+	// reported it. Entries then counts what it did answer, which may be nothing. Empty for a
+	// dataset that answered.
+	//
+	// Recorded rather than left to a warning on stderr, because a lookup that failed lists no
+	// signal, which reads exactly like one nobody asked for, and only one of them is a check that
+	// was meant to run.
+	Failed string `json:"failed,omitempty"`
+	// Asked is how many packages a lookup that failed was asked about, so a reader can tell a lookup
+	// that answered for most of them from one that answered for none: Entries of Asked. Zero for a
+	// dataset that answered, or one read from a file rather than looked up.
+	Asked int `json:"asked,omitempty"`
+	// Offline marks a lookup that was not made because the run was told to make no network calls.
+	// Failed then names the setting. Kept apart from a lookup the service did not answer, because
+	// the two ask different things of a reader: wait and run again, or run where there is a network.
+	Offline bool `json:"offline,omitempty"`
 }
 
 // Provenance is one scanner's account of a run it performed.
@@ -749,6 +1594,12 @@ type Provenance struct {
 	// And this package is the finding currency for every scanner Draugr will ever have. It should not
 	// learn what a CIS benchmark is to carry the fact that one was applied.
 	Fields []Field `json:"fields,omitempty"`
+	// Component is the component whose target this account describes, where it describes one
+	// target rather than the tool. Set by the engine on an entry that states coverage, which is
+	// true of the tree one job read: a statement that one component's tree holds no Go module says
+	// nothing about another's. Empty for what is true of the tool wherever it ran, its version or
+	// its database.
+	Component string `json:"component,omitempty"`
 	// Detail is what the scanner recorded per item, for a consumer rather than for a terminal.
 	//
 	// Describe() joins Fields onto one line, and the block that reads it gives a control three of
@@ -758,6 +1609,20 @@ type Provenance struct {
 	// carry all of it and the console carries none of it.
 	Detail []Field `json:"detail,omitempty"`
 }
+
+// The prefixes of the Provenance.Detail keys a repository scanner records about the scanners' own
+// configuration files at the root of the checkout it read, each followed by the file's path from
+// that root. The engine reads them into the run's declaration and takes them out of the report.
+const (
+	// DetailConfigFile is a configuration file the checkout held, such as `.trivyignore`, with its
+	// content digest as the value. Recorded because each can set findings aside or change what a
+	// scanner finds, as surely as the descriptor can.
+	DetailConfigFile = "configFile:"
+	// DetailUnlistedSetAside is a configuration file the scanner honored that keeps findings from
+	// it without listing what it kept, such as `.semgrepignore`, with the scanner's name as the
+	// value. The run says so, since nothing else in the report would.
+	DetailUnlistedSetAside = "unlistedSetAside:"
+)
 
 // Field is one statement in a Provenance entry.
 //
@@ -826,6 +1691,28 @@ type Taxon struct {
 	// Version is the taxonomy revision the id belongs to, e.g. "cis-1.12". A check number means
 	// a different thing between benchmark revisions, so an id without one is ambiguous.
 	Version string `json:"version,omitempty"`
+}
+
+// ruleTaxonomySuffix ends the taxonomy of a taxon naming another tool's rule (see SameCheckAs).
+const ruleTaxonomySuffix = " rules"
+
+// SameCheckAs is the taxon a rule carries to say it checks the same setting as another tool's rule:
+// taxonomy "Trivy rules", id "KSV-0017". tool is the name that tool's findings carry as their Tool.
+//
+// Two tools checking one setting write ids that share nothing, so nothing but a statement can say
+// they are one check. The scanner whose rule makes the statement is the one that has read both
+// rule sets; the other tool's findings are left as they are.
+func SameCheckAs(tool, ruleID, name string) Taxon {
+	return Taxon{Taxonomy: tool + ruleTaxonomySuffix, ID: ruleID, Name: name}
+}
+
+// SameCheck reports the tool and rule a SameCheckAs taxon names, and false for any other taxon.
+func (t Taxon) SameCheck() (tool, ruleID string, ok bool) {
+	tool, ok = strings.CutSuffix(t.Taxonomy, ruleTaxonomySuffix)
+	if !ok || tool == "" || t.ID == "" {
+		return "", "", false
+	}
+	return tool, t.ID, true
 }
 
 // Key renders a taxon as a stable correlation key: two observations carrying the same key are
@@ -955,14 +1842,16 @@ func (r Report) Highest() Level {
 	return highest
 }
 
-// HighestSeverity returns the most severe band present, or an empty severity when there are no
-// results to judge.
+// HighestSeverity returns the most severe ranked severity present, or an empty severity when there
+// are no results to judge.
 //
-// This is what the gate compares, and it is deliberately the same number the report prints. The
-// SARIF level and the severity band are two different ladders: a finding carrying a CVSS score
-// takes its band from the score, so a scanner that reports a 7.8 as `warning` still shows as
-// `high`. Judging the level instead lets a finding the report calls high pass a gate the reader
-// believes is set to catch it, the verdict and the page disagreeing about the same finding.
+// This is what a severity gate compares, and it is deliberately the same number the report prints
+// beside the band: each finding's RankedSeverity, after the control's minimum severity and every
+// signal. Two ladders sit underneath it and neither is the gate's. The SARIF level is the wire
+// value, and a scanner that reports a 7.8 as `warning` still shows as `high`. The scanner's own
+// rating is the input to ranking rather than its outcome: a `high` on KEV is printed `critical`, and
+// an unreachable `critical` is printed `high`. Judging either lets a gate and the report it ends
+// disagree about the same finding.
 func (r Report) HighestSeverity() Severity {
 	highest := Severity("")
 	for _, res := range r.Results {
@@ -970,7 +1859,7 @@ func (r Report) HighestSeverity() Severity {
 		if res.Suppressed() {
 			continue
 		}
-		if sev := res.Severity(""); sev.Rank() > highest.Rank() {
+		if sev := res.RankedSeverity(); sev.Rank() > highest.Rank() {
 			highest = sev
 		}
 	}
@@ -997,7 +1886,12 @@ func Merge(reports ...Report) Report {
 		out.addProvenance(rep.Provenance)
 		out.addDecided(rep.Decided)
 		out.addConsulted(rep.Consulted)
+		out.UnsettledChecks = append(out.UnsettledChecks, rep.UnsettledChecks...)
 		out.addInputs(rep.Inputs)
+		out.addInventory(rep.Inventory)
+		out.addImages(rep.Images)
+		out.addPackageVerdicts(rep.PackageVerdicts)
+		out.addUnchecked(rep.Unchecked)
 		for _, res := range rep.Results {
 			if res.Tool == "" {
 				res.Tool = rep.Tool
@@ -1025,7 +1919,7 @@ func (r *Report) addProvenance(entries []Provenance) {
 		}
 		if slices.ContainsFunc(r.Provenance, func(existing Provenance) bool {
 			return existing.Tool == p.Tool && existing.Version == p.Version &&
-				slices.Equal(existing.Fields, p.Fields)
+				existing.Component == p.Component && slices.Equal(existing.Fields, p.Fields)
 		}) {
 			continue
 		}
@@ -1084,6 +1978,54 @@ func (r *Report) addInputs(inputs []Input) {
 			continue
 		}
 		r.Inputs = append(r.Inputs, in)
+	}
+}
+
+// addInventory appends packages that are not already present. The same package listed by one
+// scanner, in one file, for one component is one entry, so merging a report with itself does not
+// double it.
+func (r *Report) addInventory(pkgs []InventoryPackage) {
+	if len(pkgs) == 0 {
+		return
+	}
+	seen := make(map[InventoryPackage]bool, len(r.Inventory)+len(pkgs))
+	for _, p := range r.Inventory {
+		seen[p] = true
+	}
+	for _, p := range pkgs {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		r.Inventory = append(r.Inventory, p)
+	}
+}
+
+// addPackageVerdicts appends verdicts that are not already present. One analyzer's verdict about one
+// package, in one file, for one component is one statement, so merging a report with itself does not
+// double it.
+func (r *Report) addPackageVerdicts(verdicts []PackageVerdict) {
+	for _, v := range verdicts {
+		if slices.ContainsFunc(r.PackageVerdicts, func(existing PackageVerdict) bool {
+			return existing.Repository == v.Repository && existing.Component == v.Component &&
+				existing.Path == v.Path && existing.Package == v.Package &&
+				existing.Reachability.Analyzer == v.Reachability.Analyzer
+		}) {
+			continue
+		}
+		r.PackageVerdicts = append(r.PackageVerdicts, v)
+	}
+}
+
+// addUnchecked appends unchecked checks that are not already present, keyed as addInputs keys.
+func (r *Report) addUnchecked(unchecked []Unchecked) {
+	for _, u := range unchecked {
+		if slices.ContainsFunc(r.Unchecked, func(existing Unchecked) bool {
+			return existing.Scanner == u.Scanner && existing.Component == u.Component && existing.Check == u.Check
+		}) {
+			continue
+		}
+		r.Unchecked = append(r.Unchecked, u)
 	}
 }
 
@@ -1299,6 +2241,12 @@ const (
 	// MethodImportCheck saw whether the vulnerable package is referenced anywhere in the tree,
 	// which is presence with extra steps.
 	MethodImportCheck = "import-check"
+	// MethodNotBuilt read the build itself, and goes with ReachabilityNotBuilt: the package is
+	// declared in the dependency file and is in none of the packages the analyzer compiled. Bounded by
+	// which build was read, which Build names: code compiled only for another platform, or only under
+	// another build tag, is outside it. Not a proof of absence, because the builds read may not be
+	// every build that ships.
+	MethodNotBuilt = "not-built"
 )
 
 // ProvesAbsence reports whether a method's unreachable verdict is strong enough to lower a band.
@@ -1346,12 +2294,34 @@ func (r *Reachability) RankAt(base Severity) Severity {
 // in one scan, and collapsing those would merge two real findings into one. So the decoration
 // stays on the rule id, which is what the scanner said, and everything that needs to know *which
 // vulnerability this is* asks here instead of matching the string.
+//
+// Trivy reports an advisory under its own identifier where the advisory has no CVE: the Node
+// Security Working Group's `NSWG-ECO-408` for an npm package, the Debian security tracker's
+// `TEMP-0628843-DBAD28` and a Debian LTS advisory's `DLA-4867-1` for an operating-system package. A
+// scheme missing here is not a vulnerability to anything that asks, so its findings go uncorrelated,
+// unmatched by VEX and absent from the VEX document.
+//
+// OSV-Scanner names a finding by the first id of the advisories it grouped, which for a Python
+// package is usually the PyPA advisory database's `PYSEC-2024-60`, with the CVE and the GitHub
+// advisory among its aliases. Without the scheme here such a finding has no vulnerability, and so
+// never meets Trivy's copy of the same flaw under its CVE.
+//
+// The retire.js scanner does the same for an advisory with neither a CVE nor a GitHub advisory id:
+// `retirejs:<component>:<id>`, the component as retire.js's advisory repository names it (`jquery`,
+// `DOMPurify`, `@angular/core`) and the advisory's own number, its issue or bug number, a vendor
+// advisory id such as `SNYK-JS-ALASQL-1082932`, or, where it has none of those, `below-` and the
+// version that fixes it.
 var vulnerabilityID = regexp.MustCompile(
 	`^(CVE-\d{4}-\d{4,}` +
 		`|GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}` +
 		`|OSV-\d{4}-\d+` +
 		`|RUSTSEC-\d{4}-\d{4}` +
-		`|GO-\d{4}-\d{4,})`)
+		`|PYSEC-\d{4}-\d+` +
+		`|GO-\d{4}-\d{4,}` +
+		`|NSWG-ECO-\d+` +
+		`|TEMP-\d{7}-[0-9A-F]{6}` +
+		`|DLA-\d+-\d+` +
+		`|retirejs:[@A-Za-z0-9][@/\w.-]*:(?:\d+|[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+|below-\d[\w.+-]*))`)
 
 // VulnerabilityID is the vulnerability this finding is about, or "" when it is not about one.
 //
@@ -1364,6 +2334,21 @@ var vulnerabilityID = regexp.MustCompile(
 // security group are real findings with no advisory to be un-affected by.
 func (r Result) VulnerabilityID() string {
 	return vulnerabilityID.FindString(r.RuleID)
+}
+
+// AliasVulnerabilityIDs are the vulnerabilities among the finding's Aliases, each once, leaving out
+// VulnerabilityID and anything that names no recognized vulnerability.
+func (r Result) AliasVulnerabilityIDs() []string {
+	own := r.VulnerabilityID()
+	var ids []string
+	for _, a := range r.Aliases {
+		id := vulnerabilityID.FindString(a)
+		if id == "" || id == own || slices.Contains(ids, id) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // AgreementNote is the line under a finding saying which other scanners found it, and where they
@@ -1380,19 +2365,43 @@ func (r Result) VulnerabilityID() string {
 // repeating the same numbers on every row is noise a reader has to look past; where they disagree,
 // it is the one thing this line is carrying that they could not get anywhere else. The full record
 // is in the JSON and the SARIF either way.
-func AgreementNote(others []Observation, counted Severity) string {
-	if len(others) == 0 {
-		return ""
-	}
+//
+// Each other scanner is named once, however many files it found the flaw in, and never own, the
+// scanner of the counted finding: a copy from that scanner differs only in its file, which is not a
+// second opinion. A scanner rating the flaw differently in any copy is shown with that rating.
+func AgreementNote(others []Observation, counted Severity, own string) string {
 	parts := make([]string, 0, len(others))
+	at := map[string]int{}
 	for _, o := range others {
-		if o.Severity != "" && o.Severity != counted {
-			parts = append(parts, fmt.Sprintf("%s (%s)", o.Tool, ratingOf(o)))
+		if o.Tool == own {
 			continue
 		}
-		parts = append(parts, o.Tool)
+		differs := o.Severity != "" && o.Severity != counted
+		i, seen := at[o.Tool]
+		if !seen {
+			at[o.Tool] = len(parts)
+			parts = append(parts, o.Tool)
+			i = len(parts) - 1
+		}
+		if differs && parts[i] == o.Tool {
+			parts[i] = fmt.Sprintf("%s (%s)", o.Tool, ratingOf(o))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
 	}
 	return "also found by " + strings.Join(parts, ", ")
+}
+
+// OtherFiles counts the files the copies are in other than location, the counted copy's.
+func OtherFiles(others []Observation, location string) int {
+	seen := map[string]bool{}
+	for _, o := range others {
+		if o.Location != "" && o.Location != location {
+			seen[o.Location] = true
+		}
+	}
+	return len(seen)
 }
 
 // ratingOf renders one scanner's rating, with its score where it gave one.

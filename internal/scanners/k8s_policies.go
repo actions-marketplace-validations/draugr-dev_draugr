@@ -12,6 +12,7 @@ import (
 	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -48,8 +49,8 @@ func NewK8sPolicies() plugin.Scanner {
 			Origin: plugin.OriginDraugr,
 			// No Binary: this scanner is the tool. Nothing to install, and nothing for
 			// `draugr doctor` to report missing.
-			Controls:     []string{"infrastructure"},
-			TargetKinds:  []plugin.TargetKind{plugin.TargetInfra},
+			Controls:     []string{"kubernetes"},
+			TargetKinds:  []plugin.TargetKind{plugin.TargetKubernetes},
 			ConfigSchema: json.RawMessage(noScannerOptions),
 		},
 		client: clientForContext,
@@ -74,33 +75,95 @@ func (s draugrK8sPoliciesScanner) CacheVersion(context.Context) string {
 // cluster's actual state; the rest are reported as requiring a human, which is what CIS says
 // about them and what kube-bench reports too. A partially implemented scanner that omitted the
 // rest would return a shorter, cleaner report that quietly means less.
-func (s draugrK8sPoliciesScanner) Scan(ctx context.Context, target plugin.Target, cfg plugin.Config) (sarif.Report, error) {
-	if _, ok := target.(plugin.InfraTarget); !ok {
-		return sarif.Report{}, fmt.Errorf("%s: unsupported target %T (want infrastructure)", draugrK8sPoliciesScannerName, target)
+func (s draugrK8sPoliciesScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.Config) (sarif.Report, error) {
+	if _, ok := target.(plugin.KubernetesTarget); !ok {
+		return sarif.Report{}, fmt.Errorf("%s: unsupported target %T (want a Kubernetes cluster)", draugrK8sPoliciesScannerName, target)
 	}
-	kubeCtx := kubeContext(target, cfg)
+	kubeCtx := kubeContext(target)
 	client, err := s.client(kubeCtx)
 	if err != nil {
 		return sarif.Report{}, fmt.Errorf("%s: %w", draugrK8sPoliciesScannerName, err)
 	}
 
-	infra, _ := target.(plugin.InfraTarget)
-	decided, err := evaluatePolicies(ctx, client, infra.Namespaces)
+	infra, _ := target.(plugin.KubernetesTarget)
+	ctx, refused := withRefusals(ctx)
+	if len(infra.Namespaces) == 0 {
+		ctx = withClaimedNamespaces(ctx, infra.ExcludeNamespaces)
+	}
+	decided, err := evaluatePoliciesSkipping(ctx, client, infra.Namespaces, func(pod *corev1.Pod) bool {
+		return ownedByThisRun(kubeCtx, pod)
+	})
 	if err != nil {
 		return sarif.Report{}, fmt.Errorf("%s: %w", draugrK8sPoliciesScannerName, err)
 	}
-	report := policiesReport(decided, clusterScopeLabel(kubeCtx, infra.Namespaces), infra.Namespaces)
+	report := policiesReport(decided, clusterScopeLabel(target), infra.Namespaces, refused.byCheck)
+	if len(infra.Namespaces) == 0 && len(infra.ExcludeNamespaces) > 0 {
+		setScope(&report, scopeWithout(infra.ExcludeNamespaces))
+	}
 
 	// A managed cluster has a section of its benchmark that this scanner does not read. Say so,
 	// rather than letting the report imply the benchmark is only what was assessed. Detection
 	// failing is not fatal: the policies findings stand on their own.
-	if facts, err := detectCluster(kubeCtx); err == nil {
-		if res, rule, ok := managedServicesFinding(facts.Platform, clusterScopeLabel(kubeCtx, infra.Namespaces)); ok {
+	//
+	// The managed section is the cluster's, so only the component declaring the whole cluster says it.
+	if facts, err := detectCluster(kubeCtx); err == nil && len(infra.Namespaces) == 0 {
+		if res, rule, ok := managedServicesFinding(facts.Platform, clusterScopeLabel(target)); ok {
 			report.Results = append(report.Results, res)
 			report.Rules[managedServicesRuleID] = rule
 		}
 	}
 	return report, nil
+}
+
+// cisHighChecks are the checks whose violation the Pod Security Standards' Baseline profile forbids,
+// and 5.1.1, a binding to cluster-admin. Baseline is the profile written to prevent known privilege
+// escalations: a privileged container, a host namespace, a host path or a host port each give a pod
+// a way onto its node. A failure of one of these is high. Every other decided check, which only the
+// Restricted profile asks for or which hardens rather than closes a way out, is medium.
+var cisHighChecks = map[string]bool{
+	"5.1.1": true, "5.2.2": true, "5.2.3": true, "5.2.4": true, "5.2.5": true,
+	"5.2.10": true, "5.2.11": true, "5.2.12": true,
+}
+
+// cisPolicyLevel is a decided check's level: error, which is high, for cisHighChecks, and warning,
+// which is medium, for the rest.
+func cisPolicyLevel(id string) sarif.Level {
+	if cisHighChecks[id] {
+		return sarif.LevelError
+	}
+	return sarif.LevelWarning
+}
+
+// splitByOwner is a failing check's finding: one per check, the operators' objects first and the
+// distribution's after them.
+//
+// Its severity is the check's when one of the operators' objects fails it, and low when only the
+// distribution's do. A new cluster runs kube-proxy privileged with host mounts, and its owner did not
+// put it there and cannot change it, so a check it alone fails stays visible without failing the gate.
+// One row per check, and nothing set aside: a privileged pod somebody installed in kube-system still
+// shows, among the distribution's objects.
+//
+// The message is the objects, "3 running privileged: default/…". The check's title is the rule's
+// description, which `draugr explain` shows; leading the message with it put the objects, the part a
+// reader edits, past the end of every row.
+func splitByOwner(ruleID string, level sarif.Level, v policyVerdict, location string) sarif.Result {
+	var parts []string
+	if len(v.Owned) > 0 {
+		parts = append(parts, v.describe(v.Owned))
+	} else {
+		level = sarif.LevelNote
+	}
+	if len(v.Distribution) > 0 {
+		parts = append(parts, "the distribution's: "+v.describe(v.Distribution))
+	}
+	return sarif.Result{
+		Tool: draugrK8sPoliciesScannerName, RuleID: ruleID, Level: level,
+		Message: strings.Join(parts, "; "), Location: sarif.Location{URI: location},
+		// Every object, not the shortened list the message prints: the message changes whenever one
+		// joins or leaves, and a comparison of two scans reads these to tell a check that still fails
+		// from one that was fixed.
+		Objects: append(slices.Clone(v.Owned), v.Distribution...),
+	}
 }
 
 // policyVerdict is the outcome of a check this scanner implements.
@@ -109,6 +172,55 @@ type policyVerdict struct {
 	Compliant bool
 	// Detail names what failed, e.g. the bindings or roles at fault. Empty when compliant.
 	Detail string
+	// Owned and Distribution are the objects at fault, split by who put them there: the cluster's
+	// own operators, or the distribution (see distributionObject). Both empty for a check that
+	// names no object, such as one the authorizer answers.
+	Owned, Distribution []string
+	// describe renders a list of objects as the check's detail, "5 running privileged: …".
+	describe func([]string) string
+	// message, when set, is the whole finding, for a check whose detail reads as a sentence of its
+	// own rather than as a clause after the check's title.
+	message string
+}
+
+// failing is the verdict for a check whose offenders are objects, split by who put them there.
+func failing(offenders []string, distribution func(string) bool, describe func([]string) string) policyVerdict {
+	if len(offenders) == 0 {
+		return policyVerdict{Compliant: true}
+	}
+	sort.Strings(offenders)
+	v := policyVerdict{Detail: describe(offenders), describe: describe}
+	for _, o := range offenders {
+		if distribution(o) {
+			v.Distribution = append(v.Distribution, o)
+		} else {
+			v.Owned = append(v.Owned, o)
+		}
+	}
+	return v
+}
+
+// distributionNamespace is where a distribution installs its own workloads: kube-proxy, the CNI, the
+// static control-plane pods. A reader of a new cluster did not put them there and cannot change them.
+// It is a proxy, because an operator can install their own workloads there too.
+const distributionNamespace = "kube-system"
+
+// inDistributionNamespace says a pod offender, "<namespace>/<pod>…", is in kube-system.
+func inDistributionNamespace(offender string) bool {
+	return strings.HasPrefix(offender, distributionNamespace+"/")
+}
+
+// rbacDefaultsLabel marks the RBAC objects Kubernetes creates for itself.
+const rbacDefaultsLabel = "kubernetes.io/bootstrapping"
+
+// distributionRBAC says a cluster-scoped RBAC object is the distribution's: labeled as one of
+// Kubernetes' defaults, or named with a prefix Kubernetes (system:) or kubeadm (kubeadm:) reserves.
+// kubeadm's own bindings carry no label, so the name is the only mark they have.
+func distributionRBAC(name string, labels map[string]string) bool {
+	if labels[rbacDefaultsLabel] == "rbac-defaults" {
+		return true
+	}
+	return strings.HasPrefix(name, "system:") || strings.HasPrefix(name, "kubeadm:")
 }
 
 // draugrCISRulePrefix namespaces this scanner's CIS rule ids. The shared benchmark numbering is
@@ -126,39 +238,47 @@ const cisKubernetesTaxonomy = "CIS-Kubernetes"
 // One List per resource kind, reused across checks. kube-bench re-queries per check and, for the
 // pod-security ones, per pod; the cost of that is the whole reason this exists.
 func evaluatePolicies(ctx context.Context, client kubernetes.Interface, namespaces []string) (map[string]policyVerdict, error) {
+	return evaluatePoliciesSkipping(ctx, client, namespaces, nil)
+}
+
+// evaluatePoliciesSkipping is evaluatePolicies leaving out the pods skip names, which are the
+// scan's own: kube-bench-job's privileged pod, running while the pods are read.
+func evaluatePoliciesSkipping(
+	ctx context.Context, client kubernetes.Interface, namespaces []string, skip func(*corev1.Pod) bool,
+) (map[string]policyVerdict, error) {
 	out := map[string]policyVerdict{}
 	scoped := len(namespaces) > 0
 
-	// Cluster-scoped reads. When the audit is scoped, the credential running it may be scoped too. A
-	// team with read on its own namespaces and nothing else is the normal case, and the one this
-	// feature exists for. So being refused here leaves the check undecided rather than failing the
-	// run: the namespaced checks are still worth having, and a check reported for manual review is an
-	// honest answer where an aborted scan is none.
+	// Cluster-scoped reads, for a run over the whole cluster only. A component that owns namespaces
+	// gets the namespaced checks; the cluster-scoped ones belong to the component declaring the whole
+	// cluster. Asked here they would file a shared cluster's answer once per namespace owner, and need
+	// a credential a namespace owner usually lacks.
 	//
-	// Unscoped, the same refusal is a real failure. Nothing was asked to be narrowed, so a
-	// cluster-wide audit that cannot read cluster-wide objects has not audited the cluster.
-	crbs, err := client.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
-	switch {
-	case err == nil:
+	// Unscoped, a refusal is a real failure. Nothing was asked to be narrowed, so an audit that
+	// cannot read cluster-wide objects has not audited the cluster.
+	var clusterRoles []rbacv1.ClusterRole
+	if !scoped {
+		crbs, err := client.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("list clusterrolebindings: %w", err)
+		}
 		out["5.1.1"] = checkClusterAdminBindings(crbs.Items)
-	case !scoped:
-		return nil, fmt.Errorf("list clusterrolebindings: %w", err)
+		crs, err := client.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("list clusterroles: %w", err)
+		}
+		clusterRoles = crs.Items
 	}
 
-	clusterRoles, err := client.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{})
-	if err != nil && !scoped {
-		return nil, fmt.Errorf("list clusterroles: %w", err)
-	}
-
-	roles, err := listNamespaced(namespaces, func(ns string) (*rbacv1.RoleList, error) {
+	roles, err := listNamespaced(ctx, namespaces, func(ns string) (*rbacv1.RoleList, error) {
 		return client.RbacV1().Roles(ns).List(ctx, metav1.ListOptions{})
 	}, func(l *rbacv1.RoleList) []rbacv1.Role { return l.Items })
 	if err != nil {
 		return nil, fmt.Errorf("list roles: %w", err)
 	}
-	out["5.1.3"] = checkWildcardRules(roles, clusterRoles.Items)
+	out["5.1.3"] = checkWildcardRules(roles, clusterRoles)
 
-	accounts, err := listNamespaced(namespaces, func(ns string) (*corev1.ServiceAccountList, error) {
+	accounts, err := listNamespaced(ctx, namespaces, func(ns string) (*corev1.ServiceAccountList, error) {
 		return client.CoreV1().ServiceAccounts(ns).List(ctx, metav1.ListOptions{})
 	}, func(l *corev1.ServiceAccountList) []corev1.ServiceAccount { return l.Items })
 	if err != nil {
@@ -166,13 +286,23 @@ func evaluatePolicies(ctx context.Context, client kubernetes.Interface, namespac
 	}
 	out["5.1.5"] = checkDefaultServiceAccounts(accounts)
 
-	pods, err := listNamespaced(namespaces, func(ns string) (*corev1.PodList, error) {
+	pods, err := listNamespaced(ctx, namespaces, func(ns string) (*corev1.PodList, error) {
 		return client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	}, func(l *corev1.PodList) []corev1.Pod { return l.Items })
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
+	if skip != nil {
+		kept := pods[:0]
+		for i := range pods {
+			if !skip(&pods[i]) {
+				kept = append(kept, pods[i])
+			}
+		}
+		pods = kept
+	}
 	maps.Copy(out, evaluatePodSecurity(pods, accounts))
+	evaluateMarkedManual(ctx, client, namespaces, clusterRoles, roles, pods, out)
 
 	// Last, and never fatal: these ask the authorizer, which a read-only credential may not be
 	// allowed to do. Whatever it cannot answer stays undecided and is reported for review.
@@ -188,17 +318,16 @@ func evaluatePolicies(ctx context.Context, client kubernetes.Interface, namespac
 // other binding to that role is what the check looks for.
 func checkClusterAdminBindings(bindings []rbacv1.ClusterRoleBinding) policyVerdict {
 	var offenders []string
+	distribution := map[string]bool{}
 	for _, b := range bindings {
 		if b.RoleRef.Name != "cluster-admin" || b.Name == "cluster-admin" {
 			continue
 		}
 		offenders = append(offenders, b.Name)
+		distribution[b.Name] = distributionRBAC(b.Name, b.Labels)
 	}
-	if len(offenders) == 0 {
-		return policyVerdict{Compliant: true}
-	}
-	sort.Strings(offenders)
-	return policyVerdict{Detail: "bound to cluster-admin: " + strings.Join(offenders, ", ")}
+	return failing(offenders, func(o string) bool { return distribution[o] },
+		func(l []string) string { return "bound to cluster-admin: " + strings.Join(l, ", ") })
 }
 
 // checkWildcardRules implements 5.1.3.
@@ -207,21 +336,23 @@ func checkClusterAdminBindings(bindings []rbacv1.ClusterRoleBinding) policyVerdi
 // later, so a role written today silently widens as the cluster gains APIs.
 func checkWildcardRules(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole) policyVerdict {
 	var offenders []string
+	distribution := map[string]bool{}
 	for _, r := range roles {
 		if rulesUseWildcard(r.Rules) {
-			offenders = append(offenders, "role "+r.Namespace+"/"+r.Name)
+			o := "role " + r.Namespace + "/" + r.Name
+			offenders = append(offenders, o)
+			distribution[o] = r.Namespace == distributionNamespace
 		}
 	}
 	for _, r := range clusterRoles {
 		if rulesUseWildcard(r.Rules) {
-			offenders = append(offenders, "clusterrole "+r.Name)
+			o := "clusterrole " + r.Name
+			offenders = append(offenders, o)
+			distribution[o] = distributionRBAC(r.Name, r.Labels)
 		}
 	}
-	if len(offenders) == 0 {
-		return policyVerdict{Compliant: true}
-	}
-	sort.Strings(offenders)
-	return policyVerdict{Detail: "wildcards in " + summarize(offenders)}
+	return failing(offenders, func(o string) bool { return distribution[o] },
+		func(l []string) string { return "wildcards in " + summarize(l) })
 }
 
 func rulesUseWildcard(rules []rbacv1.PolicyRule) bool {
@@ -255,11 +386,8 @@ func checkDefaultServiceAccounts(accounts []corev1.ServiceAccount) policyVerdict
 		}
 		offenders = append(offenders, sa.Namespace)
 	}
-	if len(offenders) == 0 {
-		return policyVerdict{Compliant: true}
-	}
-	sort.Strings(offenders)
-	return policyVerdict{Detail: "default service account still mounts a token in " + summarize(offenders)}
+	return failing(offenders, func(ns string) bool { return ns == distributionNamespace },
+		func(l []string) string { return "default service account still mounts a token in " + summarize(l) })
 }
 
 // summarize lists offenders without letting one finding become a wall of text. A reader needs
@@ -272,18 +400,48 @@ func summarize(items []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(items[:show], ", "), len(items)-show)
 }
 
+// applicableChecks is the catalog for a run over the whole cluster, or its namespaced checks for a
+// run scoped to namespaces.
+func applicableChecks(scoped bool) []cisPolicyCheck {
+	if !scoped {
+		return cisPolicies
+	}
+	out := make([]cisPolicyCheck, 0, len(cisPolicies))
+	for _, c := range cisPolicies {
+		if !c.ClusterScoped {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // policiesReport renders the whole section: a verdict where there is one, a manual prompt
 // everywhere else.
-func policiesReport(decided map[string]policyVerdict, location string, namespaces []string) sarif.Report {
+//
+// refused are the checks a read the credential was refused left undecided: each is listed as unread,
+// with the read, rather than as left for a person, since a grant decides it.
+func policiesReport(decided map[string]policyVerdict, location string, namespaces []string, refused ...map[string]refusedRead) sarif.Report {
 	report := sarif.Report{Tool: draugrK8sPoliciesScannerName, Rules: map[string]sarif.Rule{}}
+	denied := map[string]refusedRead{}
+	for _, r := range refused {
+		maps.Copy(denied, r)
+	}
 
 	// What was measured, against what, and how much of it could be settled. The coverage figure
 	// is the one a reader cannot otherwise get: counting manual-review findings by hand is the
 	// only alternative, and a clean report gives no hint that two thirds of the section was never
 	// decided.
+	// A namespaced run answers the namespaced checks only, so its coverage counts those.
+	checks := applicableChecks(len(namespaces) > 0)
+	answered := 0
+	for _, check := range checks {
+		if _, ok := decided[check.ID]; ok {
+			answered++
+		}
+	}
 	fields := []sarif.Field{
 		{Key: "benchmark", Value: cisCatalogVersion},
-		{Key: "coverage", Value: fmt.Sprintf("%d of %d checks decided", len(decided), len(cisPolicies))},
+		{Key: "coverage", Value: fmt.Sprintf("%d of %d checks decided", answered, len(checks))},
 	}
 
 	// The same coverage figure, structured. The sentence above is for a person; this is what lets a
@@ -291,7 +449,7 @@ func policiesReport(decided map[string]policyVerdict, location string, namespace
 	// scanner dissenting and a scanner being silent, and the two mean opposite things.
 	//
 	// The catalog's order, not the map's, so a report does not differ from itself between runs.
-	for _, check := range cisPolicies {
+	for _, check := range checks {
 		if _, settled := decided[check.ID]; !settled {
 			continue
 		}
@@ -309,7 +467,7 @@ func policiesReport(decided map[string]policyVerdict, location string, namespace
 	fields = append(fields, sarif.Field{Key: "scope", Value: scopeDescription(namespaces)})
 	report.Provenance = []sarif.Provenance{{Tool: draugrK8sPoliciesScannerName, Fields: fields}}
 
-	for _, check := range cisPolicies {
+	for _, check := range checks {
 		// Namespaced by emitter. kube-bench audits the same benchmark and numbers its checks
 		// identically, so a bare "cis/5.1.1" is a rule id two tools both claim, and the Scanner column
 		// only disambiguates them inside Draugr's own console. In SARIF, in GitHub code scanning and in
@@ -323,17 +481,35 @@ func policiesReport(decided map[string]policyVerdict, location string, namespace
 		}
 
 		message := check.Title + ", requires manual review"
+		level := sarif.LevelWarning
 		if implemented {
 			message = check.Title + ", " + verdict.Detail
+			if verdict.message != "" {
+				message = verdict.message
+			}
+			level = cisPolicyLevel(check.ID)
 		}
 
-		report.Results = append(report.Results, sarif.Result{
-			Tool:     draugrK8sPoliciesScannerName,
-			RuleID:   ruleID,
-			Level:    sarif.LevelWarning,
-			Message:  message,
-			Location: sarif.Location{URI: location},
-		})
+		read, wasRefused := denied[check.ID]
+		switch {
+		case implemented && verdict.describe != nil:
+			report.Results = append(report.Results, splitByOwner(ruleID, level, verdict, location))
+		case !implemented && wasRefused:
+			report.Unchecked = append(report.Unchecked, sarif.Unchecked{
+				Scanner: draugrK8sPoliciesScannerName, Check: ruleID, Group: read.resource,
+				Reason: read.Reason(), Kind: sarif.UncheckedDenied,
+			})
+		default:
+			report.Results = append(report.Results, sarif.Result{
+				Tool:     draugrK8sPoliciesScannerName,
+				RuleID:   ruleID,
+				Level:    level,
+				Message:  message,
+				Location: sarif.Location{URI: location},
+				// A check this scanner does not implement is a prompt for a person, not a dissent.
+				Undecided: !implemented,
+			})
+		}
 		report.Rules[ruleID] = sarif.Rule{
 			Name:             "CIS " + check.ID,
 			ShortDescription: check.Title,
@@ -407,7 +583,7 @@ func evaluatePodSecurity(pods []corev1.Pod, accounts []corev1.ServiceAccount) ma
 
 			// 5.6.3. A container with no securityContext at all has accepted every default,
 			// which is the state the rest of these checks exist to move you off.
-			if sc == nil && pod.Spec.SecurityContext == nil {
+			if setsNothing(sc) && setsNothing(pod.Spec.SecurityContext) {
 				noSecurityContext = append(noSecurityContext, at)
 			}
 			// 5.2.12. A host port binds the node's network namespace whatever the pod says.
@@ -417,6 +593,11 @@ func evaluatePodSecurity(pods []corev1.Pod, accounts []corev1.ServiceAccount) ma
 					break
 				}
 			}
+			// 5.2.7 before the container's own context is required: a container that sets none runs
+			// as root unless its pod says otherwise, and runsAsRoot reads both.
+			if runsAsRoot(pod, &c) {
+				rootUser = append(rootUser, at)
+			}
 			if sc == nil {
 				continue
 			}
@@ -425,9 +606,6 @@ func evaluatePodSecurity(pods []corev1.Pod, accounts []corev1.ServiceAccount) ma
 			}
 			if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
 				escalation = append(escalation, at)
-			}
-			if runsAsRoot(pod, &c) {
-				rootUser = append(rootUser, at)
 			}
 			if sc.WindowsOptions != nil && sc.WindowsOptions.HostProcess != nil && *sc.WindowsOptions.HostProcess {
 				hostProcess = append(hostProcess, at)
@@ -467,6 +645,18 @@ func evaluatePodSecurity(pods []corev1.Pod, accounts []corev1.ServiceAccount) ma
 		"5.6.3":  verdictFrom(noSecurityContext, "with no securityContext at all"),
 		"5.6.4":  verdictFrom(defaultNamespace, "in the default namespace"),
 	}
+}
+
+// setsNothing reports whether a pod's or a container's securityContext is absent or sets none of its
+// fields, for 5.6.3.
+//
+// Present is not the same as set. The API server defaults a pod's securityContext to an empty
+// object, so every pod read from a cluster carries one, and a manifest may write `securityContext: {}`
+// on a container. Either applies nothing. Compared semantically, so an empty list such as
+// `supplementalGroups: []` counts as unset too.
+func setsNothing[T corev1.PodSecurityContext | corev1.SecurityContext](sc *T) bool {
+	var zero T
+	return sc == nil || equality.Semantic.DeepEqual(*sc, zero)
 }
 
 // runsAsRoot implements 5.2.7.
@@ -558,11 +748,9 @@ func allContainers(pod *corev1.Pod) []corev1.Container {
 
 // verdictFrom turns a list of offenders into a verdict, or a pass when there are none.
 func verdictFrom(offenders []string, doing string) policyVerdict {
-	if len(offenders) == 0 {
-		return policyVerdict{Compliant: true}
-	}
-	sort.Strings(offenders)
-	return policyVerdict{Detail: fmt.Sprintf("%d %s: %s", len(offenders), doing, summarize(offenders))}
+	return failing(offenders, inDistributionNamespace, func(l []string) string {
+		return fmt.Sprintf("%d %s: %s", len(l), doing, summarize(l))
+	})
 }
 
 // evaluateBroadAccess implements 5.1.2 and 5.1.4 by asking the cluster's own authorizer.
@@ -604,6 +792,7 @@ func evaluateBroadAccess(ctx context.Context, client kubernetes.Interface, names
 			// cluster-wide, as before.
 			ok, err := allowedForAllAuthenticated(ctx, client, verb, q.resource, namespaces)
 			if err != nil {
+				readFailed(ctx, []string{q.id}, "create", "subjectaccessreviews", err)
 				undecided = true
 				break
 			}
@@ -663,6 +852,7 @@ func allowedForAllAuthenticated(ctx context.Context, client kubernetes.Interface
 // matters, because a credential scoped to a few namespaces cannot perform the cluster-wide list at
 // all. Filtering after the fact would work only for people who did not need the feature.
 func listNamespaced[L any, T any](
+	ctx context.Context,
 	namespaces []string,
 	list func(ns string) (L, error),
 	items func(L) []T,
@@ -672,7 +862,7 @@ func listNamespaced[L any, T any](
 		if err != nil {
 			return nil, err
 		}
-		return items(l), nil
+		return unclaimed(ctx, items(l)), nil
 	}
 	var out []T
 	for _, ns := range namespaces {
@@ -706,8 +896,10 @@ func scopeDescription(namespaces []string) string {
 // A finding located at the cluster when only part of it was examined overstates the evidence:
 // the same rule id against `kubernetes/prod` means something different depending on whether
 // seventy-seven other namespaces were looked at.
-func clusterScopeLabel(kubeCtx string, namespaces []string) string {
-	label := clusterLabel(kubeCtx)
+func clusterScopeLabel(target plugin.Target) string {
+	label := clusterLabel(target)
+	t, _ := target.(plugin.KubernetesTarget)
+	namespaces := t.Namespaces
 	if len(namespaces) == 0 {
 		return label
 	}
@@ -756,21 +948,21 @@ func managedServicesFinding(platform, location string) (sarif.Result, sarif.Rule
 		return sarif.Result{}, sarif.Rule{}, false
 	}
 	return sarif.Result{
-			Tool:   draugrK8sPoliciesScannerName,
-			RuleID: managedServicesRuleID,
-			Level:  sarif.LevelWarning,
-			Message: fmt.Sprintf(
-				"The %s benchmark has a Managed Services section of %d checks, the parts of the "+
-					"cluster your provider controls, not the cluster itself. Draugr does not "+
-					"evaluate it; review those checks against the benchmark.",
-				section.Benchmark, section.Checks),
-			Location: sarif.Location{URI: location},
-		}, sarif.Rule{
-			Name:             "Managed Services (not evaluated)",
-			ShortDescription: "The provider-controlled section of the benchmark is not assessed by Draugr.",
-			FullDescription: "Covers image registry scanning, IAM, key management, node metadata, " +
-				"cluster networking, logging and storage as the provider exposes them. Reading it " +
-				"needs the cloud provider's own API rather than the Kubernetes one.",
-			HelpURI: "https://www.cisecurity.org/benchmark/kubernetes",
-		}, true
+		Tool:   draugrK8sPoliciesScannerName,
+		RuleID: managedServicesRuleID,
+		Level:  sarif.LevelWarning,
+		Message: fmt.Sprintf(
+			"The %s benchmark has a Managed Services section of %d checks, the parts of the "+
+				"cluster your provider controls, not the cluster itself. Draugr does not "+
+				"evaluate it; review those checks against the benchmark.",
+			section.Benchmark, section.Checks),
+		Location: sarif.Location{URI: location},
+	}, sarif.Rule{
+		Name:             "Managed Services (not evaluated)",
+		ShortDescription: "The provider-controlled section of the benchmark is not assessed by Draugr.",
+		FullDescription: "Covers image registry scanning, IAM, key management, node metadata, " +
+			"cluster networking, logging and storage as the provider exposes them. Reading it " +
+			"needs the cloud provider's own API rather than the Kubernetes one.",
+		HelpURI: "https://www.cisecurity.org/benchmark/kubernetes",
+	}, true
 }

@@ -1,4 +1,7 @@
 {
+  "componentLabels": {
+    "python-conda": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -40,6 +43,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -51,6 +59,15 @@
     {
       "revision": "<cleared>",
       "url": "./python-conda"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -70,7 +87,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "python-conda"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./python-conda"
+    }
+  ],
   "verdict": "pass"
 }

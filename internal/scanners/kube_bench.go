@@ -3,10 +3,14 @@ package scanners
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,7 +24,7 @@ import (
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
-// kubeBenchScannerName identifies the scanner behind the "infrastructure" control.
+// kubeBenchScannerName identifies the scanner behind the "kubernetes" control.
 const kubeBenchScannerName = "kube-bench"
 
 // kubeBenchScanner audits a Kubernetes cluster against the CIS Kubernetes Benchmark.
@@ -43,19 +47,8 @@ const kubeBenchConfigSchema = `{
   "properties": {
     "targets": {
       "type": "string",
-      "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\". Defaults to the node checks, which are what a scan from outside the control plane can answer."
-    },
-    "benchmark": {
-      "type": "string",
-      "description": "kube-bench benchmark to run, e.g. cis-1.9 or eks-1.5.0. Defaults to letting kube-bench detect the cluster's version."
-    },
-    "version": {
-      "type": "string",
-      "description": "Kubernetes version to select the benchmark for, e.g. \"1.29\". Ignored when benchmark is set."
-    },
-    "context": {
-      "type": "string",
-      "description": "kubeconfig context to run against. Defaults to the current context."
+      "default": "policies",
+      "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\". Defaults to policies, the section a scan from outside the control plane can answer."
     },
     "configDir": {
       "type": "string",
@@ -64,7 +57,7 @@ const kubeBenchConfigSchema = `{
   }
 }`
 
-// NewKubeBench returns a Scanner for the "infrastructure" control.
+// NewKubeBench returns a Scanner for the "kubernetes" control.
 func NewKubeBench() plugin.Scanner {
 	return kubeBenchScanner{
 		info: plugin.ScannerInfo{
@@ -74,8 +67,8 @@ func NewKubeBench() plugin.Scanner {
 			// Its CIS policy checks are shell scripts that invoke kubectl; without it the tool
 			// runs and reports every check as failed.
 			AlsoRequires: []string{"kubectl"},
-			Controls:     []string{"infrastructure"},
-			TargetKinds:  []plugin.TargetKind{plugin.TargetInfra},
+			Controls:     []string{"kubernetes"},
+			TargetKinds:  []plugin.TargetKind{plugin.TargetKubernetes},
 			// Its checks are shell pipelines with the scope written into them, `kubectl get pods
 			// --all-namespaces`, and no flag to change it.
 			ClusterWide:  true,
@@ -105,9 +98,9 @@ func (s kubeBenchScanner) CacheVersion(ctx context.Context) string {
 
 // Scan audits the cluster the target names and converts kube-bench's JSON to SARIF.
 func (s kubeBenchScanner) Scan(ctx context.Context, target plugin.Target, cfg plugin.Config) (sarif.Report, error) {
-	infra, ok := target.(plugin.InfraTarget)
+	infra, ok := target.(plugin.KubernetesTarget)
 	if !ok {
-		return sarif.Report{}, fmt.Errorf("kube-bench: unsupported target %T (want infrastructure)", target)
+		return sarif.Report{}, fmt.Errorf("kube-bench: unsupported target %T (want a Kubernetes cluster)", target)
 	}
 	if err := refuseNamespaceScope(kubeBenchScannerName, infra.Namespaces); err != nil {
 		return sarif.Report{}, err
@@ -120,7 +113,7 @@ func (s kubeBenchScanner) Scan(ctx context.Context, target plugin.Target, cfg pl
 	// the environment. Without this the scan audits whatever context the machine has selected while
 	// labeling the findings with the one the Saga declared, a report naming one cluster and
 	// describing another.
-	env, cleanup, err := kubeContextEnv(kubeContext(target, cfg))
+	env, cleanup, err := kubeContextEnv(kubeContext(target))
 	if err != nil {
 		return sarif.Report{}, err
 	}
@@ -139,13 +132,13 @@ func (s kubeBenchScanner) Scan(ctx context.Context, target plugin.Target, cfg pl
 	if err != nil {
 		return sarif.Report{}, err
 	}
-	if err := verifyBenchmark(doc, plan.platform); err != nil {
+	if err := verifyBenchmark(doc, plan.platform, plan.configDir); err != nil {
 		return sarif.Report{}, err
 	}
 	// false: this scanner runs the policies section, which is RBAC, Pod Security and network policy,
 	// the team's whoever operates the cluster underneath them.
 	return reportFromKubeBench(
-		doc, kubeBenchScannerName, clusterLabel(kubeContext(target, cfg)), false), nil
+		doc, kubeBenchScannerName, clusterLabel(target), false, kubeBenchRead{}), nil
 }
 
 // kubeContextEnv writes a kubeconfig whose current context is the one being audited, and returns
@@ -166,9 +159,8 @@ func kubeContextEnv(kubeCtx string) (env []string, cleanup func(), err error) {
 	}
 	if _, ok := raw.Contexts[kubeCtx]; !ok {
 		return nil, noop, fmt.Errorf(
-			"kube-bench: no kubeconfig context named %q, the component's infrastructure `ref` "+
-				"selects the cluster to audit, so it has to match a context (or set "+
-				"controllers.infrastructure.context)", kubeCtx)
+			"kube-bench: no kubeconfig context named %q, the cluster's `context` under clusters: "+
+				"selects the cluster to audit, so it has to match a context in the kubeconfig", kubeCtx)
 	}
 	raw.CurrentContext = kubeCtx
 
@@ -190,16 +182,6 @@ func kubeContextEnv(kubeCtx string) (env []string, cleanup func(), err error) {
 const (
 	// targetsKey selects which CIS sections to run, comma-separated.
 	targetsKey = "targets"
-	// benchmarkKey pins the benchmark config directly (e.g. "cis-1.9", "gke-1.6.0",
-	// "rke2-cis-1.7"). Use it for a platform whose benchmark is not derived from the Kubernetes
-	// version; otherwise let the version decide.
-	benchmarkKey = "benchmark"
-	// versionKey pins the Kubernetes version kube-bench maps to a benchmark (e.g. "1.34"). Unset
-	// means Draugr asks the cluster. See detectClusterFacts.
-	versionKey = "version"
-	// contextKey names the kubeconfig context to audit. Unset means the component's
-	// infrastructure `ref`, and only then the kubeconfig's current context.
-	contextKey = "context"
 	// configDirKey points at kube-bench's own `cfg/` tree of benchmark definitions. kube-bench
 	// looks in /etc/kube-bench/cfg by default, which is right when it was installed from a
 	// package and wrong when someone put the binary on PATH and left the cfg beside it, a
@@ -257,22 +239,26 @@ const defaultKubeBenchTargets = "policies"
 // the customer's to make, and add provider-specific ones the generic benchmark has never heard
 // of, so the mismatch both fails a cluster for what it cannot fix and skips what it can.
 //
-// So the flag is supplied only where it helps: a vanilla cluster gets --version, a recognized
-// platform gets neither flag and kube-bench's own mapping. What makes that safe is not trusting
-// it, verifyBenchmark checks the benchmark the tool reports having used.
+// Left to choose with neither flag, kube-bench detects the platform with `kubectl version`, which
+// fails from outside the cluster whenever kubectl warns about version skew, and then audits cis-1.6.
+// So a vanilla cluster gets --version, and a recognized platform gets --benchmark from
+// platformBenchmark, kube-bench's own table for that choice, pinned to the release Draugr installs.
+// What makes that safe is not trusting it: verifyBenchmark checks the benchmark the tool reports
+// having used.
 func kubeBenchArgv(target plugin.Target, cfg plugin.Config) (kubeBenchPlan, error) {
 	targets := stringSetting(cfg, targetsKey, defaultKubeBenchTargets)
-	kubeCtx := kubeContext(target, cfg)
+	kubeCtx := kubeContext(target)
+	cluster, _ := target.(plugin.KubernetesTarget)
 	plan := kubeBenchPlan{argv: []string{"kube-bench", "run", "--json", "--targets", targets}}
 	argv := plan.argv
 
-	switch benchmark := stringSetting(cfg, benchmarkKey, ""); {
+	switch benchmark := cluster.Benchmark; {
 	case benchmark != "":
 		// An explicit benchmark names a config directly, including the platform ones
 		// (gke-*, rke2-*, eks-*) that no Kubernetes version maps to.
 		argv = append(argv, "--benchmark", benchmark)
 	default:
-		if version := stringSetting(cfg, versionKey, ""); version != "" {
+		if version := cluster.Version; version != "" {
 			argv = append(argv, "--version", version)
 			break
 		}
@@ -281,13 +267,16 @@ func kubeBenchArgv(target plugin.Target, cfg plugin.Config) (kubeBenchPlan, erro
 			return kubeBenchPlan{}, fmt.Errorf(
 				"kube-bench: cannot determine the cluster's Kubernetes version, and kube-bench "+
 					"would silently audit against a stale benchmark instead of saying so: %w. "+
-					"Set controllers.infrastructure.version (e.g. \"1.34\") or .benchmark "+
-					"(e.g. \"cis-1.12\")", err)
+					"Set the cluster's version (e.g. \"1.34\") or benchmark (e.g. \"cis-1.12\") "+
+					"on its entry in clusters", err)
 		}
 		if facts.Platform != "" {
-			// Deliberately neither flag: this is the only way kube-bench will select the
-			// platform's own benchmark.
+			// The platform's own benchmark, named for kube-bench rather than left to its detection,
+			// which fails from outside the cluster. See platformBenchmark.
 			plan.platform = facts.Platform
+			if benchmark := platformBenchmark(facts.Platform, facts.Version); benchmark != "" {
+				argv = append(argv, "--benchmark", benchmark)
+			}
 			break
 		}
 		argv = append(argv, "--version", facts.Version)
@@ -296,6 +285,7 @@ func kubeBenchArgv(target plugin.Target, cfg plugin.Config) (kubeBenchPlan, erro
 	switch dir := stringSetting(cfg, configDirKey, ""); {
 	case dir != "":
 		argv = append(argv, "--config-dir", dir)
+		plan.configDir = dir
 	default:
 		// Point at the tree `draugr tools install` fetched, when there is one. Without this the
 		// install is useless: kube-bench searches /etc/kube-bench/cfg and its own directory, and
@@ -305,6 +295,7 @@ func kubeBenchArgv(target plugin.Target, cfg plugin.Config) (kubeBenchPlan, erro
 		// with its own cfg keeps working exactly as before, and an explicit setting always wins.
 		if provisioned := provisionedKubeBenchCfg(); provisioned != "" {
 			argv = append(argv, "--config-dir", provisioned)
+			plan.configDir = provisioned
 		}
 	}
 	plan.argv = argv
@@ -334,8 +325,9 @@ const kubeBenchCISRulePrefix = "kube-bench/cis/"
 // pinned by configuration or the cluster is vanilla, in both of those cases the benchmark is
 // already determined and there is nothing for the output check to disagree with.
 type kubeBenchPlan struct {
-	argv     []string
-	platform string
+	argv      []string
+	platform  string
+	configDir string
 }
 
 // currentKubeContext reports the kubeconfig's current context. Injectable for tests.
@@ -351,12 +343,16 @@ func detectCurrentKubeContext() string {
 
 // clusterLabel names the cluster a finding is about.
 //
-// Normally that is the context being audited. When the Saga declares infrastructure without a
-// `ref`, which the schema allows, Draugr falls back to the ambient context, and the label has to
-// follow: a report reading `kubernetes/` says nothing about what was examined, and "which cluster
-// is this about" is the first question asked of a compliance artifact. So the ambient context is
-// resolved and named, rather than left blank.
-func clusterLabel(kubeCtx string) string {
+// Its name under `clusters:`, which is the same on every machine that runs the descriptor and is
+// what the components refer to. A target built without one, by a caller outside the descriptor, is
+// named by the context that reached it, the ambient one resolved rather than left blank: a report
+// reading `kubernetes/` says nothing about what was examined, and "which cluster is this about" is
+// the first question asked of a compliance artifact.
+func clusterLabel(target plugin.Target) string {
+	if t, ok := target.(plugin.KubernetesTarget); ok && t.Cluster != "" {
+		return "kubernetes/" + t.Cluster
+	}
+	kubeCtx := kubeContext(target)
 	if kubeCtx == "" {
 		kubeCtx = currentKubeContext()
 	}
@@ -366,21 +362,15 @@ func clusterLabel(kubeCtx string) string {
 	return "kubernetes/" + kubeCtx
 }
 
-// kubeContext decides which cluster this scan is about.
+// kubeContext is the kubeconfig context that reaches the cluster: the cluster's `context` under
+// `clusters:`, or "" for the kubeconfig's current one.
 //
-// The Saga's `ref` names the concrete instance, so it is the natural answer. And it has to be
-// used, not merely displayed. Findings are labeled with it; if the scan actually audited whatever
-// context the machine happened to have selected, the report would name one cluster and describe
-// another. Mislabeled evidence is worse than none.
-//
-// An explicit `context` setting wins, for the case where the kubeconfig's name for a cluster is
-// not the name the organization uses for it.
-func kubeContext(target plugin.Target, cfg plugin.Config) string {
-	if ctx := stringSetting(cfg, contextKey, ""); ctx != "" {
-		return ctx
-	}
-	if t, ok := target.(plugin.InfraTarget); ok {
-		return t.Ref
+// It has to be used, not merely displayed. If the scan audited whatever context the machine
+// happened to have selected, the report would name one cluster and describe another, and
+// mislabeled evidence is worse than none.
+func kubeContext(target plugin.Target) string {
+	if t, ok := target.(plugin.KubernetesTarget); ok {
+		return t.Context
 	}
 	return ""
 }
@@ -513,16 +503,15 @@ func platformFrom(gitVersion string) string {
 
 // verifyBenchmark checks that kube-bench audited against the benchmark the cluster called for.
 //
-// Draugr selects the benchmark by withholding flags, the only way to reach a platform config.
-// Which means the choice is made inside a tool that has its own detection and its own fallback.
-// When that detection fails, kube-bench does not stop: it assumes Kubernetes 1.18 and audits
-// against cis-1.6, a benchmark for Kubernetes 1.16, and reports the result as though it were the
-// one asked for.
+// A kube-bench other than the one Draugr installs, or a config tree without the benchmark named,
+// can still end up somewhere else. When its own detection fails, kube-bench does not stop: it
+// assumes Kubernetes 1.18 and audits against cis-1.6, a benchmark for Kubernetes 1.16, and reports
+// the result as though it were the one asked for.
 //
 // So the input is not the guarantee. The output is. kube-bench states the benchmark it used in
 // every control it emits, and a run that used the wrong one is a failed scan rather than a
 // finding-free pass.
-func verifyBenchmark(doc kubeBenchDoc, platform string) error {
+func verifyBenchmark(doc kubeBenchDoc, platform, configDir string) error {
 	want, ok := platformBenchmarkPrefix[platform]
 	if !ok || len(doc.Controls) == 0 {
 		return nil
@@ -533,11 +522,30 @@ func verifyBenchmark(doc kubeBenchDoc, platform string) error {
 		}
 		return fmt.Errorf(
 			"kube-bench audited against %q, but this is a %s cluster and its benchmark starts with %q. "+
-				"The result would describe the wrong standard. Set controllers.infrastructure.benchmark "+
-				"to the config you want (see `kube-bench --help` for the names it ships)",
-			ctl.Version, platform, want)
+				"The result would describe the wrong standard. Set benchmark on the cluster's entry under clusters: %s",
+			ctl.Version, platform, want, benchmarkChoices(configDir, want))
 	}
 	return nil
+}
+
+// benchmarkChoices names the configs kube-bench holds for a distribution, which are the directories in
+// its config tree starting with prefix. A tree that cannot be read still leaves the prefix to go on.
+func benchmarkChoices(configDir, prefix string) string {
+	var names []string
+	if configDir != "" {
+		entries, err := os.ReadDir(configDir)
+		if err == nil {
+			for _, e := range entries {
+				if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+					names = append(names, e.Name())
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Sprintf("a config in kube-bench's cfg directory whose name starts with %q", prefix)
+	}
+	return strings.Join(names, ", ")
 }
 
 // majorMinor renders the version kube-bench maps against.
@@ -589,6 +597,14 @@ type kubeBenchFinding struct {
 	Status     string `json:"status"`
 	Scored     bool   `json:"scored"`
 	Remedy     string `json:"remediation"`
+	// Type is "manual" for a check the benchmark leaves to a person, and empty for one whose audit
+	// decides it.
+	Type string `json:"type"`
+	// ActualValue is what the check's audit printed, and Reason kube-bench's account of an audit
+	// that exited non-zero, which quotes the output in place of ActualValue. Both are read only to
+	// tell a check that read something from one that read nothing; neither reaches a reader.
+	ActualValue string `json:"actual_value"`
+	Reason      string `json:"reason"`
 }
 
 // The message is the check description and nothing else.
@@ -624,22 +640,156 @@ func parseKubeBenchOperated(
 	if err != nil {
 		return sarif.Report{}, err
 	}
-	return reportFromKubeBench(doc, tool, location, providerOperated), nil
+	return reportFromKubeBench(doc, tool, location, providerOperated, kubeBenchRead{}), nil
 }
 
 // decodeKubeBench reads the tool's JSON. Separate from rendering so a caller that has an
 // expectation about the benchmark can check it before turning the output into findings, a report
 // built from the wrong benchmark is worth nothing, so it should never be built.
+//
+// A document with no controls is an error. kube-bench reports a passed check as a result too, so
+// a run that emitted no control checked nothing, and rendered it would be a cluster with nothing
+// wrong and no benchmark named.
 func decodeKubeBench(out []byte) (kubeBenchDoc, error) {
 	var doc kubeBenchDoc
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return kubeBenchDoc{}, fmt.Errorf("decode kube-bench json: %w", err)
 	}
+	if len(doc.Controls) == 0 {
+		return kubeBenchDoc{}, errors.New("kube-bench reported no controls, so it checked nothing")
+	}
 	return doc, nil
 }
 
+// kubeBenchRead is what is known about the node a kube-bench run read. The zero value is a run
+// that read no node of its own, the read-only scanner's, which reads the cluster through the API.
+type kubeBenchRead struct {
+	// node is the node's name, "" when the run read none or its name is not known.
+	node string
+	// roleKnown says whether controlPlane was read from the node's labels.
+	roleKnown bool
+	// controlPlane says the node carries a control-plane role.
+	controlPlane bool
+}
+
+// group is what the run's unread checks are listed under: the node, or the cluster's location for
+// a run that read none.
+func (r kubeBenchRead) group(location string) string {
+	if r.node != "" {
+		return "node " + r.node
+	}
+	return location
+}
+
+// unreadReason says why a check read nothing, or "" when it read something or did not decide.
+//
+// Only a verdict is made empty by reading nothing, and kubeBenchDecided says which results are
+// verdicts. A manual check refers the check to a person whatever its audit printed, and stays a
+// finding. Two cases, each a verdict with nothing behind it:
+//
+//   - A control-plane check on a node with no control-plane role. The files and processes it reads
+//     are on another machine, so kube-bench finds none and fails it. The worker holds no API server
+//     pod specification, which says nothing about the one on the control plane.
+//   - A check whose audit printed only that its command was not found or could not be loaded. The
+//     command did not run, so a PASS is as empty as a FAIL: a check that a flag is absent passes
+//     when its audit prints no flags.
+func (r kubeBenchRead) unreadReason(nodeType string, res kubeBenchFinding) string {
+	if !kubeBenchDecided(res) {
+		return ""
+	}
+	if r.roleKnown && !r.controlPlane && controlPlaneNodeType(nodeType) {
+		return "not a control-plane node"
+	}
+	return didNotRunReason(res)
+}
+
+// controlPlaneNodeType says a kube-bench node type reads a control-plane node's files: the API
+// server, the controller manager, the scheduler and etcd.
+func controlPlaneNodeType(nodeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(nodeType)) {
+	case "master", "etcd", "controlplane":
+		return true
+	}
+	return false
+}
+
+// shellNotFoundRE is a shell's line for a command it could not find, as BusyBox's sh in the
+// kube-bench image prints it (`/bin/sh: journalctl: not found`) and as bash does (`bash: line 1:
+// journalctl: command not found`).
+var shellNotFoundRE = regexp.MustCompile(`^(?:/[\w/]*/)?(?:ba|da)?sh: (?:line \d+: |\d+: )?([^\s:]+): (?:command )?not found$`)
+
+// loaderFailureREs are the musl loader's lines for a binary it found and could not load. The image
+// runs on musl and puts the host's /usr/bin on its PATH, so a host's glibc binary, such as
+// systemd's journalctl, is found there and fails before it reads anything.
+var loaderFailureREs = []*regexp.Regexp{
+	regexp.MustCompile(`^Error loading shared library [^ ]+: No such file or directory \(needed by ([^)]+)\)$`),
+	regexp.MustCompile(`^Error relocating ([^:]+): [^:]+: symbol not found$`),
+}
+
+// failedOutputRE reads the output kube-bench quotes in a result's reason when the audit exited
+// non-zero: `failed to run: "<audit>", output: "<output>", error: exit status 1`.
+var failedOutputRE = regexp.MustCompile(`, output: ("(?:[^"\\]|\\.)*"), error: `)
+
+// commandsThatDidNotRun names the commands a check's audit could not find and those it found and
+// could not load, when those lines are all it printed, each sorted. Both nil when the audit printed
+// anything else, or nothing: an empty line is a valid answer to a check that a flag is absent, so
+// emptiness alone says nothing.
+func commandsThatDidNotRun(res kubeBenchFinding) (notFound, cannotRun []string) {
+	out := res.ActualValue
+	if strings.TrimSpace(out) == "" {
+		if m := failedOutputRE.FindStringSubmatch(res.Reason); m != nil {
+			if quoted, err := strconv.Unquote(m[1]); err == nil {
+				out = quoted
+			}
+		}
+	}
+	add := func(list *[]string, name string) {
+		if !slices.Contains(*list, name) {
+			*list = append(*list, name)
+		}
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if m := shellNotFoundRE.FindStringSubmatch(line); m != nil {
+			add(&notFound, m[1])
+			continue
+		}
+		loaded := true
+		for _, re := range loaderFailureREs {
+			if m := re.FindStringSubmatch(line); m != nil {
+				add(&cannotRun, path.Base(m[1]))
+				loaded = false
+				break
+			}
+		}
+		if loaded {
+			return nil, nil
+		}
+	}
+	slices.Sort(notFound)
+	slices.Sort(cannotRun)
+	return notFound, cannotRun
+}
+
+// didNotRunReason is why a check whose commands did not run is unread, "" when they ran:
+// `journalctl not found`, or `journalctl could not run` for a binary the image could not load.
+func didNotRunReason(res kubeBenchFinding) string {
+	notFound, cannotRun := commandsThatDidNotRun(res)
+	var parts []string
+	if len(notFound) > 0 {
+		parts = append(parts, strings.Join(notFound, ", ")+" not found")
+	}
+	if len(cannotRun) > 0 {
+		parts = append(parts, strings.Join(cannotRun, ", ")+" could not run")
+	}
+	return strings.Join(parts, ", ")
+}
+
 func reportFromKubeBench(
-	doc kubeBenchDoc, tool, location string, providerOperated bool,
+	doc kubeBenchDoc, tool, location string, providerOperated bool, read kubeBenchRead,
 ) sarif.Report {
 	report := sarif.Report{Tool: tool, Rules: map[string]sarif.Rule{}}
 	// The benchmark kube-bench reports having used, which is the thing verifyBenchmark checks and
@@ -655,13 +805,21 @@ func reportFromKubeBench(
 	for _, ctl := range doc.Controls {
 		for _, test := range ctl.Tests {
 			for _, res := range test.Results {
+				// A check that read nothing is neither a finding nor a verdict. It is listed with why,
+				// which the report shows under its caveats.
+				if reason := read.unreadReason(ctl.NodeType, res); reason != "" {
+					report.Unchecked = append(report.Unchecked, sarif.Unchecked{
+						Scanner: tool, Check: res.TestNumber, Group: read.group(location), Reason: reason,
+					})
+					continue
+				}
 				// Decided before filtered. A PASS produces no finding and is still a verdict, the scanner
 				// looked at that control and was satisfied. Recording only what failed would make "no finding"
 				// mean two different things, and the whole point of this list is telling them apart.
 				//
 				// WARN is kube-bench's "needs manual review", which is not a verdict: a check it
 				// could not settle is not a dissent from a scanner that could.
-				if decided := kubeBenchDecided(res.Status); decided {
+				if decided := kubeBenchDecided(res); decided {
 					report.Decided = append(report.Decided, sarif.Taxon{
 						Taxonomy: cisKubernetesTaxonomy,
 						ID:       res.TestNumber,
@@ -682,6 +840,7 @@ func reportFromKubeBench(
 					Message:          desc,
 					Location:         sarif.Location{URI: location},
 					ProviderOperated: providerOperated && providerRunsIt(ctl.NodeType, res.TestNumber),
+					Undecided:        !kubeBenchDecided(res),
 				})
 				report.Rules[ruleID] = sarif.Rule{
 					Name:             ctl.Text,
@@ -712,12 +871,17 @@ func reportFromKubeBench(
 // clean cluster impossible. kubeBenchDecided reports whether a status is a verdict rather than a
 // referral.
 //
-// PASS and FAIL are conclusions. WARN is kube-bench's way of saying a human has to look, and INFO
-// is context. Neither settles the control, so neither can contradict a scanner that did.
-func kubeBenchDecided(status string) bool {
-	switch strings.ToUpper(status) {
+// PASS and FAIL are conclusions, and so is a WARN on a check whose audit decides it: kube-bench
+// reports an unscored check that fails as WARN, which is every check in section 5, so the status
+// alone cannot tell a failure from a referral. The check's type can. A manual check is kube-bench
+// saying a human has to look, and INFO is context. Neither settles the control, so neither can
+// contradict a scanner that did.
+func kubeBenchDecided(res kubeBenchFinding) bool {
+	switch strings.ToUpper(res.Status) {
 	case "PASS", "FAIL":
 		return true
+	case "WARN":
+		return !strings.EqualFold(res.Type, "manual")
 	}
 	return false
 }
@@ -778,14 +942,11 @@ func refuseNamespaceScope(scanner string, namespaces []string) error {
 // benchmark, and it is named by section rather than by node type because kube-bench reports it
 // under the same "node" heading as the kubelet, which is a different situation.
 func providerRunsIt(nodeType, testNumber string) bool {
-	switch strings.ToLower(strings.TrimSpace(nodeType)) {
-	case "master", "etcd", "controlplane":
+	if controlPlaneNodeType(nodeType) {
 		return true
-	case "node":
-		return strings.HasPrefix(strings.TrimSpace(testNumber), kubeProxySection)
-	default:
-		return false
 	}
+	return strings.EqualFold(strings.TrimSpace(nodeType), "node") &&
+		strings.HasPrefix(strings.TrimSpace(testNumber), kubeProxySection)
 }
 
 // kubeProxySection is the benchmark section covering kube-proxy, which a managed platform runs.

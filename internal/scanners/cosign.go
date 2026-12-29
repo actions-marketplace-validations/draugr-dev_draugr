@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/internal/toolexec"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
@@ -38,12 +40,68 @@ const (
 // mean something on that path are recognized by the sentence, and anything unrecognized stays an
 // error. Wording that moves upstream turns a finding into an error rather than into a pass.
 //
-// The message carries the identity it found, which is why this path needs no second read.
+// The message carries the identity it found, which is why this path needs no second read. It
+// names the field it refused, the identity (`SAN`) or the issuer, and the value is read only from
+// a refusal about the field asked for.
 const (
 	cosignAttestationNoMatch = "no matching attestations"
 	cosignIdentityFailed     = "failed to verify certificate identity"
-	cosignFoundSAN           = `got "`
+	cosignExpectedSAN        = "expected SAN value"
+	cosignExpectedIssuer     = "expected issuer value"
+	cosignFound              = `got "`
 )
+
+// cosignOnlyAttestations is what `cosign verify` says, from 3.1.6, when a bundle verified under
+// the identity asked for and none of the bundles that verified is a cosign signature: an
+// attestation, such as a GitHub artifact attestation, whose predicate is SLSA provenance rather
+// than cosign's own signing predicate. It is reached only after verification succeeded, because
+// a read where nothing verifies fails earlier with `no matching attestations`. Earlier releases
+// exited 0 on the same image, and this scanner reads both answers the same way.
+const cosignOnlyAttestations = "no matching signatures exist"
+
+// cosignOfflineUnproven is what cosign says under its own --offline about a signature that
+// carries no inclusion proof: the only way left to show it is in the transparency log is to ask
+// the log. cosign 3.1.6 wraps it as "no matching signatures", which exits 12, the code that
+// otherwise means another signer, so it is read by the sentence before the code is.
+const cosignOfflineUnproven = "offline verification failed"
+
+// sigstoreTrustRootURL is where cosign fetches Sigstore's trust root when no file is named.
+const sigstoreTrustRootURL = "https://tuf-repo-cdn.sigstore.dev"
+
+// offlineRefusal is the error for a check this run cannot make: offline, with no trust root named.
+//
+// Without a file, cosign fetches Sigstore's trust root from its CDN on every verify, a cached copy
+// or not, and a run told to reach only its targets does not reach a third party for it. The
+// message names the setting that makes the check possible offline, so the reader keeps the control
+// rather than loses it.
+func offlineRefusal(expect expectation) error {
+	if !netpolicy.Offline() || expect.TrustRoot != "" {
+		return nil
+	}
+	// The setting leads: the console gives a target's reason one line, and the part a reader can
+	// act on is the part that has to survive the cut.
+	return fmt.Errorf("set config.controls.provenance.trustRoot to a trusted_root.json file to "+
+		"check signatures offline; without one cosign would fetch Sigstore's trust root from %s, "+
+		"and %s", sigstoreTrustRootURL, netpolicy.Because())
+}
+
+// unprovenOffline reports a signature cosign could not prove offline as not checked.
+//
+// It is never a finding. The image is signed, and whether by the declared signer is exactly what
+// went unasked, so reading it as unsigned or as somebody else's would report a check nobody made.
+func unprovenOffline(ref string, stderr []byte) error {
+	if !strings.Contains(string(stderr), cosignOfflineUnproven) {
+		return nil
+	}
+	return fmt.Errorf("not checked offline: no inclusion proof, so only the Sigstore transparency "+
+		"log can confirm the signature on %s; scan online to check it", ref)
+}
+
+// onlyAttestationsVerified reports whether cosign verified the image's attestation under the
+// identity asked for and refused only because it is not a cosign signature.
+func onlyAttestationsVerified(code int, stderr []byte) bool {
+	return code == 1 && strings.Contains(string(stderr), cosignOnlyAttestations)
+}
 
 const (
 	cosignExitNoSignature   = 10
@@ -96,6 +154,12 @@ const cosignConfigSchema = `{
       "type": "string",
       "readOnly": true,
       "description": "Set by the control: a Sigstore trusted-root file to verify against."
+    },
+    "declared": {
+      "type": "array",
+      "items": {"type": "string"},
+      "readOnly": true,
+      "description": "Set by the control: the names of every signer this image's component is judged by, whether or not one covers it."
     }
   }
 }`
@@ -135,10 +199,16 @@ func NewCosign() plugin.Scanner {
 				Hosts: []string{"tuf-repo-cdn.sigstore.dev"},
 				Local: "--trusted-root <file>, set as config.controls.provenance.trustRoot",
 			}},
+			// Two effects rather than one, because only the second is a third party: the registry
+			// holds the image the descriptor names, and an offline run still reaches it.
 			Effects: []plugin.Effect{{
+				Kind:   plugin.EffectDisclosure,
+				Detail: "the digest of each image checked, to the registry holding it",
+			}, {
 				Kind: plugin.EffectDisclosure,
-				Detail: "the digest of each image checked, to the registry holding it and, where a " +
-					"signature carries no inclusion proof, to the Sigstore transparency log",
+				Detail: "where a signature carries no inclusion proof, the signature, its certificate " +
+					"and a hash of what it signed, to the Sigstore transparency log",
+				Online: true,
 			}},
 		},
 		run: runCosign,
@@ -161,6 +231,12 @@ func (s *cosignVerifier) Prewarm(ctx context.Context) error {
 	return nil
 }
 
+// DataState reports the Sigstore trust root's version and when this machine last fetched it
+// (implements plugin.DataStater).
+func (s *cosignVerifier) DataState(ctx context.Context) []plugin.DataState {
+	return cosignTrustRoot(ctx)
+}
+
 // Scan verifies one image against the expectation the control resolved for it.
 func (s *cosignVerifier) Scan(ctx context.Context, target plugin.Target, cfg plugin.Config) (sarif.Report, error) {
 	img, ok := target.(plugin.ImageTarget)
@@ -173,6 +249,9 @@ func (s *cosignVerifier) Scan(ctx context.Context, target plugin.Target, cfg plu
 	}
 
 	expect := expectationFrom(cfg)
+	if err := offlineRefusal(expect); err != nil {
+		return sarif.Report{}, err
+	}
 	result, observed, err := s.check(ctx, ref, expect)
 	if err != nil {
 		return sarif.Report{}, err
@@ -180,7 +259,7 @@ func (s *cosignVerifier) Scan(ctx context.Context, target plugin.Target, cfg plu
 	report := sarif.Report{Tool: cosignScannerName}
 	report.Provenance = []sarif.Provenance{{
 		Tool:   cosignScannerName,
-		Fields: cosignFields(expect, byDigest, img.Ref, observed),
+		Fields: append(cosignFields(expect, byDigest, img.Ref, observed), declaredField(cfg)),
 	}}
 	if result != nil {
 		result.Location = sarif.Location{URI: img.Ref}
@@ -227,18 +306,47 @@ func (s *cosignVerifier) check(ctx context.Context, ref string, expect expectati
 		return s.observe(ctx, ref, expect)
 	}
 	_, stderr, code, err := s.run(ctx, cosignArgs(ref, expect, false))
+	if err := unprovenOffline(ref, stderr); err != nil {
+		return nil, "", err
+	}
 	// An attestation rather than a signature: cosign exits 1 and names the identity it found in
 	// the same breath, so there is nothing to read back. This is the shape a GitHub artifact
 	// attestation takes, which makes it the common path rather than the exotic one.
 	if code == 1 && attestationIdentityFailed(string(stderr)) {
+		found := sanFrom(string(stderr))
+		message := fmt.Sprintf("Signed by %s, not %s.", withoutHost(found), expect.Signer)
+		// cosign checks the identity first, so a refusal naming only an issuer is about a signature
+		// carrying the declared identity.
+		if issuer := issuerFrom(string(stderr)); found == "" && issuer != "" {
+			message = wrongIssuer(issuer, expect)
+		}
 		return &sarif.Result{
 			Tool:     cosignScannerName,
 			RuleID:   "provenance-unexpected-identity",
 			Level:    sarif.LevelError,
 			Score:    9.0,
 			HasScore: true,
-			Message: fmt.Sprintf("Signed by %s, not %s.",
-				withoutHost(sanFrom(string(stderr))), expect.Signer),
+			Message:  message,
+		}, "", nil
+	}
+	// The declared signer's attestation verified, and cosign refused it only for not being a
+	// cosign signature. The same image passed with exit 0 before cosign 3.1.6.
+	if onlyAttestationsVerified(code, stderr) {
+		return nil, "", nil
+	}
+	// A signature in the bundle format that does not verify: one made with a key and no
+	// transparency-log entry, as an organization signing offline makes, or one whose log entry
+	// names another certificate. cosign answers both with exit 1 and a sentence rather than a code
+	// of its own. The registry holds a signature and it is not the declared signer's, which is the
+	// same finding as a signature with no certificate; any other exit 1 still stops the control.
+	if signedButUnverified(code, stderr) {
+		return &sarif.Result{
+			Tool:     cosignScannerName,
+			RuleID:   "provenance-unexpected-identity",
+			Level:    sarif.LevelError,
+			Score:    9.0,
+			HasScore: true,
+			Message:  fmt.Sprintf("Signed by %s, not %s.", withoutHost(""), expect.Signer),
 		}, "", nil
 	}
 	switch code {
@@ -249,17 +357,20 @@ func (s *cosignVerifier) check(ctx context.Context, ref string, expect expectati
 		// first one printed, and it leads the message: a Fulcio identity is around ninety-five
 		// characters and the console gives a finding ninety-six, so whatever comes first is what
 		// a reader gets. The whole of it travels in the report document.
-		observed, _, _ := s.identityOf(ctx, ref, expect)
+		observed, _, _, _ := s.identityOf(ctx, ref, expect)
+		// What was found leads, what was expected closes. Both have to survive a console
+		// message budget of ninety-six characters, and the identity is seventy of them.
+		message := fmt.Sprintf("Signed by %s, not %s.", describeObserved(observed), expect.Signer)
+		if got := observed.Optional; got.Issuer != "" && got.Issuer != expect.Issuer && expect.names(got.Subject) {
+			message = wrongIssuer(got.Issuer, expect)
+		}
 		return &sarif.Result{
 			Tool:     cosignScannerName,
 			RuleID:   "provenance-unexpected-identity",
 			Level:    sarif.LevelError,
 			Score:    9.0,
 			HasScore: true,
-			// What was found leads, what was expected closes. Both have to survive a console
-			// message budget of ninety-six characters, and the identity is seventy of them.
-			Message: fmt.Sprintf("Signed by %s, not %s.",
-				describeObserved(observed), expect.Signer),
+			Message:  message,
 		}, "", nil
 	case cosignExitNoSignature, cosignExitNonExistent:
 		return &sarif.Result{
@@ -273,6 +384,24 @@ func (s *cosignVerifier) check(ctx context.Context, ref string, expect expectati
 		}, "", nil
 	}
 	return nil, "", fmt.Errorf("cosign: verifying %s: %w", ref, err)
+}
+
+// names reports whether a signature's identity is the one the signer declares, or matches its
+// pattern as cosign matches it.
+func (e expectation) names(subject string) bool {
+	if e.Identity != "" {
+		return subject == e.Identity
+	}
+	matched, err := regexp.MatchString(e.Regexp, subject)
+	return e.Regexp != "" && err == nil && matched
+}
+
+// wrongIssuer is the message of a signature that carries the declared identity from another issuer.
+// It gives the two issuers rather than the identity, which is the one the signer declares and would
+// read as the signer refusing itself. Without their scheme, for the console's ninety-six characters.
+func wrongIssuer(found string, expect expectation) string {
+	host := func(issuer string) string { return strings.TrimPrefix(issuer, "https://") }
+	return fmt.Sprintf("Signer %s, wrong issuer: %s, not %s.", expect.Signer, host(found), host(expect.Issuer))
 }
 
 // Signature is who a registry says signed an image.
@@ -302,50 +431,91 @@ func WhoSigned(ctx context.Context, ref, trustRoot string) (Signature, error) {
 }
 
 func (s *cosignVerifier) whoSigned(ctx context.Context, ref string, expect expectation) (Signature, error) {
-	sig, code, err := s.identityOf(ctx, ref, expect)
-	switch code {
-	case 0:
-		if sig.Optional.Subject == "" && sig.Critical.Type != cosignSignatureType {
-			subject, issuer := s.attestedBy(ctx, ref, expect)
-			return Signature{Identity: subject, Issuer: issuer, Signed: true}, nil
-		}
+	if err := offlineRefusal(expect); err != nil {
+		return Signature{}, err
+	}
+	sig, code, stderr, err := s.identityOf(ctx, ref, expect)
+	if err := unprovenOffline(ref, stderr); err != nil {
+		return Signature{}, err
+	}
+	switch {
+	case code == 0 && err != nil:
+		// cosign verified something and printed what this could not read. Not an absence of
+		// identity: an answer nobody read, which is an error rather than an empty signer.
+		return Signature{}, err
+	case code == 0 && sig.Optional.Subject == "" && sig.Critical.Type != cosignSignatureType,
+		onlyAttestationsVerified(code, stderr):
+		// An attestation verified under the permissive read, printed with no identity in it
+		// before cosign 3.1.6 and refused for not being a signature from it. Either way its
+		// signer is read from the probes.
+		subject, issuer := s.attestedBy(ctx, ref, expect)
+		return Signature{Identity: subject, Issuer: issuer, Signed: true}, nil
+	case code == 0:
 		return Signature{Identity: sig.Optional.Subject, Issuer: sig.Optional.Issuer, Signed: true}, nil
-	case cosignExitNoSignature, cosignExitNonExistent:
+	case code == cosignExitNoSignature, code == cosignExitNonExistent:
 		return Signature{}, nil
+	case code == cosignExitNoMatch, code == cosignExitNoCertificate, signedButUnverified(code, stderr):
+		// Signed, and no signature on it verifies as a Sigstore keyless one, so there is no
+		// certificate identity to read. A signature made with a key carries no certificate at all,
+		// and one that fails verification carries nothing that can be believed. Either way the
+		// registry holds a signature, which is a different fact about the image from holding none,
+		// and the read that asked has answered rather than failed.
+		return Signature{Signed: true}, nil
 	}
 	return Signature{}, fmt.Errorf("cosign: reading the signature on %s: %w", ref, err)
 }
 
+// signedButUnverified reports whether cosign refused a read because the signatures it found in the
+// Sigstore bundle format do not verify, as distinct from every other reason it exits 1.
+//
+// cosign verifies each bundle the registry holds and, when none verifies, joins their failures under
+// one sentence. That sentence is only reached once bundles were found and fetched: a registry or a
+// trust root that could not be reached fails before it, with a message of its own, and stays an
+// error. Exit 1 with anything else is not read as a signature, because reading an unreachable
+// registry as a signed image would describe an image nobody looked at.
+func signedButUnverified(code int, stderr []byte) bool {
+	return code == 1 && strings.Contains(string(stderr), cosignAttestationNoMatch)
+}
+
 // observe reads back whoever signed the image, for a descriptor that has not said who should
-// have. Never a pass and never a failure on its own: it reports what is there so somebody can
-// decide, which is the step before a policy exists.
+// have. Under the default `unmatched: observe` it is never a pass and never a failure on its own:
+// it reports what is there so somebody can decide, which is the step before a policy exists.
+//
+// Under `warn` or `fail` the absence of a signer is the finding, whatever the registry holds. A
+// signature from an identity nobody declared establishes only that somebody signed, and anybody
+// can: accepting it would let a descriptor that requires coverage pass an image signed by whoever
+// pushed it.
 func (s *cosignVerifier) observe(ctx context.Context, ref string, expect expectation) (*sarif.Result, string, error) {
 	sig, err := s.whoSigned(ctx, ref, expect)
-	switch {
-	case err != nil:
+	if err != nil {
 		return nil, "", err
-	case sig.Signed:
-		// No finding. An image somebody else signed, that this descriptor has not claimed, is not
-		// something to fix, and a note per image is how an inventory of fourteen becomes fourteen
-		// rows nobody reads. It is recorded instead, where the control accounts for the run.
-		return nil, observedIdentity(ref, sig.Identity, sig.Issuer), nil
-	default:
-		if expect.Unmatched != unmatchedWarn && expect.Unmatched != unmatchedFail {
-			return nil, unsignedNote(ref), nil
-		}
-		level, score := sarif.LevelWarning, 4.0
-		if expect.Unmatched == unmatchedFail {
-			level, score = sarif.LevelError, 7.0
-		}
-		return &sarif.Result{
-			Tool:     cosignScannerName,
-			RuleID:   "provenance-not-covered",
-			Level:    level,
-			Score:    score,
-			HasScore: true,
-			Message:  "No signer covers this image and it carries no signature in the registry.",
-		}, unsignedNote(ref), nil
 	}
+	observed, message := unsignedNote(ref),
+		"No signer covers this image and it carries no signature in the registry."
+	if sig.Signed {
+		// Recorded either way, where the control accounts for the run: the identity found is the
+		// answer to what a signer for this image would declare.
+		observed = observedIdentity(ref, sig.Identity, sig.Issuer)
+		message = fmt.Sprintf("No signer covers this image, which is signed by %s.", withoutHost(sig.Identity))
+	}
+	if expect.Unmatched != unmatchedWarn && expect.Unmatched != unmatchedFail {
+		// No finding. An image somebody else signed, or nobody did, that this descriptor has not
+		// claimed is not something to fix, and a note per image is how an inventory of fourteen
+		// becomes fourteen rows nobody reads.
+		return nil, observed, nil
+	}
+	level, score := sarif.LevelWarning, 4.0
+	if expect.Unmatched == unmatchedFail {
+		level, score = sarif.LevelError, 7.0
+	}
+	return &sarif.Result{
+		Tool:     cosignScannerName,
+		RuleID:   "provenance-not-covered",
+		Level:    level,
+		Score:    score,
+		HasScore: true,
+		Message:  message,
+	}, observed, nil
 }
 
 // The two shapes an observation takes, so the control can tell them apart when it aggregates.
@@ -353,19 +523,27 @@ const (
 	unsignedMark = "\tunsigned"
 )
 
-// attestedBy asks cosign what an attestation is signed by, by refusing an identity it cannot
-// carry and reading the one it names instead. Empty when the answer could not be read.
+// attestedBy asks cosign what an attestation or bundle signature is signed by, and who issued that
+// identity, by refusing values it cannot carry and reading the ones it names instead. Each half is
+// empty when it could not be read.
+//
+// Two refusals, because cosign checks the identity before the issuer and stops at the first that
+// differs. The first names an impossible identity, and the refusal says which identity is there.
+// The second names that identity and an impossible issuer, and the refusal says which issuer is
+// there. The issuer is never assumed: the same identity from a different issuer is a different
+// signer, and a signer written with the wrong one fails the image it was read from.
 func (s *cosignVerifier) attestedBy(ctx context.Context, ref string, expect expectation) (subject, issuer string) {
 	probe := expect
-	probe.Identity, probe.Regexp = impossibleIdentity, ""
-	probe.Issuer = githubOIDCIssuer
+	probe.Identity, probe.Regexp, probe.Issuer = impossibleIdentity, "", impossibleIssuer
 	_, stderr, _, _ := s.run(ctx, cosignArgs(ref, probe, false))
-	return sanFrom(string(stderr)), githubOIDCIssuer
+	subject = sanFrom(string(stderr))
+	if subject == "" {
+		return "", ""
+	}
+	probe.Identity = subject
+	_, stderr, _, _ = s.run(ctx, cosignArgs(ref, probe, false))
+	return subject, issuerFrom(string(stderr))
 }
-
-// githubOIDCIssuer is the issuer every GitHub Actions attestation carries, and the one the probe
-// above has to name to get as far as the identity check.
-const githubOIDCIssuer = "https://token.actions.githubusercontent.com"
 
 // observedIdentity records one image and who signed it. An unreadable identity is still recorded,
 // because an image that carries something is a different fact from one that carries nothing.
@@ -407,21 +585,28 @@ const cosignSignatureType = "cosign container image signature"
 // so rather than saying something wrong.
 const impossibleIdentity = "draugr asked what this is signed by"
 
+// impossibleIssuer does for the issuer what impossibleIdentity does for the identity. An issuer is
+// a URL, which cannot contain a space either.
+const impossibleIssuer = "draugr asked who issued this"
+
 // identityOf reads back who signed, with an identity pattern that matches anything.
 //
 // The pattern is why this is a separate method with a name that says what it does. cosign refuses
 // a keyless verification with no identity at all, so reading one back means asking for any, and a
 // call that accepts any signature must never be mistaken for a call that checked one.
-func (s *cosignVerifier) identityOf(ctx context.Context, ref string, expect expectation) (signature, int, error) {
-	out, _, code, err := s.run(ctx, cosignArgs(ref, expect, true))
+//
+// What cosign said on stderr comes back with the code, because a bundle signature that does not
+// verify is answered with a sentence and exit 1 rather than with a code of its own.
+func (s *cosignVerifier) identityOf(ctx context.Context, ref string, expect expectation) (signature, int, []byte, error) {
+	out, stderr, code, err := s.run(ctx, cosignArgs(ref, expect, true))
 	if code != 0 {
-		return signature{}, code, err
+		return signature{}, code, stderr, err
 	}
 	var sigs []signature
 	if err := json.Unmarshal(out, &sigs); err != nil || len(sigs) == 0 {
-		return signature{}, code, fmt.Errorf("cosign: reading the signature on %s: %w", ref, err)
+		return signature{}, code, stderr, fmt.Errorf("cosign: reading the signature on %s: %w", ref, err)
 	}
-	return sigs[0], 0, nil
+	return sigs[0], 0, stderr, nil
 }
 
 // attestationIdentityFailed reports whether cosign refused an attestation because the identity on
@@ -433,16 +618,34 @@ func attestationIdentityFailed(said string) bool {
 
 // sanFrom pulls the identity cosign found out of the sentence it refused with. An empty result
 // leaves the finding saying the identity could not be read, which is true and better than a guess.
-func sanFrom(said string) string {
-	_, rest, ok := strings.Cut(said, cosignFoundSAN)
-	if !ok {
-		return ""
+//
+// Only from a refusal about the identity. cosign refuses an issuer in a sentence of the same shape,
+// and taking the value it found there would put an issuer where the identity belongs.
+func sanFrom(said string) string { return foundIn(said, cosignExpectedSAN) }
+
+// issuerFrom pulls the issuer cosign found out of the sentence it refused with, empty when the
+// refusal was about something else.
+func issuerFrom(said string) string { return foundIn(said, cosignExpectedIssuer) }
+
+// foundIn reads the value cosign says it found in the first refusal about the named field:
+// `expected <field> value "<x>", got "<found>"`, or `… value to match regex "<x>", got "<found>"`.
+// cosign joins one refusal per signature it tried, one per line, so the field is matched per line
+// and a refusal about another field never supplies the value.
+func foundIn(said, field string) string {
+	for _, line := range strings.Split(said, "\n") {
+		_, rest, ok := strings.Cut(line, field)
+		if !ok {
+			continue
+		}
+		_, rest, ok = strings.Cut(rest, cosignFound)
+		if !ok {
+			continue
+		}
+		if got, _, ok := strings.Cut(rest, `"`); ok {
+			return got
+		}
 	}
-	got, _, ok := strings.Cut(rest, `"`)
-	if !ok {
-		return ""
-	}
-	return got
+	return ""
 }
 
 // cosignArgs builds the command. `readBack` swaps the declared identity for a pattern that
@@ -461,6 +664,14 @@ func cosignArgs(ref string, expect expectation, readBack bool) []string {
 	}
 	if expect.TrustRoot != "" {
 		argv = append(argv, "--trusted-root", expect.TrustRoot)
+	}
+	// cosign's own --offline stops it asking the transparency log about a signature with no
+	// inclusion proof, which the trusted root alone does not: cosign 3.1.6 sets up its log client
+	// before it reads the root. It is deprecated there, and test/integration holds that the pinned
+	// cosign still takes it. offlineRefusal has already refused a run with no root, which this
+	// flag alone would leave fetching one.
+	if netpolicy.Offline() {
+		argv = append(argv, "--offline")
 	}
 	// --insecure-ignore-tlog is never passed. Without the log there is nothing to say the
 	// certificate was valid when it signed rather than valid now, and a short-lived certificate
@@ -483,7 +694,9 @@ func cosignRef(img plugin.ImageTarget) (string, bool) {
 		}
 		return repo + "@" + img.Digest, true
 	}
-	return img.Ref, false
+	// An image: that carries the digest itself is verified at that digest, as one with a separate
+	// digest: is, and is pinned the same.
+	return img.Ref, strings.Contains(img.Ref, "@")
 }
 
 // cutTag removes a trailing `:tag`, leaving a registry port alone.
@@ -513,6 +726,28 @@ func cosignFields(expect expectation, byDigest bool, ref, observed string) []sar
 	}
 	_ = ref
 	return fields
+}
+
+// declaredField hands back the names of the signers this image's component is judged by, so the
+// control can tell a descriptor with no signers from one whose signers match none of its images.
+// Each job carries them because the control aggregates from what its jobs report and nothing else.
+//
+// The names arrive as a Go slice from the plan and as a JSON array from a stored config, and leave
+// as a JSON array, because a signer's name may hold any character a separator could.
+func declaredField(cfg plugin.Config) sarif.Field {
+	names := []string{}
+	switch v := cfg["declared"].(type) {
+	case []string:
+		names = v
+	case []any:
+		for _, n := range v {
+			if s, ok := n.(string); ok {
+				names = append(names, s)
+			}
+		}
+	}
+	encoded, _ := json.Marshal(names) // #nosec G104 -- a []string always marshals
+	return sarif.Field{Key: "declared", Value: string(encoded)}
 }
 
 // describeObserved names who actually signed, or says that could not be read.

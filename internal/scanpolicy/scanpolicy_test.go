@@ -44,6 +44,56 @@ func TestDefaultPrioritizerRecordsWhy(t *testing.T) {
 	}
 }
 
+// A finding the scanner already rated critical is on KEV and KEV raises nothing. The prioritizer
+// records the listing apart from the escalation, and keeps recording both for a finding KEV raised.
+func TestDefaultPrioritizerRecordsAListingThatRaisedNothing(t *testing.T) {
+	src := exploit.New(map[string]bool{"CVE-2026-111497": true, "CVE-2024-3094": true}, nil, 0)
+	p := DefaultPrioritizer(src)
+
+	critical := p("images", saga.ExposurePublic, saga.CriticalityCritical,
+		sarif.Result{RuleID: "CVE-2026-111497", Level: sarif.LevelError, Score: 9.8, HasScore: true})
+	if critical.Escalation != nil {
+		t.Errorf("escalation %+v on a finding KEV did not move", critical.Escalation)
+	}
+	if critical.Exploited == nil || critical.Exploited.Signal != exploit.SignalKEV {
+		t.Errorf("exploited = %+v, want the KEV listing", critical.Exploited)
+	}
+
+	raised := p("images", saga.ExposurePublic, saga.CriticalityCritical,
+		sarif.Result{RuleID: "CVE-2024-3094", Level: sarif.LevelWarning, Score: 5.0, HasScore: true})
+	if raised.Escalation == nil || raised.Escalation.Signal != exploit.SignalKEV || raised.Exploited == nil {
+		t.Errorf("escalation %+v exploited %+v, want both on a finding KEV raised", raised.Escalation, raised.Exploited)
+	}
+
+	unlisted := p("images", saga.ExposurePublic, saga.CriticalityCritical,
+		sarif.Result{RuleID: "CVE-2019-20477", Level: sarif.LevelError, Score: 9.8, HasScore: true})
+	if unlisted.Exploited != nil {
+		t.Errorf("exploited = %+v on a CVE KEV does not list", unlisted.Exploited)
+	}
+}
+
+// A listing stands against an unreachable verdict whether or not it raised the finding: a call
+// graph that finds no path does not rank down a flaw somebody is exploiting.
+func TestAListingThatRaisedNothingStillOverrulesUnreachable(t *testing.T) {
+	kev := exploit.New(map[string]bool{"CVE-2026-111497": true}, nil, 0)
+	res := sarif.Result{
+		RuleID: "CVE-2026-111497", Level: sarif.LevelError, Score: 9.8, HasScore: true,
+		Reachability: &sarif.Reachability{State: sarif.ReachabilityUnreachable, Method: sarif.MethodCallGraph},
+	}
+	band, ranked := bandFor(res, kev)
+	if ranked != "" {
+		t.Errorf("rankedAs = %q, a finding on KEV must not be lowered", ranked)
+	}
+	listedOnly := res
+	listedOnly.Reachability = nil
+	if want, _ := bandFor(listedOnly, kev); band != want {
+		t.Errorf("band = %q, want %q; reachability lowered a finding on KEV", band, want)
+	}
+	if _, ranked := bandFor(res, nil); ranked == "" {
+		t.Error("without KEV the same finding should be lowered, or this test proves nothing")
+	}
+}
+
 func TestDefaultPrioritizerAppliesTheControlFloor(t *testing.T) {
 	// secrets has a severity floor: a scanner that under-rates a leaked key must not be able to
 	// rank it low. Checked here because the floor is applied before enrichment, and swapping the
@@ -103,5 +153,60 @@ func TestTheDefaultGateIsOneValue(t *testing.T) {
 		t.Errorf("saga.DefaultGateBand = %q and norn.DefaultPriority = %q. A descriptor is "+
 			"validated against the first and judged against the second, so they are one value",
 			saga.DefaultGateBand, norn.DefaultPriority)
+	}
+}
+
+// TestDescriptorGateReadsEitherVocabulary: the descriptor's own gate, with nothing to replace it,
+// is its failOn in the vocabulary it was written in, and the default band where it names none.
+func TestDescriptorGateReadsEitherVocabulary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gate     *saga.GateConfig
+		severity sarif.Severity
+		band     string
+	}{
+		{"no gate block", nil, "", saga.DefaultGateBand},
+		{"no failOn", &saga.GateConfig{Controls: map[string]string{"sca": "P2"}}, "", saga.DefaultGateBand},
+		{"a band", &saga.GateConfig{FailOn: "P3"}, "", "P3"},
+		{"a severity", &saga.GateConfig{FailOn: "critical"}, sarif.SeverityCritical, ""},
+		//nolint:staticcheck // SA1019: the older key is still read, and a descriptor written with it
+		// has to resolve to the same gate.
+		{"the older band key", &saga.GateConfig{FailOnPriority: "P2"}, "", "P2"},
+	} {
+		sev, band := DescriptorGate(tc.gate)
+		if sev != tc.severity || band != tc.band {
+			t.Errorf("%s: (%q, %q), want (%q, %q)", tc.name, sev, band, tc.severity, tc.band)
+		}
+	}
+}
+
+// TestPolicyKeepsTheGateItWasGiven: a band gate stays a band gate. A severity beside a band makes
+// norn ask severity alone, so Policy never adds one the caller did not resolve.
+func TestPolicyKeepsTheGateItWasGiven(t *testing.T) {
+	bands := &saga.GateConfig{FailOn: "P3", Controls: map[string]string{"licenses": "P1"}}
+	p := Policy("", "P3", bands)
+	if p.GatesOnSeverity() || p.PriorityBand() != "P3" {
+		t.Errorf("a band gate became %+v", p)
+	}
+	if p.PerControlBand["licenses"] != "P1" || p.PerControl != nil {
+		t.Errorf("per-control bands: %+v", p)
+	}
+	severities := &saga.GateConfig{FailOn: "high", Controls: map[string]string{"sca": "critical"}}
+	if q := Policy(sarif.SeverityHigh, "", severities); !q.GatesOnSeverity() || q.PerControl["sca"] != sarif.SeverityCritical {
+		t.Errorf("a severity gate became %+v", q)
+	}
+}
+
+func TestGateForControlsKeepsOnlyTheRunsControls(t *testing.T) {
+	g := &saga.GateConfig{FailOn: "high", Controls: map[string]string{"sca": "critical", "iac": "low"}}
+	got := GateForControls(g, []string{"iac", "images"})
+	if len(got.Controls) != 1 || got.Controls["iac"] != "low" || got.FailOn != "high" {
+		t.Errorf("GateForControls = %+v, want only iac's threshold and failOn kept", got)
+	}
+	if len(g.Controls) != 2 {
+		t.Errorf("the descriptor's gate was changed: %+v", g.Controls)
+	}
+	if GateForControls(g, nil) != g || GateForControls(nil, []string{"iac"}) != nil {
+		t.Error("no narrowing, or no gate, should return the gate as it is")
 	}
 }

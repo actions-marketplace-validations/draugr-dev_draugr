@@ -1,15 +1,19 @@
 package scanners
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
 // Grype drops a match its own configuration ignores from the SARIF it writes, with no suppression
@@ -17,23 +21,25 @@ import (
 // look the same in the report. `--show-suppressed` does not help: it applies to the table output
 // alone. The JSON report lists every ignored match, with the rules that ignored it, and Grype
 // writes it in the same invocation as the SARIF when asked for a second output. So the scan runs
-// once, as it did, and the ignored matches are added to the SARIF as suppressed results before
-// anything reads it. From there they travel the path every other scanner's suppressions do.
+// once, as it did, and the ignored matches are added to the report as suppressed results as it is
+// read. From there they travel the path every other scanner's suppressions do.
+//
+// The exception is a match only Grype's built-in rules ignored, a kernel headers package matched
+// through the kernel it is built from (kernel_headers.go). Nobody decided anything about it, so it
+// is added counted, carrying the kernel headers mark, as Trivy's copy of the same match is.
 
 // grypeExclusionArgs has Grype write its JSON report to path, beside the SARIF on stdout.
 func grypeExclusionArgs(path string) []string {
 	return []string{"-o", "json=" + path}
 }
 
-// runGrypeRecordingExclusions runs a Grype command with the JSON report added, and returns the
-// SARIF with every match Grype's configuration ignored added to it as a suppressed result.
-//
-// dir is the directory Grype runs in, which is where it looks for `.grype.yaml`, and so where the
-// rule that ignored a match is looked for. Empty means the working directory.
+// runGrypeRecordingExclusions runs a Grype command with the JSON report added, and returns the SARIF
+// and the JSON as Grype wrote them, joined as grypeReports.bytes describes. parseGrypeSARIF reads
+// both, adding every match Grype's configuration ignored as a suppressed result.
 //
 // A run that wrote no JSON is an error rather than a report with nothing set aside: an empty
 // list claims the configuration excluded nothing, which Draugr cannot know.
-func runGrypeRecordingExclusions(run func(argv []string) ([]byte, error), dir string, argv []string) ([]byte, error) {
+func runGrypeRecordingExclusions(run func(argv []string) ([]byte, error), argv []string) ([]byte, error) {
 	f, err := os.CreateTemp("", "draugr-grype-*.json")
 	if err != nil {
 		return nil, err
@@ -55,11 +61,47 @@ func runGrypeRecordingExclusions(run func(argv []string) ([]byte, error), dir st
 	if len(doc) == 0 {
 		return nil, errors.New("wrote no JSON report, so what its configuration ignored cannot be reported")
 	}
-	return withGrypeExclusions(out, doc, grypeConfigRules(dir))
+	return grypeReports{SARIF: out, JSON: doc}.bytes(), nil
 }
 
-// grypeDoc is the slice of Grype's JSON report that names what it ignored.
+// grypeReports are the two reports one Grype invocation writes: the SARIF on stdout and the JSON
+// report beside it, each as Grype wrote it.
+type grypeReports struct {
+	SARIF []byte
+	JSON  []byte
+}
+
+// grypeReportsHead opens the output runGrypeRecordingExclusions returns. The SARIF's length in bytes
+// and a newline follow it, then the SARIF and the JSON.
+//
+// Joined end to end and read once each, rather than the JSON's facts written into the SARIF and the
+// SARIF read back: each report grows with the findings, and every rewrite of one is a decode and an
+// encode of all of it.
+const grypeReportsHead = "draugr-grype-reports "
+
+// bytes is the reports joined as grypeReportsHead describes.
+func (r grypeReports) bytes() []byte {
+	head := grypeReportsHead + strconv.Itoa(len(r.SARIF)) + "\n"
+	out := make([]byte, 0, len(head)+len(r.SARIF)+len(r.JSON))
+	return append(append(append(out, head...), r.SARIF...), r.JSON...)
+}
+
+// readGrypeReports splits output runGrypeRecordingExclusions returned into the two reports, each
+// sharing out's memory rather than copied from it.
+func readGrypeReports(out []byte) (grypeReports, error) {
+	rest, ok := bytes.CutPrefix(out, []byte(grypeReportsHead))
+	size, rest, found := bytes.Cut(rest, []byte("\n"))
+	n, err := strconv.Atoi(string(size))
+	if !ok || !found || err != nil || n < 0 || n > len(rest) {
+		return grypeReports{}, errors.New("not the reports a Grype run returns")
+	}
+	return grypeReports{SARIF: rest[:n:n], JSON: rest[n:]}, nil
+}
+
+// grypeDoc is the slice of Grype's JSON report Draugr reads: each match it reported, each it
+// ignored, and what it scanned.
 type grypeDoc struct {
+	Matches        []grypeMatch `json:"matches"`
 	IgnoredMatches []grypeMatch `json:"ignoredMatches"`
 	Source         struct {
 		Type string `json:"type"`
@@ -72,28 +114,44 @@ type grypeDoc struct {
 type grypeMatch struct {
 	Vulnerability          grypeVulnerability   `json:"vulnerability"`
 	RelatedVulnerabilities []grypeVulnerability `json:"relatedVulnerabilities"`
-	MatchDetails           []struct {
+	MatchDetails           []grypeMatchDetail   `json:"matchDetails"`
+	Artifact               struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
 		Type    string `json:"type"`
-		Matcher string `json:"matcher"`
-	} `json:"matchDetails"`
-	Artifact struct {
-		Name      string `json:"name"`
-		Version   string `json:"version"`
-		Type      string `json:"type"`
-		PURL      string `json:"purl"`
+		PURL    string `json:"purl"`
+		// Upstreams are the source packages the package is built from, as Grype read them.
+		Upstreams []struct {
+			Name string `json:"name"`
+		} `json:"upstreams"`
 		Locations []struct {
-			Path string `json:"path"`
+			Path       string `json:"path"`
+			AccessPath string `json:"accessPath"`
 		} `json:"locations"`
 	} `json:"artifact"`
 	AppliedIgnoreRules []grypeIgnoreRule `json:"appliedIgnoreRules"`
 }
 
+// grypeMatchDetail is one way Grype matched a package to an advisory.
+type grypeMatchDetail struct {
+	Type    string `json:"type"`
+	Matcher string `json:"matcher"`
+	// SearchedBy is what Grype looked the advisory up by. Its package is the one matched, which for
+	// an exact-indirect-match is the source package the installed one is built from.
+	SearchedBy struct {
+		Package struct {
+			Name string `json:"name"`
+		} `json:"package"`
+	} `json:"searchedBy"`
+}
+
 type grypeVulnerability struct {
-	ID          string `json:"id"`
-	DataSource  string `json:"dataSource"`
-	Namespace   string `json:"namespace"`
-	Severity    string `json:"severity"`
-	Description string `json:"description"`
+	ID          string   `json:"id"`
+	DataSource  string   `json:"dataSource"`
+	Namespace   string   `json:"namespace"`
+	Severity    string   `json:"severity"`
+	URLs        []string `json:"urls"`
+	Description string   `json:"description"`
 	CVSS        []struct {
 		Metrics struct {
 			BaseScore float64 `json:"baseScore"`
@@ -101,6 +159,8 @@ type grypeVulnerability struct {
 	} `json:"cvss"`
 	Fix struct {
 		Versions []string `json:"versions"`
+		// State is whether a fix exists, "fixed" where one does.
+		State string `json:"state"`
 	} `json:"fix"`
 }
 
@@ -125,17 +185,6 @@ type grypeIgnorePackage struct {
 	Type         string `json:"type" yaml:"type"`
 	Location     string `json:"location" yaml:"location"`
 	UpstreamName string `json:"upstream-name" yaml:"upstream-name"`
-}
-
-// grypeDefaultRules are the rules Grype applies with no configuration at all: a kernel headers
-// package matched only through its upstream kernel. They are the tool's own matching policy, and
-// reported as exclusions they would read as a decision somebody made about every image with a
-// kernel headers package in it.
-var grypeDefaultRules = []grypeIgnoreRule{
-	{MatchType: "exact-indirect-match", Package: grypeIgnorePackage{Name: "kernel-headers", Type: "rpm", UpstreamName: "kernel"}},
-	{MatchType: "exact-indirect-match", Package: grypeIgnorePackage{Name: "linux(-.*)?-headers-.*", Type: "deb", UpstreamName: "linux.*"}},
-	{MatchType: "exact-indirect-match", Package: grypeIgnorePackage{Name: "linux-libc-dev", Type: "deb", UpstreamName: "linux"}},
-	{MatchType: "exact-indirect-match", Package: grypeIgnorePackage{Name: "linux-kbuild-.*", Type: "deb", UpstreamName: "linux.*"}},
 }
 
 // grypeConfigFiles are the files Grype reads its configuration from in the directory it runs in,
@@ -173,30 +222,76 @@ func grypeConfigRules(dir string) []grypeRuleFile {
 	return out
 }
 
-// withGrypeExclusions adds each match Grype's configuration ignored to its SARIF, as a result
-// carrying a suppression with origin scanner. SARIF with nothing to add is returned unchanged.
-func withGrypeExclusions(sarifOut, jsonOut []byte, files []grypeRuleFile) ([]byte, error) {
-	var doc grypeDoc
-	if err := json.Unmarshal(jsonOut, &doc); err != nil {
-		return nil, fmt.Errorf("read its JSON report: %w", err)
-	}
+// withGrypeExclusions adds each match Grype's configuration ignored to report, as a result carrying
+// a suppression with origin scanner, and its rule where report has none of that id. configRules reads the
+// configuration files in the directory Grype ran in, where it looks for `.grype.yaml`, and so where
+// the rule that ignored a match is looked for; nil reads none, and the suppression names no file.
+//
+// The ignored matches are written as a SARIF document of their own and read by the SARIF reader, so
+// they arrive as Grype's reported results do, and only that document is encoded and decoded.
+func withGrypeExclusions(report *sarif.Report, doc grypeDoc, configRules func() []grypeRuleFile) error {
 	image := grypeImageRef(doc)
 	var results, rules []any
+	var aliases [][]string
+	var files []grypeRuleFile
+	read, ruled := false, map[any]bool{}
 	for _, m := range doc.IgnoredMatches {
 		applied := slices.DeleteFunc(slices.Clone(m.AppliedIgnoreRules), func(r grypeIgnoreRule) bool {
 			return slices.Contains(grypeDefaultRules, r)
 		})
-		if len(applied) == 0 || m.Vulnerability.ID == "" || m.Artifact.Name == "" {
+		if len(m.AppliedIgnoreRules) == 0 || m.Vulnerability.ID == "" || m.Artifact.Name == "" {
 			continue
+		}
+		// A match only Grype's built-in rules ignored is a kernel headers match. It is reported
+		// counted, marked and ranked as Trivy's copy of the same match is, rather than set aside.
+		if len(applied) > 0 && !read && configRules != nil {
+			files = configRules()
+			read = true
 		}
 		result, rule := grypeExcludedResult(m, applied, image, files)
 		results = append(results, result)
-		rules = append(rules, rule)
+		aliases = append(aliases, grypeMatchAliases(m))
+		// One rule per id, the first, as Grype writes one per advisory and package name.
+		if !ruled[rule["id"]] {
+			ruled[rule["id"]] = true
+			rules = append(rules, rule)
+		}
 	}
 	if len(results) == 0 {
-		return sarifOut, nil
+		return nil
 	}
-	return appendSARIFResults(sarifOut, "grype", results, rules)
+	out, err := json.Marshal(map[string]any{"version": "2.1.0", "runs": []any{map[string]any{
+		"tool":    map[string]any{"driver": map[string]any{"name": "grype", "rules": rules}},
+		"results": results,
+	}}})
+	if err != nil {
+		return err
+	}
+	ignored, err := sarif.FromSARIF(out)
+	if err != nil {
+		return err
+	}
+	for i := range ignored.Results {
+		r := &ignored.Results[i]
+		r.Aliases = aliases[i]
+		if r.Package != nil && r.Package.Upstream != "" {
+			r.Aside = sarif.AsideKernelHeaders
+		}
+	}
+	if report.Tool == "" {
+		report.Tool = ignored.Tool
+	}
+	for id, rule := range ignored.Rules {
+		if _, ok := report.Rules[id]; ok {
+			continue
+		}
+		if report.Rules == nil {
+			report.Rules = map[string]sarif.Rule{}
+		}
+		report.Rules[id] = rule
+	}
+	report.Results = append(report.Results, ignored.Results...)
+	return nil
 }
 
 // grypeImageRef is the reference an image scan was given, or "" for a directory.
@@ -215,7 +310,10 @@ func grypeImageRef(doc grypeDoc) string {
 
 // grypeExcludedResult writes one ignored match as a SARIF result and its rule, in the shape Grype
 // gives a match it reports, so everything that reads Grype's SARIF reads this the same way: the
-// package from the rule's help text and purl, the score from security-severity.
+// score from security-severity, the package from the rule's help text and purl. The result also
+// carries its own match's package, as a reported one does, because an ignored match can share its
+// rule with others at other versions. applied are the rules of the configuration that ignored it,
+// and none, for a match only Grype's built-in rules ignored, leaves the result unsuppressed.
 func grypeExcludedResult(m grypeMatch, applied []grypeIgnoreRule, image string, files []grypeRuleFile) (result, rule map[string]any) {
 	v := m.Vulnerability
 	severity := strings.ToLower(v.Severity)
@@ -231,10 +329,6 @@ func grypeExcludedResult(m grypeMatch, applied []grypeIgnoreRule, image string, 
 			severity, m.Artifact.Type, m.Artifact.Name, m.Artifact.Version, image, path)
 	}
 
-	suppression := map[string]any{"kind": "external", "properties": grypeSuppressionProperties(applied, files)}
-	if reason := grypeReason(applied); reason != "" {
-		suppression["justification"] = reason
-	}
 	result = map[string]any{
 		"ruleId":  ruleID,
 		"level":   grypeLevel(severity),
@@ -243,7 +337,14 @@ func grypeExcludedResult(m grypeMatch, applied []grypeIgnoreRule, image string, 
 			"artifactLocation": map[string]any{"uri": path},
 			"region":           map[string]any{"startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 1},
 		}}},
-		"suppressions": []any{suppression},
+		"properties": map[string]any{"package": grypeMatchPackage(m)},
+	}
+	if len(applied) > 0 {
+		suppression := map[string]any{"kind": "external", "properties": grypeSuppressionProperties(applied, files)}
+		if reason := grypeReason(applied); reason != "" {
+			suppression["justification"] = reason
+		}
+		result["suppressions"] = []any{suppression}
 	}
 
 	help := strings.Join([]string{
@@ -251,7 +352,7 @@ func grypeExcludedResult(m grypeMatch, applied []grypeIgnoreRule, image string, 
 		"Severity: " + severity,
 		"Package: " + m.Artifact.Name,
 		"Version: " + m.Artifact.Version,
-		"Fix Version: " + strings.Join(v.Fix.Versions, ","),
+		"Fix Version: " + grypeMatchPackage(m).FixedVersion,
 		"Type: " + m.Artifact.Type,
 		"Location: " + path,
 		"Data Namespace: " + v.Namespace,

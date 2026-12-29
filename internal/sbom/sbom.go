@@ -31,11 +31,24 @@ var _ pkgsbom.Generator = (*Generator)(nil)
 type Generator struct {
 	run      runner
 	checkout checkouter
+	// workingTree copies a local repository as it is on disk, for a run under --working-tree.
+	workingTree func(ctx context.Context, path string, scope git.Scope) (git.Tree, func(), error)
 }
 
 // New returns a Generator that shells out to Syft and clones with git.
 func New() *Generator {
-	return &Generator{run: toolexec.Run, checkout: git.Checkout}
+	return &Generator{run: runSyft, checkout: git.Checkout, workingTree: git.CheckoutWorkingTree}
+}
+
+// syftEnv is the environment Syft runs with, layered over the parent's. Syft otherwise asks
+// toolbox-data.anchore.io whether a newer Syft exists on every run, offline too; the version is
+// Draugr's pin, so the answer changes nothing, and a scan sends nothing to a third party unless
+// configured to.
+var syftEnv = []string{"SYFT_CHECK_FOR_APP_UPDATE=false"}
+
+// runSyft runs Syft with syftEnv.
+func runSyft(ctx context.Context, dir string, argv []string) ([]byte, error) {
+	return toolexec.RunWithEnv(ctx, dir, argv, syftEnv)
 }
 
 // Binary is the tool Generate requires on PATH.
@@ -78,8 +91,7 @@ func (g *Generator) Generate(ctx context.Context, component string, t plugin.Tar
 	var src, label, sourceName, checkoutDir string
 	switch target := t.(type) {
 	case plugin.RepositoryTarget:
-		tree, cleanup, err := g.checkout(ctx, target.URL, target.Revision,
-			git.Scope{Paths: target.Paths, Ignore: target.Ignore})
+		tree, cleanup, err := g.checkoutOf(ctx, target)
 		if err != nil {
 			return pkgsbom.Document{}, fmt.Errorf("checkout %s: %w", target.Source(), err)
 		}
@@ -88,12 +100,12 @@ func (g *Generator) Generate(ctx context.Context, component string, t plugin.Tar
 		// directory named like a registry path is not a hypothetical we want to debug. The clone above
 		// used the raw URL because fetching needs whatever credentials it carries. What the document
 		// is *named* after is the source, which they are not part of.
-		source := target.Source()
+		source := pkgsbom.TargetName(target)
 		src, label, sourceName = "dir:"+tree.Dir, source, source
 		checkoutDir = tree.Dir
 	case plugin.ImageTarget:
 		src = target.PinnedRef()
-		label = src
+		label = pkgsbom.TargetName(target)
 	default:
 		// Hosts and infrastructure have no package inventory to take. Returning an error rather
 		// than an empty document keeps "we produced nothing" from looking like a valid SBOM.
@@ -111,6 +123,25 @@ func (g *Generator) Generate(ctx context.Context, component string, t plugin.Tar
 		Component: component, Target: label, Format: format,
 		Bytes: stripCheckoutPath(out, checkoutDir),
 	}, nil
+}
+
+// checkoutOf materializes target's tree: the run's shared checkout when the context carries a pool,
+// the one the scanners reading the same tree read, and a clone of its own otherwise.
+//
+// Under --working-tree the target is the repository as it is on disk, as it is for every scanner,
+// so the inventory lists what the run judged rather than the commit underneath it.
+func (g *Generator) checkoutOf(ctx context.Context, target plugin.RepositoryTarget) (git.Tree, func(), error) {
+	scope := git.Scope{Paths: target.Paths, Ignore: target.Ignore}
+	materialize := func(ctx context.Context) (git.Tree, func(), error) {
+		if target.WorkingTree {
+			return g.workingTree(ctx, target.URL, scope)
+		}
+		return g.checkout(ctx, target.URL, target.Revision, scope)
+	}
+	if pool := git.PoolFrom(ctx); pool != nil {
+		return pool.Checkout(ctx, git.Key(target.URL, target.Revision, target.WorkingTree, scope), materialize)
+	}
+	return materialize(ctx)
 }
 
 // stripCheckoutPath rewrites the temporary clone out of a generated document.

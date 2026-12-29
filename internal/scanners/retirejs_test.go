@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
@@ -122,6 +123,34 @@ func TestRetireRuleIDPrefersThePortableIdentifier(t *testing.T) {
 	// The fallback is prefixed so it cannot be read as a CVE by anything matching on shape.
 	if strings.HasPrefix(report.Results[2].RuleID, "CVE-") {
 		t.Error("a retire.js-local identifier must not look like a CVE")
+	}
+}
+
+// TestRetireRuleIDIsAVulnerability covers every way the fallback forms a rule id, over component
+// names as retire.js's advisory repository spells them. A rule id the vulnerability pattern does not
+// recognize goes uncorrelated, so one advisory counts once per vendored copy, and is left out of the
+// VEX document.
+func TestRetireRuleIDIsAVulnerability(t *testing.T) {
+	for _, tc := range []struct {
+		component              string
+		retid, issue, bug, fix string
+	}{
+		{component: "jquery", retid: "73", issue: "162"},
+		{component: "jquery", issue: "11974"},
+		{component: "AlaSQL", bug: "SNYK-JS-ALASQL-1082932"},
+		{component: "jquery-mobile", fix: "1.0RC2"},
+		{component: "jquery-validation", fix: "1.20.0"},
+		{component: "DOMPurify", retid: "24"},
+		{component: "jquery.prettyPhoto", retid: "1"},
+		{component: "@angular/core", retid: "44"},
+	} {
+		var v retireVulnerable
+		v.Below = tc.fix
+		v.Identifiers.RetID, v.Identifiers.Issue, v.Identifiers.Bug = tc.retid, tc.issue, tc.bug
+		rule := retireRuleID(tc.component, v)
+		if got := (sarif.Result{RuleID: rule}).VulnerabilityID(); got != rule {
+			t.Errorf("%q is vulnerability %q, want the whole rule id", rule, got)
+		}
 	}
 }
 
@@ -320,5 +349,103 @@ func TestTheWarmOfflineNeedsACopyToPointAt(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "offline") {
 		t.Errorf("warm err = %v, want one naming what is missing", err)
+	}
+}
+
+// retire.js reports a failed advisory download in the `errors` array of the JSON it prints on
+// stdout, exits 1 and writes nothing to stderr: its real output against a repository it cannot
+// reach. A message built from stderr alone is `exit status 1`, which names neither the URL nor the
+// cause, at scan time or at prewarm.
+func TestRetireJSFailureNamesWhatRetireSaid(t *testing.T) {
+	const out = `{"version":"5.7.0","start":"2026-10-05T03:27:34.350Z","data":[],"messages":[],` +
+		`"errors":["Error downloading: https://127.0.0.1:9/jsrepository.json: Error: connect ECONNREFUSED 127.0.0.1:9"],` +
+		`"time":0.005,"vulnerabilityRepositories":["https://127.0.0.1:9/jsrepository.json"]}`
+	failing := []string{"sh", "-c", "printf '%s' '" + out + "'; exit 1"}
+
+	for name, run := range map[string]func(context.Context, string, []string) ([]byte, error){
+		"scan":    NewRetireJS().(repoScanner).run,
+		"prewarm": sharedRetireJSRepo.run,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := run(context.Background(), "", failing)
+			if err == nil {
+				t.Fatal("a failed run was accepted")
+			}
+			for _, want := range []string{"https://127.0.0.1:9/jsrepository.json", "ECONNREFUSED", "exit status 1"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("want %q in: %v", want, err)
+				}
+			}
+		})
+	}
+
+	// A failure with nothing in `errors` keeps the error it had.
+	if _, err := retireRun(execArgvInDir)(context.Background(), "", []string{"sh", "-c", "exit 1"}); err == nil ||
+		err.Error() != "exit status 1" {
+		t.Errorf("err = %v, want the run's own error", err)
+	}
+}
+
+// A filesystem failure arrives as Node's error object rather than a sentence, and still reaches the
+// reader as the code, the call and the path. Output from retire.js 5.7.0 with a --cachedir whose
+// parent does not exist.
+func TestRetireJSFailureNamesAnErrorObject(t *testing.T) {
+	const out = `{"version":"5.7.0","start":"2026-10-17T04:10:22.633Z","data":[],"messages":[],` +
+		`"errors":[{"errno":-2,"code":"ENOENT","syscall":"mkdir","path":"/home/u/.draugr/data/retirejs"}],` +
+		`"time":0.001,"vulnerabilityRepositories":["https://raw.githubusercontent.com/RetireJS/retire.js/master/repository/jsrepository-v5.json"]}`
+	_, err := retireRun(execArgvInDir)(context.Background(), "", []string{"sh", "-c", "printf '%s' '" + out + "'; exit 1"})
+	if err == nil || !strings.Contains(err.Error(), "ENOENT mkdir /home/u/.draugr/data/retirejs (exit status 1)") {
+		t.Errorf("err = %v", err)
+	}
+	for raw, want := range map[string]string{
+		`{"message":"socket hang up","code":"ECONNRESET"}`: "socket hang up",
+		`42`: "42",
+	} {
+		if got := retireError([]byte(raw)); got != want {
+			t.Errorf("retireError(%s) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// The cache directory exists before retire.js runs, parents included, because retire.js creates
+// only the last one and a fresh machine has none of them.
+func TestRetireCacheIsCreatedWithItsParents(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := retireCache()
+	if want := filepath.Join(home, ".draugr", "data", "retirejs"); dir != want {
+		t.Fatalf("retireCache = %q, want %q", dir, want)
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		t.Errorf("not created: %v", err)
+	}
+	if args := strings.Join(retireJSArgs("/src", plugin.Config{}), " "); !strings.Contains(args, "--cachedir "+dir) {
+		t.Errorf("args = %s", args)
+	}
+
+	// Where the directory cannot be made, retire.js keeps its own default.
+	blocked := t.TempDir()
+	t.Setenv("HOME", blocked)
+	if err := os.WriteFile(filepath.Join(blocked, ".draugr"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := retireCache(); got != "" {
+		t.Errorf("retireCache under a file = %q, want none", got)
+	}
+}
+
+// Offline, retire.js runs only against a local copy of its advisory database: without --jsrepo it
+// would download the database itself, so the run is refused before retire.js starts.
+func TestRetireJSRefusesOfflineWithoutALocalCopy(t *testing.T) {
+	offline(t)
+	ran := false
+	run := retireRun(func(context.Context, string, []string) ([]byte, error) { ran = true; return []byte(`{}`), nil })
+	_, err := run(context.Background(), "", []string{"retire", "--path", "."})
+	if err == nil || !strings.HasPrefix(err.Error(), "retire.js cannot run offline") ||
+		!strings.Contains(err.Error(), netpolicy.Because()) || ran {
+		t.Errorf("without a copy: err = %v, ran = %v", err, ran)
+	}
+	if _, err := run(context.Background(), "", []string{"retire", "--path", ".", "--jsrepo", "/copy/jsrepository.json"}); err != nil || !ran {
+		t.Errorf("with a copy: err = %v, ran = %v", err, ran)
 	}
 }

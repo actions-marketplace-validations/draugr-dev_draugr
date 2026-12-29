@@ -41,13 +41,19 @@ func newAzurePRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
 	// SYSTEM_ACCESSTOKEN is the build's own identity. Unlike most pipeline variables it is not
 	// exposed to a script step unless the step maps it explicitly, which is the single most common
 	// reason this publisher cannot authenticate, so the error below names it.
-	tokenEnv := firstNonEmpty(cfg.TokenEnv, "SYSTEM_ACCESSTOKEN")
-	collection := firstNonEmpty(cfg.Org, os.Getenv("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI"))
+	tokenEnv, token, err := tokenFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := azureCollection(cfg.Kind, cfg.Org, token != "")
+	if err != nil {
+		return nil, err
+	}
 	project := firstNonEmpty(cfg.Project, os.Getenv("SYSTEM_TEAMPROJECT"))
 
 	p := azurePRCommentPublisher{
 		repo:   firstNonEmpty(cfg.Repo, os.Getenv("BUILD_REPOSITORY_NAME")),
-		token:  os.Getenv(tokenEnv),
+		token:  token,
 		marker: firstNonEmpty(cfg.Marker, defaultPRMarker),
 		pr:     cfg.PR,
 		client: newRetryingClient(http.DefaultClient),
@@ -57,7 +63,7 @@ func newAzurePRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
 	}
 	// A push build, or a laptop. Nothing to comment on is not a failure.
 	if p.pr == 0 && os.Getenv("TF_BUILD") != "True" {
-		return skipPublisher{kind: "azure-pr-comment", reason: "not an Azure Pipelines environment"}, nil
+		return skipPublisher{kind: "azure-pr-comment", reason: reasonNotAzurePipelines}, nil
 	}
 	if p.pr == 0 {
 		return skipPublisher{kind: "azure-pr-comment", reason: "no pull request in context"}, nil
@@ -134,7 +140,7 @@ func (p azurePRCommentPublisher) findExisting(ctx context.Context) (int64, int64
 	if err != nil {
 		return 0, 0, err
 	}
-	p.authorize(req)
+	azureAuthorize(req, p.token)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, 0, err
@@ -174,7 +180,7 @@ func (p azurePRCommentPublisher) send(ctx context.Context, method, endpoint stri
 	if err != nil {
 		return err
 	}
-	p.authorize(req)
+	azureAuthorize(req, p.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -195,17 +201,17 @@ func (p azurePRCommentPublisher) send(ctx context.Context, method, endpoint stri
 	return nil
 }
 
-// authorize sets the right scheme for the credential it was given.
+// azureAuthorize sets the right scheme for the credential it was given.
 //
 // Azure takes two kinds and they are not interchangeable: the pipeline's own SYSTEM_ACCESSTOKEN
 // is a JWT and goes in as a bearer, while a personal access token goes in as basic auth with an
 // empty username. Sniffing the JWT header keeps this right even when someone puts the pipeline
 // token in a differently named variable.
-func (p azurePRCommentPublisher) authorize(req *http.Request) {
-	if strings.HasPrefix(p.token, "eyJ") {
-		req.Header.Set("Authorization", "Bearer "+p.token)
+func azureAuthorize(req *http.Request, token string) {
+	if strings.HasPrefix(token, "eyJ") {
+		req.Header.Set("Authorization", "Bearer "+token)
 		return
 	}
 	req.Header.Set("Authorization", "Basic "+
-		base64.StdEncoding.EncodeToString([]byte(":"+p.token)))
+		base64.StdEncoding.EncodeToString([]byte(":"+token)))
 }

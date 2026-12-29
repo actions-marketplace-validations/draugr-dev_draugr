@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "dotnet-nuget",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./dotnet-nuget\"]",
+              "repositoryScopes": "[{\"url\":\"./dotnet-nuget\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./dotnet-nuget",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "dotnet-nuget",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "nuget",
+              "fixedRelease": "13.0.1",
               "fixedVersion": "13.0.1",
               "name": "Newtonsoft.Json",
               "purl": "pkg:nuget/Newtonsoft.Json@12.0.1",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./dotnet-nuget",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2024-21907"

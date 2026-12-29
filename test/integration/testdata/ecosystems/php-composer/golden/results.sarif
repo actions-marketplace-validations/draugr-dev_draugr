@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "php-composer",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./php-composer\"]",
+              "repositoryScopes": "[{\"url\":\"./php-composer\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./php-composer",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "php-composer",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "composer",
+              "fixedRelease": "7.4.3",
               "fixedVersion": "7.4.3",
               "name": "guzzlehttp/guzzle",
               "purl": "pkg:composer/guzzlehttp/guzzle@7.4.0",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./php-composer",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2022-29248"

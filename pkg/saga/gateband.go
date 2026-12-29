@@ -60,13 +60,13 @@ func ParseGate(value string) (GateKind, string, error) {
 	}
 	return GateNone, "", fmt.Errorf(
 		"%q is neither a priority band (%s) nor a severity (%s)",
-		value, strings.Join(Priorities, ", "), strings.Join(gateSeverityWords(), ", "))
+		value, strings.Join(Priorities, ", "), strings.Join(GateSeverityWords(), ", "))
 }
 
-// gateSeverityWords names the severities a gate takes, for a message. The bands the report prints,
+// GateSeverityWords names the severities a gate takes, for a message. The bands the report prints,
 // not every spelling accepted: the older SARIF levels still work, and telling somebody making a
 // fresh mistake about them teaches the wrong vocabulary.
-func gateSeverityWords() []string {
+func GateSeverityWords() []string {
 	out := make([]string, 0, len(GateThresholds))
 	for _, s := range GateThresholds {
 		out = append(out, string(s))
@@ -77,9 +77,8 @@ func gateSeverityWords() []string {
 // Resolved is the gate this block asks for, from whichever spelling it was written in.
 //
 // One accessor, because reading the older field is the whole point of keeping it and every caller
-// doing it themselves is a caller that will forget the new one. That has already happened once:
-// a reader of `failOnPriority` alone reported no gate at all for a descriptor that had written the
-// band in `failOn`.
+// doing it themselves is a caller that will forget the new one: a reader of `failOnPriority` alone
+// would report no gate at all for a descriptor that writes the band in `failOn`.
 //
 // Validation refuses both together, so precedence here only decides what a descriptor that never
 // reaches validation gets, and the current spelling wins.
@@ -103,4 +102,18 @@ func (g *GateConfig) Resolved() (GateKind, string) {
 		}
 	}
 	return GateNone, ""
+}
+
+// ResolvedNew is the gate on new findings this block asks for, GateNone where it sets none or
+// writes a word that is no threshold. Validation refuses the second, so it is reached only by a
+// descriptor that skipped validation.
+func (g *GateConfig) ResolvedNew() (GateKind, string) {
+	if g == nil {
+		return GateNone, ""
+	}
+	kind, value, err := ParseGate(g.FailOnNew)
+	if err != nil {
+		return GateNone, ""
+	}
+	return kind, value
 }

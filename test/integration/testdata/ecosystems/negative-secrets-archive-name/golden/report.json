@@ -1,0 +1,145 @@
+{
+  "actions": [
+    {
+      "clears": 3,
+      "component": "negative-secrets-archive-name",
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "config/aws.env",
+          "repository": "./negative-secrets-archive-name"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "notes.zip.txt",
+          "repository": "./negative-secrets-archive-name"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "release.brief.md",
+          "repository": "./negative-secrets-archive-name"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "config/aws.env:1",
+        "notes.zip.txt:1",
+        "release.brief.md:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "negative-secrets-archive-name": {}
+  },
+  "controls": [
+    {
+      "errors": 3,
+      "highest": "high",
+      "highestPriority": "P1",
+      "name": "secrets",
+      "notes": 0,
+      "threshold": "",
+      "total": 3,
+      "verdict": "fail",
+      "warnings": 0
+    }
+  ],
+  "dependencyFiles": [
+    {
+      "component": "negative-secrets-archive-name",
+      "control": "secrets",
+      "read": 0,
+      "scanners": [
+        "gitleaks"
+      ],
+      "unread": [
+        {
+          "path": "bundle.zip",
+          "reason": "archive extension, not read · add to ignore to accept it unread",
+          "repository": "./negative-secrets-archive-name"
+        }
+      ]
+    }
+  ],
+  "descriptor": {
+    "digest": "<cleared>",
+    "effective": "<cleared>",
+    "sources": [
+      {
+        "digest": "sha256:0ee47004926e33511ea8868d44bebffd9d5310c8affdd81beb704f05533359e7",
+        "path": "draugr.saga.yaml",
+        "root": true
+      }
+    ]
+  },
+  "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
+  "gate": {
+    "failOnPriority": "P1"
+  },
+  "priorities": {
+    "p1": 3,
+    "p2": 0,
+    "p3": 0,
+    "p4": 0
+  },
+  "project": "negative-secrets-archive-name",
+  "release": {
+    "version": "1.0"
+  },
+  "repositories": [
+    {
+      "revision": "<cleared>",
+      "url": "./negative-secrets-archive-name"
+    }
+  ],
+  "scanners": [
+    {
+      "name": "gitleaks",
+      "version": "<cleared>"
+    }
+  ],
+  "stats": {
+    "byControlMs": "<cleared>",
+    "cache": {
+      "enabled": false,
+      "hits": 0
+    },
+    "cacheHits": 0,
+    "concurrency": "<cleared>",
+    "deduped": 0,
+    "durationMs": "<cleared>",
+    "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
+    "scans": 1
+  },
+  "targets": [
+    {
+      "components": [
+        "negative-secrets-archive-name"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./negative-secrets-archive-name"
+    }
+  ],
+  "verdict": "fail"
+}

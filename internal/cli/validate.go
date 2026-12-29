@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/internal/controllers"
+	"github.com/draugr-dev/draugr/internal/english"
 	"github.com/draugr-dev/draugr/internal/sagafetch"
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/plugin"
@@ -30,9 +32,12 @@ func newValidateCommand() *cobra.Command {
 		Long: "Parse each Saga descriptor, resolve ${{ VAR }} references, and check it against\n" +
 			"the schema. Runs no scanners and needs no tools, so it suits a pre-commit hook or a\n" +
 			"CI lint step.\n\n" +
-			"Accepts paths and globs, and with no arguments discovers *.saga.yaml (and .yml)\n" +
-			"beneath the current directory. Reports every file, then exits non-zero if any\n" +
-			"one of them is invalid.",
+			"A descriptor is checked with its fragments merged in, and a fragment from another\n" +
+			"repository is fetched with git. A fragment file (*.saga-fragment.yaml) is checked\n" +
+			"on its own against the fragment schema, which does not require release:.\n\n" +
+			"Accepts paths and globs, and with no arguments discovers *.saga.yaml and\n" +
+			"*.saga-fragment.yaml (and their .yml forms) beneath the current directory. Reports\n" +
+			"every file, then exits non-zero if any one of them is invalid.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if resolved {
@@ -116,10 +121,10 @@ func runValidate(args []string, w io.Writer) error {
 	}
 
 	if failed > 0 {
-		return fmt.Errorf("%d of %d Saga file(s) invalid", failed, len(paths))
+		return fmt.Errorf("%d of %s invalid", failed, english.Count(len(paths), "Saga file"))
 	}
 	if len(paths) > 1 {
-		_, _ = fmt.Fprintf(w, "\n%d Saga file(s) valid\n", len(paths))
+		_, _ = fmt.Fprintf(w, "\n%s valid\n", english.Count(len(paths), "Saga file"))
 	}
 	return nil
 }
@@ -218,6 +223,9 @@ func loadAndWarn(path string) ([]string, error) {
 		return nil, err
 	}
 	if IsFragmentFile(filepath.Base(path)) {
+		// A fragment names no repository, so nothing says which tree its exclusion paths match. They
+		// are checked for a line, as every exclusion is, when a descriptor that includes the fragment
+		// is validated or scanned.
 		data, err := os.ReadFile(path) // #nosec G304 -- operator-provided path, by design
 		if err != nil {
 			return nil, nil
@@ -226,8 +234,8 @@ func loadAndWarn(path string) ([]string, error) {
 		if err != nil {
 			return nil, nil
 		}
-		return (&saga.Model{Config: saga.Config{Exclude: frag.Config.Exclude}}).
-			ExcludeWarnings(filepath.Dir(path)), nil
+		return append(frag.TextWarnings(),
+			(&saga.Model{Config: saga.Config{Exclude: frag.Config.Exclude}}).ExcludeWarnings(filepath.Dir(path))...), nil
 	}
 	fetcher := sagafetch.New(context.Background())
 	defer fetcher.Close()
@@ -235,7 +243,43 @@ func loadAndWarn(path string) ([]string, error) {
 	if err != nil {
 		return nil, nil
 	}
-	return res.Model.ExcludeWarnings(filepath.Dir(path)), nil
+	// Against the repositories as a scan from here would read them. A descriptor whose repositories
+	// are remote, or not checked out where validate runs, has no tree to check, and passes as before.
+	if err := checkExclusionLines(context.Background(), res.Model); err != nil {
+		return nil, err
+	}
+	warnings := append(res.Model.ExcludeWarnings(filepath.Dir(path)), res.Model.ClusterWarnings()...)
+	warnings = append(warnings, res.Model.AccountWarnings()...)
+	return append(warnings, descriptorWarnings(builtins.Registry(), res.Model)...), nil
+}
+
+// descriptorWarnings collects what a valid descriptor should write differently: a value YAML reads
+// as a number or a boolean in a field that takes text, and what each control says about a
+// deprecated setting and the key that replaces it, and options for a scanner nothing enables.
+func descriptorWarnings(reg *engine.Registry, model *saga.Model) []string {
+	if model == nil {
+		return nil
+	}
+	out := append([]string{}, model.TextWarnings()...)
+	infos := make([]plugin.ControllerInfo, 0, len(reg.Controllers()))
+	for _, c := range reg.Controllers() {
+		infos = append(infos, c.Info())
+		if w, ok := c.(plugin.Warner); ok {
+			out = append(out, w.Warnings(*model)...)
+		}
+	}
+	return append(out, controllers.UnenabledScannerWarnings(*model, infos, func(name string) bool {
+		_, ok := reg.Scanner(name)
+		return ok
+	})...)
+}
+
+// writeDescriptorWarnings writes them to w a line each, before a scan, where w is stderr so a
+// machine format on stdout stays one document.
+func writeDescriptorWarnings(w io.Writer, reg *engine.Registry, model *saga.Model) {
+	for _, warning := range descriptorWarnings(reg, model) {
+		_, _ = fmt.Fprintln(w, warning)
+	}
 }
 
 // explanations collects what each control has to say about a descriptor that has already

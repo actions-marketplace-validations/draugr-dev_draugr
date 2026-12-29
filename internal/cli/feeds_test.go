@@ -6,18 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/draugr-dev/draugr/internal/feeds"
-	"github.com/draugr-dev/draugr/pkg/exploit"
 	"github.com/draugr-dev/draugr/pkg/saga"
-	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
 // cacheHome points feeds.Dir() at a temporary home and returns the cache directory.
@@ -42,7 +40,7 @@ func seed(t *testing.T, dir string, n feeds.Name, body string, age time.Duration
 	}
 	m := map[feeds.Name]feeds.Record{}
 	manifest := filepath.Join(dir, ".draugr-feeds.json")
-	if data, err := os.ReadFile(manifest); err == nil { //nolint:gosec // under the test's temp dir
+	if data, err := os.ReadFile(manifest); err == nil { // #nosec G304 -- under the test's temp dir
 		_ = json.Unmarshal(data, &m)
 	}
 	m[n] = feeds.Record{
@@ -60,105 +58,7 @@ func seed(t *testing.T, dir string, n feeds.Name, body string, age time.Duration
 	}
 }
 
-// warnings captures the warnings emitted while fn runs.
-func warnings(t *testing.T, fn func()) string {
-	t.Helper()
-	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer slog.SetDefault(prev)
-	fn()
-	return buf.String()
-}
-
 const kevJSON = `{"vulnerabilities":[{"cveID":"CVE-2021-44228"}]}`
-
-func TestResolveFeedPathPassesThrough(t *testing.T) {
-	// Anything that is not a keyword is a path, used exactly as given. This is the air-gapped
-	// route and it must not acquire a dependency on the cache existing.
-	got, err := resolveFeed(context.Background(), feeds.KEV, "/etc/kev.json", "--kev", feeds.DefaultMaxAge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.path != "/etc/kev.json" {
-		t.Errorf("got %q, want the path unchanged", got.path)
-	}
-}
-
-func TestResolveFeedCache(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.KEV, kevJSON, time.Hour)
-
-	out := warnings(t, func() {
-		got, err := resolveFeed(context.Background(), feeds.KEV, feedCache, "--kev", feeds.DefaultMaxAge)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.path != feeds.Path(dir, feeds.KEV) {
-			t.Errorf("got %q, want the cached copy", got.path)
-		}
-	})
-	if out != "" {
-		t.Errorf("a fresh cache warned about nothing: %s", out)
-	}
-}
-
-func TestResolveFeedCacheEmpty(t *testing.T) {
-	cacheHome(t)
-	_, err := resolveFeed(context.Background(), feeds.KEV, feedCache, "--kev", feeds.DefaultMaxAge)
-	if err == nil {
-		t.Fatal("an empty cache resolved")
-	}
-	// The error has to say what to run. "cache is empty" alone leaves someone guessing at a
-	// command they have never seen.
-	if !strings.Contains(err.Error(), "draugr feeds update") {
-		t.Errorf("error does not name the fix: %v", err)
-	}
-}
-
-func TestResolveFeedCacheStaleWarnsAndProceeds(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.EPSS, "cve,epss,percentile\n", 72*time.Hour)
-
-	out := warnings(t, func() {
-		got, err := resolveFeed(context.Background(), feeds.EPSS, feedCache, "--epss", feeds.DefaultMaxAge)
-		if err != nil {
-			t.Fatalf("a stale feed should be used, not refused: %v", err)
-		}
-		if got.path != feeds.Path(dir, feeds.EPSS) {
-			t.Errorf("got %q, want the cached copy", got.path)
-		}
-	})
-	if !strings.Contains(out, "stale exploitability feed") {
-		t.Errorf("no staleness warning: %s", out)
-	}
-	if !strings.Contains(out, "3 days") {
-		t.Errorf("the warning does not say how stale: %s", out)
-	}
-}
-
-func TestResolveFeedOffline(t *testing.T) {
-	dir := cacheHome(t)
-	t.Setenv("DRAUGR_OFFLINE", "1")
-
-	// Nothing cached: it must say so rather than attempt a fetch it has been told will fail.
-	if _, err := resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge); err == nil {
-		t.Error("offline with an empty cache resolved")
-	} else if !strings.Contains(err.Error(), "DRAUGR_OFFLINE") {
-		t.Errorf("error does not mention why it did not fetch: %v", err)
-	}
-
-	// Cached but stale: offline uses it, because the alternative is no answer at all.
-	seed(t, dir, feeds.KEV, kevJSON, 100*time.Hour)
-	out := warnings(t, func() {
-		if _, err := resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge); err != nil {
-			t.Errorf("offline with a stale cache: %v", err)
-		}
-	})
-	if !strings.Contains(out, "stale") {
-		t.Errorf("used a four-day-old feed without saying so: %s", out)
-	}
-}
 
 func TestFeedNames(t *testing.T) {
 	if got, err := feedNames(nil); err != nil || len(got) != len(feeds.Names()) {
@@ -177,14 +77,14 @@ func TestFeedsStatus(t *testing.T) {
 	now := time.Now()
 
 	var buf bytes.Buffer
-	feedsStatus(&buf, dir, now)
+	feedsStatus(&buf, dir, now, defaultFeedLimit())
 	if !strings.Contains(buf.String(), "Nothing cached") {
 		t.Errorf("an empty cache should say so plainly:\n%s", buf.String())
 	}
 
 	seed(t, dir, feeds.KEV, kevJSON, 2*time.Hour)
 	buf.Reset()
-	feedsStatus(&buf, dir, now)
+	feedsStatus(&buf, dir, now, defaultFeedLimit())
 	got := buf.String()
 	if !strings.Contains(got, "2 hours") || !strings.Contains(got, "sha256:") {
 		t.Errorf("missing age or digest:\n%s", got)
@@ -198,7 +98,7 @@ func TestFeedsStatus(t *testing.T) {
 
 	seed(t, dir, feeds.EPSS, "cve,epss\n", 50*time.Hour)
 	buf.Reset()
-	feedsStatus(&buf, dir, now)
+	feedsStatus(&buf, dir, now, defaultFeedLimit())
 	if got := buf.String(); !strings.Contains(got, "(stale)") {
 		t.Errorf("a two-day-old feed is stale:\n%s", got)
 	}
@@ -207,54 +107,13 @@ func TestFeedsStatus(t *testing.T) {
 	// of promising the report will merely be marked stale.
 	seed(t, dir, feeds.GoVulnDB, "", 50*time.Hour)
 	buf.Reset()
-	feedsStatus(&buf, dir, now)
+	feedsStatus(&buf, dir, now, defaultFeedLimit())
 	got = buf.String()
-	if !strings.Contains(got, "govulndb older than") || !strings.Contains(got, "A scan does not read it") {
+	if !strings.Contains(got, "govulndb older than") || !strings.Contains(got, "A scan fetches it again before it runs") {
 		t.Errorf("a stale Go database should be named as unread:\n%s", got)
 	}
 	if strings.Contains(got, "govulndb older than 1 day. A scan uses it") || strings.Contains(got, "and govulndb older") {
 		t.Errorf("the Go database was given the exploitability feeds' consequence:\n%s", got)
-	}
-}
-
-func TestLoadExploitSourceFromCache(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.KEV, kevJSON, time.Hour)
-	seed(t, dir, feeds.EPSS, "cve,epss,percentile\nCVE-2021-44228,0.97,0.99\n", time.Hour)
-
-	src, _, err := loadExploitSource(context.Background(), exploitability{
-		kev: feedCache, epss: feedCache, threshold: 0.5, maxAge: feeds.DefaultMaxAge,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if src == nil || src.Empty() {
-		t.Fatal("no enrichment loaded from a populated cache")
-	}
-	// The whole point, end to end: a CVE on KEV comes out critical whatever it went in as.
-	if got := src.Enrich(sarif.SeverityLow, "CVE-2021-44228"); got != sarif.SeverityCritical {
-		t.Errorf("KEV escalation did not happen: got %q", got)
-	}
-}
-
-func TestLoadExploitSourceDisabled(t *testing.T) {
-	src, _, err := loadExploitSource(context.Background(), exploitability{})
-	if err != nil || src != nil {
-		t.Errorf("no flags should mean no enrichment: %v %v", src, err)
-	}
-}
-
-func TestLoadExploitSourceBadFile(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "nope.json")
-	if _, _, err := loadExploitSource(context.Background(), exploitability{kev: missing, maxAge: feeds.DefaultMaxAge}); err == nil {
-		t.Error("a missing --kev file was accepted")
-	}
-	bad := filepath.Join(t.TempDir(), "bad.json")
-	if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := loadExploitSource(context.Background(), exploitability{kev: bad, maxAge: feeds.DefaultMaxAge}); err == nil {
-		t.Error("an unparseable --kev file was accepted")
 	}
 }
 
@@ -284,7 +143,7 @@ func TestUpdateFeeds(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	if err := updateFeeds(cmd, dir, feeds.Names(), false); err != nil {
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit()); err != nil {
 		t.Fatal(err)
 	}
 	if *calls != len(feeds.Names()) {
@@ -298,7 +157,7 @@ func TestUpdateFeeds(t *testing.T) {
 	// command twice is the behavior that makes people stop running it.
 	buf.Reset()
 	before := *calls
-	if err := updateFeeds(cmd, dir, feeds.Names(), false); err != nil {
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit()); err != nil {
 		t.Fatal(err)
 	}
 	if *calls != before {
@@ -309,7 +168,7 @@ func TestUpdateFeeds(t *testing.T) {
 	}
 
 	// --force overrides that.
-	if err := updateFeeds(cmd, dir, feeds.Names(), true); err != nil {
+	if err := updateFeeds(cmd, dir, feeds.Names(), true, defaultFeedLimit()); err != nil {
 		t.Fatal(err)
 	}
 	if *calls != before+len(feeds.Names()) {
@@ -323,7 +182,7 @@ func TestUpdateFeedsStopsAtTheFirstFailure(t *testing.T) {
 
 	cmd := newFeedsCommand()
 	cmd.SetOut(io.Discard)
-	err := updateFeeds(cmd, dir, feeds.Names(), false)
+	err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit())
 	if err == nil {
 		t.Fatal("a failed fetch was reported as success")
 	}
@@ -334,64 +193,6 @@ func TestUpdateFeedsStopsAtTheFirstFailure(t *testing.T) {
 	// is worse than a clean stop.
 	if *calls != 1 {
 		t.Errorf("kept going after a failure: %d calls", *calls)
-	}
-}
-
-func TestResolveFeedAutoFetches(t *testing.T) {
-	cacheHome(t)
-	calls := stubFetch(t, kevJSON, nil)
-
-	if _, err := resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge); err != nil {
-		t.Fatal(err)
-	}
-	if *calls != 1 {
-		t.Errorf("auto with an empty cache should fetch: %d calls", *calls)
-	}
-
-	// Now it is fresh, so a second resolve must not reach out again.
-	if _, err := resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge); err != nil {
-		t.Fatal(err)
-	}
-	if *calls != 1 {
-		t.Errorf("auto refetched a fresh cache: %d calls", *calls)
-	}
-}
-
-func TestResolveFeedAutoFallsBackToAStaleCache(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.KEV, kevJSON, 96*time.Hour)
-	stubFetch(t, "", errors.New("connection refused"))
-
-	var got resolvedFeed
-	out := warnings(t, func() {
-		var err error
-		got, err = resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge)
-		if err != nil {
-			t.Errorf("a feed outage should not fail a run with a usable copy on disk: %v", err)
-		}
-	})
-	if got.path != feeds.Path(dir, feeds.KEV) {
-		t.Errorf("got %q, want the cached copy", got.path)
-	}
-	// Both facts: the refresh failed, and what it fell back to is old.
-	if !strings.Contains(out, "could not refresh") {
-		t.Errorf("the outage was not reported:\n%s", out)
-	}
-	if !strings.Contains(out, "stale exploitability feed") {
-		t.Errorf("the age of the fallback was not reported:\n%s", out)
-	}
-}
-
-func TestResolveFeedAutoFailsWithNothingToFallBackOn(t *testing.T) {
-	cacheHome(t)
-	stubFetch(t, "", errors.New("connection refused"))
-
-	_, err := resolveFeed(context.Background(), feeds.KEV, feedAuto, "--kev", feeds.DefaultMaxAge)
-	if err == nil {
-		t.Fatal("asked for enrichment, got none, and it passed")
-	}
-	if !strings.Contains(err.Error(), "draugr feeds update") {
-		t.Errorf("error does not say how to recover: %v", err)
 	}
 }
 
@@ -409,18 +210,18 @@ func TestExploitSettingsDescriptorOnly(t *testing.T) {
 	got := exploitSettings(scanOptions{epssThreshold: 0.5, setFlags: map[string]bool{}},
 		&saga.ExploitabilityConfig{KEV: "cache", EPSS: "auto", EPSSThreshold: &th, MaxAge: "168h"})
 
-	if got.kev != "cache" || got.epss != "auto" {
+	if got.KEV != "cache" || got.EPSS != "auto" {
 		t.Errorf("descriptor sources ignored: %+v", got)
 	}
-	if got.threshold != 0.1 {
-		t.Errorf("threshold = %v, want the descriptor's 0.1, the flag's default must not win", got.threshold)
+	if got.Threshold != 0.1 {
+		t.Errorf("threshold = %v, want the descriptor's 0.1, the flag's default must not win", got.Threshold)
 	}
-	if got.maxAge != 168*time.Hour {
-		t.Errorf("maxAge = %v, want 168h", got.maxAge)
+	if got.MaxAge != 168*time.Hour {
+		t.Errorf("maxAge = %v, want 168h", got.MaxAge)
 	}
 	// The error a reader gets should name the thing they would edit.
-	if got.kevFrom != "config.exploitability.kev" {
-		t.Errorf("kevFrom = %q", got.kevFrom)
+	if got.KEVFrom != "config.exploitability.kev" {
+		t.Errorf("kevFrom = %q", got.KEVFrom)
 	}
 }
 
@@ -433,14 +234,14 @@ func TestExploitSettingsFlagsOverride(t *testing.T) {
 	}
 	got := exploitSettings(opts, cfg)
 
-	if got.kev != "/tmp/kev.json" || got.kevFrom != "--kev" {
+	if got.KEV != "/tmp/kev.json" || got.KEVFrom != "--kev" {
 		t.Errorf("--kev did not win: %+v", got)
 	}
-	if got.threshold != 0.9 {
-		t.Errorf("threshold = %v, want the flag's 0.9", got.threshold)
+	if got.Threshold != 0.9 {
+		t.Errorf("threshold = %v, want the flag's 0.9", got.Threshold)
 	}
 	// --epss was not typed, so the descriptor still supplies it.
-	if got.epss != "cache" || got.epssFrom != "config.exploitability.epss" {
+	if got.EPSS != "cache" || got.EPSSFrom != "config.exploitability.epss" {
 		t.Errorf("an untyped flag should not clear the descriptor: %+v", got)
 	}
 }
@@ -453,8 +254,8 @@ func TestExploitSettingsThresholdTypedAtItsDefault(t *testing.T) {
 	got := exploitSettings(
 		scanOptions{epssThreshold: 0.5, setFlags: map[string]bool{"epss-threshold": true}},
 		&saga.ExploitabilityConfig{EPSS: "cache", EPSSThreshold: &th})
-	if got.threshold != 0.5 {
-		t.Errorf("threshold = %v, want 0.5, an explicit flag at its default value still wins", got.threshold)
+	if got.Threshold != 0.5 {
+		t.Errorf("threshold = %v, want 0.5, an explicit flag at its default value still wins", got.Threshold)
 	}
 }
 
@@ -462,94 +263,18 @@ func TestExploitSettingsNoFlagProvenance(t *testing.T) {
 	// A programmatic caller has no flag information, so a nil setFlags cannot mean "the caller set
 	// nothing". Its values have to be honored rather than silently dropped.
 	got := exploitSettings(scanOptions{kevFile: "/tmp/kev.json", epssThreshold: 0.3}, nil)
-	if got.kev != "/tmp/kev.json" || got.threshold != 0.3 {
+	if got.KEV != "/tmp/kev.json" || got.Threshold != 0.3 {
 		t.Errorf("programmatic options were dropped: %+v", got)
 	}
-	if got.maxAge != feeds.DefaultMaxAge {
-		t.Errorf("maxAge = %v, want the default", got.maxAge)
+	if got.MaxAge != feeds.DefaultMaxAge {
+		t.Errorf("maxAge = %v, want the default", got.MaxAge)
 	}
 }
 
 func TestExploitSettingsOffByDefault(t *testing.T) {
 	got := exploitSettings(scanOptions{epssThreshold: 0.5, setFlags: map[string]bool{}}, nil)
-	if got.kev != "" || got.epss != "" {
+	if got.KEV != "" || got.EPSS != "" {
 		t.Errorf("enrichment should be off with neither a flag nor a descriptor: %+v", got)
-	}
-}
-
-func TestResolveFeedHonorsConfiguredMaxAge(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.KEV, kevJSON, 72*time.Hour)
-
-	// Three days old, and a descriptor that says a week is fine: not stale, nothing said.
-	out := warnings(t, func() {
-		if _, err := resolveFeed(context.Background(), feeds.KEV, feedCache, "--kev", 168*time.Hour); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if out != "" {
-		t.Errorf("warned despite a maxAge that covers it: %s", out)
-	}
-}
-
-func TestLoadExploitSourceReportsProvenance(t *testing.T) {
-	dir := cacheHome(t)
-	seed(t, dir, feeds.KEV, kevJSON, time.Hour)
-	seed(t, dir, feeds.EPSS, "cve,epss,percentile\nCVE-2021-44228,0.97,0.99\n", 96*time.Hour)
-
-	src, prov, err := loadExploitSource(context.Background(), exploitability{
-		kev: feedCache, epss: feedCache, threshold: 0.5, maxAge: feeds.DefaultMaxAge,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(prov) != 2 {
-		t.Fatalf("got %d feeds of provenance, want 2: %+v", len(prov), prov)
-	}
-	for _, p := range prov {
-		if p.FetchedAt.IsZero() || p.SHA256 == "" || p.URL == "" {
-			t.Errorf("%s: incomplete provenance %+v", p.Name, p)
-		}
-	}
-	// Four days old against a 24-hour bar. The report has to carry that, not just the log of
-	// the run that produced it.
-	if prov[0].Stale {
-		t.Error("the one-hour-old feed was marked stale")
-	}
-	if !prov[1].Stale {
-		t.Error("the four-day-old feed was not marked stale in the provenance")
-	}
-	// The evidence carries it too, so a reader of results.sarif learns what the console said.
-	for _, c := range src.Consulted() {
-		if want := c.Signal == exploit.SignalEPSS; c.Stale != want {
-			t.Errorf("consulted %s stale = %v, want %v", c.Signal, c.Stale, want)
-		}
-	}
-
-	// And the date reaches the escalation, which is what makes the claim checkable.
-	_, esc := src.Explain(sarif.SeverityLow, "CVE-2021-44228")
-	if esc == nil || esc.AsOf == "" {
-		t.Errorf("escalation cannot cite a date: %+v", esc)
-	}
-}
-
-func TestLoadExploitSourceProvenanceForAFilePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "kev.json")
-	if err := os.WriteFile(path, []byte(kevJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, prov, err := loadExploitSource(context.Background(),
-		exploitability{kev: path, kevFrom: "--kev", maxAge: feeds.DefaultMaxAge})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(prov) != 1 {
-		t.Fatalf("provenance = %+v", prov)
-	}
-	// A file has no fetch to describe. Reporting a zero time is the honest answer; inventing
-	// one would put a date on the report that nothing supports.
-	if !prov[0].FetchedAt.IsZero() || prov[0].URL != "" || prov[0].Stale {
-		t.Errorf("a supplied file claimed a provenance it does not have: %+v", prov[0])
 	}
 }
 
@@ -571,7 +296,7 @@ func TestUpdateFeedsKeepsTheCachedCopyWhenAFetchFails(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	if err := updateFeeds(cmd, dir, feeds.Names(), false); err != nil {
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit()); err != nil {
 		t.Fatalf("a cached copy should survive a failed fetch: %v", err)
 	}
 	got := buf.String()
@@ -600,7 +325,7 @@ func TestUpdateFeedsStillFailsWithAnEmptyCache(t *testing.T) {
 
 	cmd := newFeedsCommand()
 	cmd.SetOut(io.Discard)
-	if err := updateFeeds(cmd, dir, feeds.Names(), false); err == nil {
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit()); err == nil {
 		t.Fatal("a failed fetch with no cache was reported as success")
 	}
 }
@@ -636,9 +361,292 @@ func TestExploitSettingsThresholdNamesWhatSetIt(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := exploitSettings(tc.opts, tc.cfg); got.thresholdFrom != tc.want {
-				t.Errorf("thresholdFrom = %q, want %q", got.thresholdFrom, tc.want)
+			if got := exploitSettings(tc.opts, tc.cfg); got.ThresholdFrom != tc.want {
+				t.Errorf("thresholdFrom = %q, want %q", got.ThresholdFrom, tc.want)
 			}
 		})
+	}
+}
+
+// sagaWithMaxAge is a descriptor whose config.exploitability.maxAge is the given duration.
+func sagaWithMaxAge(maxAge string) string {
+	return `
+project: app
+release:
+  version: "1.0"
+config:
+  exploitability:
+    epss: auto
+    maxAge: ` + maxAge + `
+components:
+  - name: c
+    images:
+      - image: repo/x:1
+`
+}
+
+// The status and the update read the limit a scan of the same descriptor reads. A week-long
+// maxAge makes a two-day-old copy current for `auto`, so the status must not mark it stale and
+// the update must not refetch it.
+func TestFeedsHonorTheDescriptorsMaxAge(t *testing.T) {
+	dir := cacheHome(t)
+	for _, n := range feeds.Names() {
+		seed(t, dir, n, kevJSON, 50*time.Hour)
+	}
+	path := writeSaga(t, sagaWithMaxAge("168h"))
+
+	limit, err := resolveFeedLimit(path, "feeds status --saga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limit.maxAge != 168*time.Hour {
+		t.Fatalf("maxAge = %v, want the descriptor's 168h", limit.maxAge)
+	}
+
+	var buf bytes.Buffer
+	feedsStatus(&buf, dir, time.Now(), limit)
+	got := buf.String()
+	if strings.Contains(got, "stale)") || strings.Contains(got, "older than") {
+		t.Errorf("a two-day-old copy is current under a 168h maxAge:\n%s", got)
+	}
+	if want := "Stale after 168h · config.exploitability.maxAge in " + path; !strings.Contains(got, want) {
+		t.Errorf("the status should name the limit and the file it came from, want %q:\n%s", want, got)
+	}
+
+	calls := stubFetch(t, kevJSON, nil)
+	cmd := newFeedsCommand()
+	buf.Reset()
+	cmd.SetOut(&buf)
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, limit); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 {
+		t.Errorf("refetched %d feeds the descriptor's maxAge calls current", *calls)
+	}
+	if !strings.Contains(buf.String(), "current (2 days old)") || !strings.Contains(buf.String(), "Stale after 168h") {
+		t.Errorf("the update should say each copy is current and under which limit:\n%s", buf.String())
+	}
+
+	// The same cache is stale under the default limit, and is fetched.
+	if err := updateFeeds(cmd, dir, feeds.Names(), false, defaultFeedLimit()); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != len(feeds.Names()) {
+		t.Errorf("fetched %d feeds under the default limit, want %d", *calls, len(feeds.Names()))
+	}
+}
+
+// A shorter maxAge marks a copy stale that the default would call current, and the stale lines
+// state that limit rather than the default's day.
+func TestFeedsStatusShorterMaxAge(t *testing.T) {
+	dir := cacheHome(t)
+	seed(t, dir, feeds.EPSS, "cve,epss\n", 3*time.Hour)
+	seed(t, dir, feeds.GoVulnDB, "", 3*time.Hour)
+	limit, err := resolveFeedLimit(writeSaga(t, sagaWithMaxAge("2h")), "feeds status --saga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	feedsStatus(&buf, dir, time.Now(), limit)
+	got := buf.String()
+	for _, want := range []string{"3 hours (stale)", "epss older than 2 hours", "govulndb older than 2 hours"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// Zero is how a pinned runner says a copy never goes stale, and the line says that rather than
+// "stale after 0s".
+func TestFeedsMaxAgeZeroIsNeverStale(t *testing.T) {
+	dir := cacheHome(t)
+	seed(t, dir, feeds.KEV, kevJSON, 90*24*time.Hour)
+	path := writeSaga(t, sagaWithMaxAge("0s"))
+	limit, err := resolveFeedLimit(path, "feeds status --saga")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	feedsStatus(&buf, dir, time.Now(), limit)
+	got := buf.String()
+	if strings.Contains(got, "(stale)") {
+		t.Errorf("a 0s maxAge is never stale:\n%s", got)
+	}
+	if want := "Never stale · config.exploitability.maxAge in " + path; !strings.Contains(got, want) {
+		t.Errorf("want %q:\n%s", want, got)
+	}
+}
+
+func TestResolveFeedLimit(t *testing.T) {
+	// The cache is the machine's, so a descriptor in the working directory is not read: one that
+	// is broken, ambiguous, or needs variables and git access must not change what a cache command
+	// does there.
+	for name, files := range map[string][]string{
+		"one descriptor here":      {"draugr.saga.yaml"},
+		"two descriptors here":     {"a.saga.yaml", "b.saga.yaml"},
+		"a broken descriptor here": {"broken.saga.yaml"},
+	} {
+		t.Run("without --saga, "+name+" is not read", func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range files {
+				body := sagaWithMaxAge("72h")
+				if strings.HasPrefix(f, "broken") {
+					body = "release: [\n"
+				}
+				writeSagaAt(t, dir, f, body)
+			}
+			t.Chdir(dir)
+			limit, err := resolveFeedLimit("", "feeds status --saga")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(limit, defaultFeedLimit()) || limit.maxAge != feeds.DefaultMaxAge {
+				t.Errorf("limit = %+v, want the default", limit)
+			}
+			if want := "Stale after 24h · default · --saga applies a descriptor's config.exploitability.maxAge"; limit.line() != want {
+				t.Errorf("line = %q, want %q", limit.line(), want)
+			}
+		})
+	}
+	t.Run("a descriptor without maxAge is the default, and says so", func(t *testing.T) {
+		path := writeSaga(t, sagaWithImage)
+		limit, err := resolveFeedLimit(path, "feeds status --saga")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit.maxAge != feeds.DefaultMaxAge {
+			t.Errorf("limit = %+v, want the default", limit)
+		}
+		if want := "Stale after 24h · default · " + path + " sets no config.exploitability.maxAge"; limit.line() != want {
+			t.Errorf("line = %q, want %q", limit.line(), want)
+		}
+	})
+	t.Run("--saga naming a directory with no descriptor is refused", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := resolveFeedLimit(dir, "feeds status --saga")
+		if err == nil || !strings.Contains(err.Error(), "--saga: no *.saga.yaml in "+dir) {
+			t.Errorf("err = %v, want a refusal naming the directory", err)
+		}
+	})
+	t.Run("an invalid descriptor is refused", func(t *testing.T) {
+		if _, err := resolveFeedLimit(writeSaga(t, sagaWithMaxAge("a week")), "feeds status --saga"); err == nil {
+			t.Error("an unparseable maxAge was accepted")
+		}
+	})
+	t.Run("a missing --saga file is refused", func(t *testing.T) {
+		if _, err := resolveFeedLimit(filepath.Join(t.TempDir(), "nope.saga.yaml"), "feeds status --saga"); err == nil {
+			t.Error("a missing descriptor was accepted")
+		}
+	})
+}
+
+// The commands themselves, so the flag is proven to reach the limit rather than only the
+// function the flag is meant to call.
+func TestFeedsCommandsReadSaga(t *testing.T) {
+	dir := cacheHome(t)
+	for _, n := range feeds.Names() {
+		seed(t, dir, n, kevJSON, 50*time.Hour)
+	}
+	path := writeSaga(t, sagaWithMaxAge("168h"))
+	calls := stubFetch(t, kevJSON, nil)
+
+	for _, args := range [][]string{{"status", "--saga", path}, {"update", "--saga", path}} {
+		cmd := newFeedsCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !strings.Contains(buf.String(), "Stale after 168h") {
+			t.Errorf("%v did not apply the descriptor's limit:\n%s", args, buf.String())
+		}
+	}
+	if *calls != 0 {
+		t.Errorf("update refetched %d current feeds", *calls)
+	}
+
+	for _, sub := range []string{"status", "update"} {
+		cmd := newFeedsCommand()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{sub, "--saga", t.TempDir()})
+		if err := cmd.Execute(); err == nil {
+			t.Errorf("feeds %s accepted a --saga with no descriptor", sub)
+		}
+	}
+}
+
+// The help says which feeds a scan fetches on its own, since a reader deciding whether a scan
+// touches the network reads it there: kev and epss when set to auto, and govulndb when a copy
+// somebody fetched is refused. A help that says a scan never fetches is wrong for both.
+func TestFeedsHelpSaysWhenAScanFetches(t *testing.T) {
+	long := newFeedsCommand().Long
+	for _, want := range []string{"kev, epss  when", "says auto", "govulndb   online", "fails its checks"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("draugr feeds --help does not say %q:\n%s", want, long)
+		}
+	}
+	if strings.Contains(long, "never fetches") || strings.Contains(long, "without the network") {
+		t.Errorf("draugr feeds --help says a scan does not fetch:\n%s", long)
+	}
+}
+
+// A descriptor naming OSV.dev advisories puts their feeds on the status, missing until fetched, and
+// an update with no feed named fetches them beside the others. Without a descriptor an advisory feed
+// is listed only once something cached it.
+func TestFeedsCommandsCarryTheAdvisoriesADescriptorNames(t *testing.T) {
+	dir := cacheHome(t)
+	for _, n := range feeds.Names() {
+		seed(t, dir, n, kevJSON, time.Hour)
+	}
+	path := writeSaga(t, `
+project: app
+release:
+  version: "1.0"
+config:
+  exploitability:
+    kev: cache
+    advisories: [crates.io]
+components:
+  - name: c
+    images:
+      - image: repo/x:1
+`)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := newFeedsCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return buf.String()
+	}
+
+	if got := run("status"); strings.Contains(got, "osv-") {
+		t.Errorf("an advisory feed nothing asked for was listed:\n%s", got)
+	}
+	got := run("status", "--saga", path)
+	if !strings.Contains(got, "osv-crates.io is not cached. Run `draugr feeds update osv-crates.io`") ||
+		!strings.Contains(got, "OSV.dev advisories for crates.io · https://storage.googleapis.com/osv-vulnerabilities/crates.io/all.zip") {
+		t.Errorf("the descriptor's advisories are missing from the status:\n%s", got)
+	}
+
+	calls := stubFetch(t, `[{"id":"RUSTSEC-2016-0001","aliases":["CVE-2016-10931"]}]`, nil)
+	if got := run("update", "--saga", path); !strings.Contains(got, "osv-crates.io fetching") || *calls != 1 {
+		t.Errorf("update fetched %d feeds, want only osv-crates.io:\n%s", *calls, got)
+	}
+	if got := run("status"); !strings.Contains(got, "osv-crates.io") || strings.Contains(got, "not cached") {
+		t.Errorf("a cached advisory feed is listed without a descriptor:\n%s", got)
+	}
+	if _, err := feedNames([]string{"osv-npm"}); err != nil {
+		t.Errorf("an advisory feed named on the command line: %v", err)
+	}
+	if _, err := feedNames([]string{"osv-maven"}); err == nil || !strings.Contains(err.Error(), "osv-npm") {
+		t.Errorf("err = %v, want the known feeds, advisory ones included", err)
 	}
 }

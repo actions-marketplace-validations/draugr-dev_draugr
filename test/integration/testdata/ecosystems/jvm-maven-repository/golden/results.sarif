@@ -15,6 +15,25 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "jvm-maven-repository",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./jvm-maven-repository\"]",
+              "repositoryScopes": "[{\"url\":\"./jvm-maven-repository\"}]",
+              "settings": "{\"sca\":{\"trivyFs\":\"3fb3871f02e3d8cc\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./jvm-maven-repository",
               "revision": "<cleared>"
@@ -43,8 +62,10 @@
           "properties": {
             "component": "jvm-maven-repository",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pom",
+              "fixedRelease": "2.15.0",
               "fixedVersion": "2.15.0",
               "name": "org.apache.logging.log4j:log4j-core",
               "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
@@ -52,6 +73,7 @@
             },
             "priority": "P1",
             "repository": "./jvm-maven-repository",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44228"

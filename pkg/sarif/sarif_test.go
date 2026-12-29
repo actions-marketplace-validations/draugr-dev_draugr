@@ -257,13 +257,13 @@ func TestFromSARIFKeepsSuppressedAndMarksThem(t *testing.T) {
 }
 
 func TestDraugrsOwnSuppressionsSurviveARoundTrip(t *testing.T) {
-	// Draugr writes who accepted a finding and when. Reading its own report back and losing that
-	// is how "who decided this was acceptable" stops being answerable.
+	// Draugr writes where a decision is recorded and until when. Reading its own report back and
+	// losing that is how "who decided this was acceptable" stops being answerable.
 	rep := Report{Tool: "trivy", Results: []Result{{
 		RuleID: "CVE-2024-11111", Level: LevelError, Message: "vulnerable",
 		Suppression: &Suppression{
-			Kind: "external", Justification: "not reachable",
-			AcceptedBy: "wilson@draugr.dev", Expires: "2027-01-01", Origin: OriginSaga,
+			Kind: "external", Justification: "not reachable", Expires: "2027-01-01", Origin: OriginSaga,
+			Source: "draugr.saga.yaml", Line: 12,
 		},
 	}}}
 	data, err := rep.MarshalSARIF()
@@ -281,8 +281,8 @@ func TestDraugrsOwnSuppressionsSurviveARoundTrip(t *testing.T) {
 	if sup == nil {
 		t.Fatal("the decision did not survive being written and read")
 	}
-	if sup.AcceptedBy != "wilson@draugr.dev" || sup.Expires != "2027-01-01" {
-		t.Errorf("suppression = %+v, want who and until when", sup)
+	if sup.Source != "draugr.saga.yaml" || sup.Line != 12 || sup.Expires != "2027-01-01" {
+		t.Errorf("suppression = %+v, want where and until when", sup)
 	}
 	if sup.Origin != OriginSaga || back.Results[0].SilencedInSource() {
 		t.Errorf("origin = %q, want a recorded decision rather than a comment", sup.Origin)
@@ -312,30 +312,6 @@ func TestAnImportedClaimReadsBackAsImported(t *testing.T) {
 	}
 	if back.Results[0].Suppression.Author == "" {
 		t.Error("the author of the claim was lost")
-	}
-}
-
-func TestAnOlderReportsSuppressionIsReadAsADecision(t *testing.T) {
-	// Origin arrived after suppressions did. A report written before it, carrying an acceptedBy, is
-	// a descriptor rule, reading it as an in-source comment would demote somebody's recorded
-	// decision to a pragma.
-	data := []byte(`{
-		"version": "2.1.0",
-		"runs": [{"tool": {"driver": {"name": "trivy"}}, "results": [
-			{"ruleId": "CVE-2024-11111", "level": "error", "message": {"text": "old"},
-			 "suppressions": [{"kind": "external", "justification": "accepted",
-			   "properties": {"acceptedBy": "someone@acme.example"}}]}
-		]}]
-	}`)
-	got, err := FromSARIF(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Results[0].SilencedInSource() {
-		t.Error("a recorded decision was read back as a comment in the code")
-	}
-	if got.Results[0].Suppression.Origin != OriginSaga {
-		t.Errorf("origin = %q, want %q", got.Results[0].Suppression.Origin, OriginSaga)
 	}
 }
 
@@ -1007,6 +983,51 @@ func TestEscalationSurvivesTheFile(t *testing.T) {
 	}
 }
 
+// A listing that raised nothing is the only record the finding is on KEV, and the fix list read
+// back from the file ranks by it.
+func TestAListingSurvivesTheFile(t *testing.T) {
+	rep := Report{Results: []Result{{
+		RuleID: "CVE-2026-111497", Level: LevelError, Message: "brotli",
+		Exploited: &Match{Signal: "kev", Detail: "on KEV", AsOf: "2026-10-30"},
+	}}}
+	encoded, err := rep.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := FromSARIF(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := back.Results[0]
+	if got.Exploited == nil || *got.Exploited != *rep.Results[0].Exploited {
+		t.Errorf("exploited = %+v, want the listing as written", got.Exploited)
+	}
+	if got.Escalation != nil {
+		t.Errorf("escalation = %+v, want none; the listing moved nothing", got.Escalation)
+	}
+}
+
+// A CVE looked up for a finding that named none survives the file with where it came from, and
+// alone: nothing else on the finding writes the property bag.
+func TestALookedUpCVESurvivesTheFile(t *testing.T) {
+	lookup := &CVELookup{CVEs: []string{"CVE-2020-36567"}, ID: "GO-2020-0001", Record: "GO-2020-0001",
+		Dataset: "govulndb", AsOf: "2026-11-16"}
+	rep := Report{Results: []Result{{RuleID: "GO-2020-0001", Level: LevelWarning, Message: "gin", CVELookup: lookup}}}
+	encoded, err := rep.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := FromSARIF(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := back.Results[0].CVELookup
+	if got == nil || got.Record != lookup.Record || got.ID != lookup.ID || got.Dataset != lookup.Dataset ||
+		got.AsOf != lookup.AsOf || len(got.CVEs) != 1 || got.CVEs[0] != lookup.CVEs[0] {
+		t.Errorf("lookup = %+v, want %+v", got, lookup)
+	}
+}
+
 func TestWhatElseMatchedSurvivesTheFile(t *testing.T) {
 	// The record of a dataset that applied and did not win is only worth writing if it reaches
 	// whatever reads the file. It travels inside the escalation rather than beside it, so this is
@@ -1293,6 +1314,46 @@ func TestMarshalSARIFAutomationDetails(t *testing.T) {
 	}
 }
 
+// A log's automation id is read back, from the whole document and from the file alike, so a file
+// made from the report can name the same analysis. A log with none reads as none.
+func TestFromSARIFReadsTheAutomationID(t *testing.T) {
+	r := Report{Tool: "trivy", Results: []Result{{RuleID: "CVE-1", Level: LevelError}}}
+	for _, id := range []string{"acme-azure/", "acme-azure/components:web/controls:sca/", ""} {
+		data, err := r.MarshalSARIFWith(MarshalOptions{AutomationID: id})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		whole, err := FromSARIF(data)
+		if err != nil {
+			t.Fatalf("%q: %v", id, err)
+		}
+		file, err := FromSARIFFile(writeSARIF(t, string(data)))
+		if err != nil {
+			t.Fatalf("%q: %v", id, err)
+		}
+		if whole.AutomationID != id || file.AutomationID != id {
+			t.Errorf("read %q whole and %q from the file, want %q", whole.AutomationID, file.AutomationID, id)
+		}
+	}
+}
+
+// A report's own automation id is what it was read with, and writing it names no analysis: only
+// the writer's options do, so a report read from another tool's log cannot file a Draugr run under
+// that tool's category.
+func TestMarshalSARIFWritesNoAutomationIDItWasNotGiven(t *testing.T) {
+	r := Report{Tool: "trivy", AutomationID: "imported/", Results: []Result{{RuleID: "CVE-1", Level: LevelError}}}
+	data, err := r.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "automationDetails") {
+		t.Errorf("wrote the category it was read with:\n%s", data)
+	}
+	if data, _ := json.Marshal(r); strings.Contains(string(data), "imported/") {
+		t.Errorf("Draugr's JSON carries the log's category: %s", data)
+	}
+}
+
 // The run says which Draugr produced it, in SARIF's own field for it.
 func TestMarshalSARIFToolVersion(t *testing.T) {
 	r := Report{Tool: "trivy", Results: []Result{{RuleID: "CVE-1", Level: LevelError}}}
@@ -1323,6 +1384,18 @@ func TestMarshalSARIFToolVersion(t *testing.T) {
 	if got := read(MarshalOptions{}); got != "" {
 		t.Errorf("driver version = %q, want nothing", got)
 	}
+	// Read back, so a comparison can tell which release wrote its base.
+	data, err := r.MarshalSARIFWith(MarshalOptions{ToolVersion: "0.121.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := FromSARIF(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.ToolVersion != "0.121.1" {
+		t.Errorf("read back version = %q, want %q", back.ToolVersion, "0.121.1")
+	}
 }
 
 // Any JSON object unmarshals into a SARIF log, so a document that is not one has to be refused by
@@ -1351,6 +1424,164 @@ func TestFromSARIFAcceptsAnEmptyLog(t *testing.T) {
 	for _, doc := range []string{`{"version": "2.1.0", "runs": []}`, `{"runs": []}`, `{"version": "2.1.0"}`} {
 		if _, err := FromSARIF([]byte(doc)); err != nil {
 			t.Errorf("%s: %v", doc, err)
+		}
+	}
+}
+
+// A coverage note's component survives the property bag, so two components' notes stay two
+// statements, each about its own tree, in a reloaded report as in the run that wrote it.
+func TestProvenanceComponentSurvivesASARIFRoundTrip(t *testing.T) {
+	in := Report{Tool: "gosec", Provenance: []Provenance{
+		{Tool: "gosec", Component: "web", Fields: []Field{{Key: "coverage", Value: "no go.mod found"}}},
+		{Tool: "gosec", Component: "docs", Fields: []Field{{Key: "coverage", Value: "no go.mod found"}}},
+	}}
+	b, err := in.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := FromSARIF(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Provenance) != 2 || out.Provenance[0].Component != "web" || out.Provenance[1].Component != "docs" {
+		t.Errorf("provenance = %+v, want both notes with their components", out.Provenance)
+	}
+}
+
+// An imported claim's statement and the digest of its document reach the SARIF property bag, beside
+// its author and source, so a consumer of results.sarif can name the exact claim that excused a
+// finding.
+func TestMarshalSARIFNamesTheVEXStatementAndDocument(t *testing.T) {
+	r := Report{Tool: "trivy", Results: []Result{{
+		RuleID: "CVE-1", Level: LevelError, Message: "boom", Location: Location{URI: "img"},
+		Suppression: &Suppression{Kind: "external", Justification: "not reachable", Origin: OriginVEX,
+			Author: "Acme Ltd", Source: "vendor/acme.json",
+			StatementID: "https://acme.example/vex/stmt-1", Digest: "sha256:aaaa"},
+	}}}
+	data, err := r.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"statementId":"https://acme.example/vex/stmt-1"`, `"digest":"sha256:aaaa"`} {
+		if !strings.Contains(strings.ReplaceAll(string(data), " ", ""), want) {
+			t.Errorf("SARIF lacks %s:\n%s", want, data)
+		}
+	}
+}
+
+// A field dump's Message: line is what the scanner said about this occurrence. It stays apart from the
+// message, so the finding's identity does not move, and it survives a report being written and re-read.
+func TestAFieldDumpKeepsItsOccurrenceLine(t *testing.T) {
+	dump := "Artifact: deploy/pod.yaml\nType: kubernetes\nVulnerability KSV-0017\nSeverity: HIGH\n" +
+		"Message: Container 'api' of Pod 'demo-api' should set 'securityContext.privileged' to false\nLink: [KSV-0017](https://x)"
+	want := "Container 'api' of Pod 'demo-api' should set 'securityContext.privileged' to false"
+	if got := occurrenceLine(dump); got != want {
+		t.Errorf("occurrenceLine = %q", got)
+	}
+	for name, msg := range map[string]string{
+		"a sentence":          "Message: looks like a field and is one line",
+		"prose over lines":    "Something is wrong.\nMessage: not a dump",
+		"a dump with no line": "Package: flask\nInstalled Version: 1.0\nSeverity: HIGH",
+	} {
+		if got := occurrenceLine(msg); got != "" {
+			t.Errorf("%s = %q, want none", name, got)
+		}
+	}
+
+	with := Result{Tool: "Trivy", RuleID: "KSV-0017", Level: LevelError, Message: "Privileged", Detail: want}
+	without := with
+	without.Detail = ""
+	if with.Fingerprint() != without.Fingerprint() {
+		t.Error("the sentence moved the fingerprint, so every finding would read as new")
+	}
+
+	var rep Report
+	rep.Tool, rep.Results = "Trivy", []Result{with}
+	raw, err := rep.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := FromSARIF(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Results) != 1 || back.Results[0].Detail != want || back.Results[0].Message != "Privileged" {
+		t.Errorf("after a round trip = %+v", back.Results)
+	}
+}
+
+// A finding whose message is only its rule's title is written with its own sentence as message.text,
+// which is what a viewer, an editor and code scanning show at the line, and the title in
+// properties.title. Read back it is the finding it was, with the identity it had, and a report an
+// older Draugr wrote, carrying the title as its message, has that identity too.
+func TestATitledFindingWritesItsSentenceAsTheMessage(t *testing.T) {
+	sentence := "Container 'api' of Pod 'demo-api' should set 'securityContext.privileged' to false"
+	f := Result{Tool: "Trivy", RuleID: "KSV-0017", Level: LevelError, Message: "Privileged", Detail: sentence,
+		Location: Location{URI: "deploy/pod.yaml", StartLine: 8}, Component: "api"}
+	rep := Report{Tool: "Trivy", Results: []Result{f}, Rules: map[string]Rule{
+		"KSV-0017": {Name: "Misconfiguration", ShortDescription: "Privileged"},
+	}}
+	raw, err := rep.MarshalSARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc sarifLog
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	written := doc.Runs[0].Results[0]
+	if written.Message.Text != sentence || written.Properties == nil || written.Properties.Title != "Privileged" {
+		t.Errorf("written message %q, title %+v", written.Message.Text, written.Properties)
+	}
+	if written.Properties.Fingerprint != f.Fingerprint() {
+		t.Error("writing the sentence moved the fingerprint")
+	}
+	if name := doc.Runs[0].Tool.Driver.Rules[0].Name; name != "Privileged" {
+		t.Errorf("rule name = %q, want the rule's title", name)
+	}
+
+	back, err := FromSARIF(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := back.Results[0]; got.Message != "Privileged" || got.Detail != sentence || got.Fingerprint() != f.Fingerprint() {
+		t.Errorf("read back as %q / %q, identity kept %v", got.Message, got.Detail, got.Fingerprint() == f.Fingerprint())
+	}
+
+	// An older Draugr wrote the title as the message and had no title property.
+	older := strings.Replace(string(raw), `"text": "`+strings.ReplaceAll(sentence, "'", `'`)+`"`, `"text": "Privileged"`, 1)
+	older = strings.Replace(older, `"title": "Privileged",`, "", 1)
+	if older == string(raw) {
+		t.Fatal("the older report was not made")
+	}
+	old, err := FromSARIF([]byte(older))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Results[0].Fingerprint() != f.Fingerprint() {
+		t.Error("a report from before the change reads as a different finding, so a diff across it shows one new and one fixed")
+	}
+}
+
+// A message that is anything but its rule's title is written as it is, and so is one with no
+// sentence, or a sentence that only repeats it. A rule Trivy did not name generically keeps its name.
+func TestOnlyATitledFindingChangesItsMessage(t *testing.T) {
+	rule := Rule{Name: "Misconfiguration", ShortDescription: "Privileged"}
+	for name, res := range map[string]Result{
+		"a message that is not the title": {Message: "Something else", Detail: "a sentence"},
+		"no sentence":                     {Message: "Privileged"},
+		"a sentence that is the message":  {Message: "Privileged", Detail: "Privileged"},
+	} {
+		if text, title := sarifMessageOf(res, rule); text != res.Message || title != "" {
+			t.Errorf("%s: written as %q with title %q", name, text, title)
+		}
+	}
+	if text, _ := sarifMessageOf(Result{Message: "Privileged", Detail: "x"}, Rule{}); text != "Privileged" {
+		t.Errorf("a rule with no title changed the message to %q", text)
+	}
+	for _, r := range []Rule{{Name: "OsPackageVulnerability", ShortDescription: "x"}, {Name: "Misconfiguration"}} {
+		if got := ruleName(r); got != r.Name {
+			t.Errorf("ruleName(%+v) = %q", r, got)
 		}
 	}
 }

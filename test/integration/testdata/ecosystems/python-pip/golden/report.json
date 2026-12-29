@@ -1,4 +1,94 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "python-pip",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "d7f464e5a58c45c9",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 7,
+          "path": "app.py",
+          "repository": "./python-pip"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "draugr-fixture-os-popen"
+      ],
+      "severity": "high",
+      "title": "Fix “os.popen runs its argument through a shell”",
+      "where": [
+        "app.py:7"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "python-pip",
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "deploy/aws.env",
+          "repository": "./python-pip"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "deploy/aws.env:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "python-pip",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "f19ceab78aaaf5a5",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 2,
+          "path": "requirements.txt",
+          "repository": "./python-pip"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "requirements.txt:2"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "python-pip": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -56,6 +146,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -73,6 +168,15 @@
     {
       "revision": "<cleared>",
       "url": "./python-pip"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -100,7 +204,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 3,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 3
   },
+  "targets": [
+    {
+      "components": [
+        "python-pip"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./python-pip"
+    }
+  ],
   "verdict": "fail"
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/draugr-dev/draugr/pkg/engine"
 	"github.com/draugr-dev/draugr/pkg/publish"
+	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/skald"
 )
@@ -65,6 +66,26 @@ func TestRunDiffGatePasses(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "1 fixed") {
 		t.Errorf("expected a fixed finding, got:\n%s", out.String())
+	}
+}
+
+// A finding already there that the head ranks P1 is reported reranked, in every format, and the gate
+// on new findings passes it: nothing was introduced, as with a moved finding.
+func TestARaisedFindingIsReportedAndPassesTheGate(t *testing.T) {
+	base := writeFile(t, "base.sarif", sarifDoc("CVE-1", "warning", "img", "P4"))
+	head := writeFile(t, "head.sarif", sarifDoc("CVE-1", "warning", "img", "P1"))
+	for format, want := range map[string]string{
+		"console":  "RERANKED  1 · 1 raised",
+		"markdown": "### Reranked · 1 · 1 raised",
+		"json":     `"fromPriority": "P4"`,
+	} {
+		var out bytes.Buffer
+		if err := runDiff(context.Background(), base, head, diffOptions{format: format, failOnNew: "P1"}, &out); err != nil {
+			t.Errorf("%s: a reranked finding tripped the gate on new findings: %v", format, err)
+		}
+		if !strings.Contains(out.String(), want) || strings.Contains(out.String(), "Nothing changed") {
+			t.Errorf("%s: want %q and no claim that nothing changed:\n%s", format, want, out.String())
+		}
 	}
 }
 
@@ -146,6 +167,34 @@ func TestDiffUsesItsOwnStickyComment(t *testing.T) {
 	if publish.DiffMarker == publish.ReportMarker {
 		t.Errorf("diff and report share the marker %q, so one overwrites the other",
 			publish.DiffMarker)
+	}
+}
+
+// A band outside P1-P4 ranks 0 and narrows nothing, so the full list would read as the narrowed
+// one. Refused before either report is read, in the words `scan --min-priority` uses.
+func TestDiffRefusesAMinPriorityOutsideTheBands(t *testing.T) {
+	for _, band := range []string{"P9", "P0", "high", "urgent"} {
+		err := runDiff(context.Background(), "missing-base.sarif", "missing-head.sarif",
+			diffOptions{format: "console", minPriority: band}, &bytes.Buffer{})
+		want := `--min-priority: "` + band + `" is not a priority band (P1, P2, P3, P4)`
+		if err == nil || err.Error() != want {
+			t.Errorf("--min-priority %s: err = %v, want %q", band, err, want)
+		}
+	}
+}
+
+// A lowercase band is the band, and narrows the list as the uppercase one does.
+func TestDiffMinPriorityNarrowsInEitherCase(t *testing.T) {
+	head := writeFile(t, "head.sarif", sarifDoc("CVE-2", "warning", "img", "P3"))
+	for _, band := range []string{"P2", "p2"} {
+		var out bytes.Buffer
+		if err := runDiff(context.Background(), "", head,
+			diffOptions{format: "console", minPriority: band}, &out); err != nil {
+			t.Fatalf("--min-priority %s: %v", band, err)
+		}
+		if strings.Contains(out.String(), "CVE-2") {
+			t.Errorf("--min-priority %s kept a new P3:\n%s", band, out.String())
+		}
 	}
 }
 
@@ -307,27 +356,162 @@ func TestDiffPublishFailureStillFailsAPassingGate(t *testing.T) {
 // TestDiffTakesEitherVocabulary: the differential gate asks the same question as the one `scan`
 // applies, about a smaller set, so it is written the same way.
 func TestDiffTakesEitherVocabulary(t *testing.T) {
-	sev, band, err := resolveDiffGate("high", "")
+	sev, band, err := resolveDiffGate("high", "", nil)
 	if err != nil || sev != "high" || band != "" {
 		t.Errorf("severity: got %q %q %v", sev, band, err)
 	}
-	sev, band, err = resolveDiffGate("P1", "")
+	sev, band, err = resolveDiffGate("P1", "", nil)
 	if err != nil || sev != "" || band != "P1" {
 		t.Errorf("band: got %q %q %v", sev, band, err)
 	}
 	// The older spelling still resolves, so a pipeline that predates the merge keeps working.
-	if _, band, err = resolveDiffGate("", "P2"); err != nil || band != "P2" {
+	if _, band, err = resolveDiffGate("", "P2", nil); err != nil || band != "P2" {
 		t.Errorf("deprecated spelling: got %q %v", band, err)
 	}
 	// Nothing named decides nothing: unlike `scan`, an absent differential gate is a diff that is
 	// reported and gates nothing, which is what the two scans either side of it are for.
-	if sev, band, err = resolveDiffGate("", ""); err != nil || sev != "" || band != "" {
+	if sev, band, err = resolveDiffGate("", "", nil); err != nil || sev != "" || band != "" {
 		t.Errorf("absent: got %q %q %v", sev, band, err)
 	}
-	if _, _, err = resolveDiffGate("high", "P1"); err == nil {
+	if sev, band, err = resolveDiffGate("", "", &saga.GateConfig{FailOn: "P1"}); err != nil || sev != "" || band != "" {
+		t.Errorf("failOn is the gate on the whole scan, not on new findings: got %q %q %v", sev, band, err)
+	}
+	if _, _, err = resolveDiffGate("high", "P1", nil); err == nil {
 		t.Error("both spellings together were accepted")
 	}
-	if _, _, err = resolveDiffGate("urgent", ""); err == nil {
+	if _, _, err = resolveDiffGate("urgent", "", nil); err == nil {
 		t.Error("a word in neither vocabulary was accepted")
+	}
+}
+
+// The descriptor's gate.failOnNew applies where no flag names a threshold, in either vocabulary,
+// and a flag replaces it for one run, as --fail-on replaces failOn.
+func TestTheDescriptorsGateOnNewFindingsYieldsToTheFlag(t *testing.T) {
+	gate := &saga.GateConfig{FailOnNew: "p2"}
+	if sev, band, err := resolveDiffGate("", "", gate); err != nil || sev != "" || band != "P2" {
+		t.Errorf("descriptor band: got %q %q %v", sev, band, err)
+	}
+	if sev, band, err := resolveDiffGate("", "", &saga.GateConfig{FailOnNew: "high"}); err != nil || sev != "high" || band != "" {
+		t.Errorf("descriptor severity: got %q %q %v", sev, band, err)
+	}
+	if sev, band, err := resolveDiffGate("critical", "", gate); err != nil || sev != "critical" || band != "" {
+		t.Errorf("--fail-on-new over the descriptor: got %q %q %v", sev, band, err)
+	}
+	if sev, band, err := resolveDiffGate("", "P4", gate); err != nil || sev != "" || band != "P4" {
+		t.Errorf("--fail-on-new-priority over the descriptor: got %q %q %v", sev, band, err)
+	}
+}
+
+// The head alone is a diff with no base: every finding in it is new, and the gate applies to them
+// as it would to any change. A base path that names nothing is still an error.
+func TestDiffWithTheHeadAloneGatesEveryFinding(t *testing.T) {
+	// The command reads the configuration, so none of this machine's is in play.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DRAUGR_CONFIG", "")
+	t.Chdir(t.TempDir())
+	head := writeFile(t, "head.sarif", sarifDoc("CVE-2", "error", "img", "P1"))
+	var out bytes.Buffer
+	opts := diffOptions{format: "markdown", failOnNew: "P1"}
+	err := runDiff(context.Background(), "", head, opts, &out)
+	if err == nil || !strings.Contains(err.Error(), "1 new finding") {
+		t.Errorf("err = %v, want the gate tripped on the head's P1", err)
+	}
+	if !strings.Contains(out.String(), "Base: none") {
+		t.Errorf("the comment does not say why everything is new:\n%s", out.String())
+	}
+
+	out.Reset()
+	cmd := newDiffCommand()
+	cmd.SetArgs([]string{head})
+	cmd.SetOut(&out)
+	if err := cmd.Execute(); err != nil || !strings.Contains(out.String(), "1 new") {
+		t.Errorf("err = %v, out:\n%s", err, out.String())
+	}
+	cmd = newDiffCommand()
+	cmd.SetArgs([]string{filepath.Join(t.TempDir(), "gone.sarif"), head})
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "base report") {
+		t.Errorf("a base path that names nothing: err = %v", err)
+	}
+	cmd = newDiffCommand()
+	cmd.SetArgs([]string{})
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err == nil {
+		t.Error("no reports at all was accepted")
+	}
+}
+
+// sarifWithScanErrors writes a report whose scan could not run the controls named, as results.sarif
+// records them, and returns its path.
+func sarifWithScanErrors(t *testing.T, name string, controls ...string) string {
+	t.Helper()
+	var ns []sarif.Notification
+	for _, c := range controls {
+		ns = append(ns, sarif.Notification{Kind: sarif.ScanErrorKind, Level: sarif.LevelError,
+			Message: c + ": run semgrep: signal: segmentation fault (core dumped)", Controls: []string{c}})
+	}
+	data, err := sarif.Report{Tool: "draugr", Results: []sarif.Result{
+		{RuleID: "CVE-1", Level: sarif.LevelWarning, Message: "x"},
+	}}.MarshalSARIFWith(sarif.MarshalOptions{Notifications: ns})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, name, string(data))
+}
+
+// A head scan that could not run a control fails the diff, gate or no gate, as it fails the scan:
+// the findings it compares say nothing about what that control would have found in the change.
+func TestADiffOfAnIncompleteHeadFails(t *testing.T) {
+	base := sarifWithScanErrors(t, "base.sarif", "sast")
+	head := sarifWithScanErrors(t, "head.sarif", "sast")
+	for _, opts := range []diffOptions{{format: "console"}, {format: "console", failOnNew: "P1"}} {
+		var out bytes.Buffer
+		err := runDiff(t.Context(), base, head, opts, &out)
+		if err == nil || !strings.Contains(err.Error(), "head scan incomplete: sast could not run") ||
+			!strings.Contains(err.Error(), "--allow-scan-errors") {
+			t.Errorf("fail-on-new %q: err = %v, want the head scan named incomplete", opts.failOnNew, err)
+		}
+	}
+
+	var out bytes.Buffer
+	if err := runDiff(t.Context(), base, head, diffOptions{format: "console", allowScanErrors: true}, &out); err != nil {
+		t.Errorf("--allow-scan-errors should accept a failed scanner: %v", err)
+	}
+	if !strings.Contains(out.String(), "--allow-scan-errors accepted") {
+		t.Errorf("the acceptance should be said:\n%s", out.String())
+	}
+}
+
+// --allow-scan-errors accepts a scanner that failed, never a run that planned nothing, as on scan.
+func TestAllowScanErrorsDoesNotAcceptAnUnplannedHead(t *testing.T) {
+	head := sarifWithScanErrors(t, "head.sarif", "(planning)")
+	err := runDiff(t.Context(), "", head, diffOptions{format: "console", allowScanErrors: true}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "does not apply") {
+		t.Errorf("err = %v, want the flag refused for a planning failure", err)
+	}
+}
+
+// Where the gate trips as well, it leads, and the incomplete scan is said after it.
+func TestAnIncompleteHeadIsSaidBesideATrippedGate(t *testing.T) {
+	base := writeFile(t, "base.sarif", sarifDoc("CVE-9", "warning", "img", "P3"))
+	head := sarifWithScanErrors(t, "head.sarif", "sast")
+	err := runDiff(t.Context(), base, head, diffOptions{format: "console", failOnNew: "low"}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "the head scan is also incomplete: sast could not run") {
+		t.Errorf("err = %v, want the gate and the incomplete head both", err)
+	}
+}
+
+// A base scan that could not run a control still diffs, and says which control has no base.
+func TestAnIncompleteBaseStillDiffs(t *testing.T) {
+	base := sarifWithScanErrors(t, "base.sarif", "sast")
+	head := sarifWithScanErrors(t, "head.sarif")
+	var out bytes.Buffer
+	if err := runDiff(t.Context(), base, head, diffOptions{format: "console"}, &out); err != nil {
+		t.Fatalf("an incomplete base should not fail the diff: %v", err)
+	}
+	if !strings.Contains(out.String(), "sast could not run in the base scan") {
+		t.Errorf("the control with no base should be named:\n%s", out.String())
 	}
 }

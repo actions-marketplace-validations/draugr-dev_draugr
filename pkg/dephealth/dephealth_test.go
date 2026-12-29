@@ -1,7 +1,9 @@
 package dephealth_test
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/draugr-dev/draugr/pkg/dephealth"
 	"github.com/draugr-dev/draugr/pkg/sarif"
@@ -30,9 +32,10 @@ func TestMaliciousGoesStraightToCritical(t *testing.T) {
 	}
 }
 
-// Deprecation is a statement by the publisher and moves one band, the way EPSS does. It is not the
-// top band: an abandoned package is a reason to act sooner, not evidence that this flaw is worse.
-func TestDeprecatedRaisesOneBandAndQuotesThePublisher(t *testing.T) {
+// Deprecation is a statement by the publisher and moves severity one level, the way EPSS does. It
+// is not the top level: an abandoned package is a reason to act sooner, not evidence that this flaw
+// is worse.
+func TestDeprecatedRaisesOneLevelAndQuotesThePublisher(t *testing.T) {
 	s := source(t, map[string]dephealth.Package{
 		"pkg:npm/jquery@1.8.3": {Findings: []dephealth.Finding{{
 			Kind:   dephealth.KindDeprecated,
@@ -41,7 +44,7 @@ func TestDeprecatedRaisesOneBandAndQuotesThePublisher(t *testing.T) {
 	})
 	got, why := s.Explain(sarif.SeverityMedium, "pkg:npm/jquery@1.8.3")
 	if got != sarif.SeverityHigh {
-		t.Errorf("deprecated ranked %s, wanted one band up from medium", got)
+		t.Errorf("deprecated ranked %s, wanted one level up from medium", got)
 	}
 	if why == nil {
 		t.Fatal("no escalation recorded")
@@ -49,6 +52,29 @@ func TestDeprecatedRaisesOneBandAndQuotesThePublisher(t *testing.T) {
 	if want := "deprecated by its publisher: This version is deprecated."; len(why.Detail) < len(want) ||
 		why.Detail[:len(want)] != want {
 		t.Errorf("the detail does not quote the publisher: %q", why.Detail)
+	}
+}
+
+// The publisher's reason is the only record of what they said, so it travels whole: a reason cut at
+// a length ends inside the address it points to, and a cut by bytes can split a character in two,
+// which leaves the report holding text that is not UTF-8.
+func TestDeprecatedKeepsThePublishersReasonWhole(t *testing.T) {
+	long := "This version is no longer maintained.\n\tFor extended support find support at " +
+		"https://example.com/support/jquery-extended-support-for-legacy-versions, or move " +
+		"to jquery 1.8 → 3.7, which drops the legacy event API."
+	s := source(t, map[string]dephealth.Package{
+		"pkg:npm/jquery@1.8.3": {Findings: []dephealth.Finding{{Kind: dephealth.KindDeprecated, Reason: long}}},
+	})
+	_, why := s.Explain(sarif.SeverityMedium, "pkg:npm/jquery@1.8.3")
+	if why == nil {
+		t.Fatal("no escalation recorded")
+	}
+	want := "deprecated by its publisher: " + strings.Join(strings.Fields(long), " ")
+	if why.Detail != want {
+		t.Errorf("the reason was not kept whole:\n got %q\nwant %q", why.Detail, want)
+	}
+	if !utf8.ValidString(why.Detail) {
+		t.Errorf("the reason is not valid UTF-8: %q", why.Detail)
 	}
 }
 
@@ -124,36 +150,6 @@ func TestAQualifierDoesNotHideAMatch(t *testing.T) {
 	}
 }
 
-// The case that would have shipped bad advice. github.com/golang/protobuf@v1.5.4 is deprecated in
-// favor of a different module, and the version offered against it is v1.5.1, which is older.
-// Rendering that as the fix tells somebody to downgrade a working dependency.
-func TestARecommendationIsOnlyEverForwards(t *testing.T) {
-	for name, tc := range map[string]struct {
-		current, candidate string
-		newer, ok          bool
-	}{
-		"the protobuf case, backwards": {"v1.5.4", "v1.5.1", false, true},
-		"jquery, forwards":             {"1.8.3", "4.0.0", true, true},
-		"pyyaml, forwards":             {"5.1", "6.0.3", true, true},
-		"identical":                    {"1.2.3", "1.2.3", false, true},
-		"more segments, still newer":   {"1.2", "1.2.1", true, true},
-		"a pre-release suffix":         {"v1.5.4-rc1", "v1.6.0", true, true},
-		"unreadable, so no opinion":    {"2026.wat", "1.0.0", false, false},
-		"a date-like scheme":           {"20230311", "20240101", true, true},
-		"empty":                        {"", "1.0.0", false, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			newer, ok := dephealth.Newer(tc.current, tc.candidate)
-			if ok != tc.ok {
-				t.Fatalf("decidable=%v, wanted %v", ok, tc.ok)
-			}
-			if ok && newer != tc.newer {
-				t.Errorf("%s → %s: newer=%v, wanted %v", tc.current, tc.candidate, newer, tc.newer)
-			}
-		})
-	}
-}
-
 // A source that consulted the data and found nothing wrong is a different statement from one that
 // never ran, and the evidence has to be able to tell them apart.
 func TestConsultedSaysHowMuchWasChecked(t *testing.T) {
@@ -203,24 +199,6 @@ func TestPurlsAreOrdered(t *testing.T) {
 		if got[i] != want {
 			t.Fatalf("purls out of order: %v", got)
 		}
-	}
-}
-
-// A publisher's reason can be a paragraph and a report row cannot.
-func TestALongReasonIsCutToOneLine(t *testing.T) {
-	long := ""
-	for range 40 {
-		long += "words and more words "
-	}
-	s := source(t, map[string]dephealth.Package{
-		"pkg:npm/x": {Findings: []dephealth.Finding{{Kind: dephealth.KindDeprecated, Reason: long}}},
-	})
-	_, why := s.Explain(sarif.SeverityLow, "pkg:npm/x")
-	if why == nil {
-		t.Fatal("no escalation")
-	}
-	if len(why.Detail) > 160 {
-		t.Errorf("the detail runs to %d characters: %q", len(why.Detail), why.Detail)
 	}
 }
 

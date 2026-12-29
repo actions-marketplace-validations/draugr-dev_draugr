@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/pkg/config"
 	"github.com/draugr-dev/draugr/pkg/saga"
 )
 
@@ -14,7 +16,7 @@ func TestCheckControlNamesAcceptsWhatIsRegistered(t *testing.T) {
 		Config: saga.Config{
 			Controls: map[string]saga.ControllerSettings{
 				"sca": {"enabled": true}, "licenses": {"enabled": true},
-				"infrastructure": {"enabled": true},
+				"kubernetes": {"enabled": true},
 			},
 			// A threshold for a control that is not enabled here is fine: a descriptor may be
 			// shared, and the name is real either way.
@@ -53,6 +55,13 @@ func TestCheckControlNamesRejectsTypos(t *testing.T) {
 			&saga.Model{Components: []saga.Component{
 				{Name: "web", Controls: map[string]saga.ControllerSettings{"secrit": {"enabled": true}}}}},
 			`components["web"].controls`,
+		},
+		{
+			"an issue publisher's select",
+			&saga.Model{Config: saga.Config{Publishers: []saga.PublisherConfig{
+				{Kind: "file"},
+				{Kind: "github-issue", Select: &saga.PublisherSelect{Controls: []string{"sast", "secrit"}}}}}},
+			"config.publishers[1].select.controls",
 		},
 	}
 	for _, c := range cases {
@@ -138,9 +147,9 @@ func TestCheckControlNamesRejectsUnknownScannerKeys(t *testing.T) {
 
 func TestCheckControlNamesAcceptsRealScannerKeys(t *testing.T) {
 	m := &saga.Model{Config: saga.Config{Controls: map[string]saga.ControllerSettings{
-		"headers":        {"enabled": true, "draugrHeaders": saga.ControllerSettings{"enabled": false}},
-		"sast":           {"semgrep": saga.ControllerSettings{"config": "p/default"}, "gosec": saga.ControllerSettings{"enabled": true}},
-		"infrastructure": {"draugrK8sPolicies": saga.ControllerSettings{"enabled": true}},
+		"headers":    {"enabled": true, "draugrHeaders": saga.ControllerSettings{"enabled": false}},
+		"sast":       {"semgrep": saga.ControllerSettings{"config": "p/default"}, "gosec": saga.ControllerSettings{"enabled": true}},
+		"kubernetes": {"draugrK8sPolicies": saga.ControllerSettings{"enabled": true}},
 	}}}
 	if err := checkControlNames(builtins.Registry(), m); err != nil {
 		t.Errorf("rejected valid scanner keys: %v", err)
@@ -298,6 +307,72 @@ func TestCheckControlNamesAcceptsDeclaredOptionsAndTheEnabledFlag(t *testing.T) 
 	}
 }
 
+// An `enabled` that is not true or false is refused wherever a block can hold one, in a descriptor
+// and in draugr.config.yaml, with one message. The run would read it as some other answer.
+func TestAnEnabledThatIsNotABooleanIsRefused(t *testing.T) {
+	controls := func() map[string]saga.ControllerSettings {
+		return map[string]saga.ControllerSettings{
+			"sast": {"enabled": "maybe", "gosec": map[string]any{"enabled": "true"}},
+			"tls":  {"enabled": true, "draugrTls": map[string]any{"enabled": 1}},
+		}
+	}
+	m := &saga.Model{
+		Config: saga.Config{Controls: controls()},
+		Components: []saga.Component{
+			{Name: "web", Controls: map[string]saga.ControllerSettings{"secrets": {"enabled": []any{true}}}},
+			{Name: "api", Controls: map[string]saga.ControllerSettings{"iac": {"enabled": false}}},
+		},
+	}
+	err := checkControlNames(builtins.Registry(), m)
+	if err == nil {
+		t.Fatal("four flags that are not true or false were accepted")
+	}
+	// Every line says what the key accepts, so no closing line sends the reader elsewhere.
+	want := strings.Join([]string{
+		`config.controls.sast.enabled: expected true or false, got "maybe"`,
+		`config.controls.sast.gosec.enabled: expected true or false, got "true"`,
+		`config.controls.tls.draugrTls.enabled: expected true or false, got 1`,
+		`components["web"].controls.secrets.enabled: expected true or false, got a list`,
+	}, "\n")
+	if err.Error() != want {
+		t.Errorf("descriptor:\n got %s\nwant %s", err, want)
+	}
+
+	// draugr.config.yaml, through the same checker, in the same words under its own key path.
+	err = checkConfig(builtins.Registry(), "draugr.config.yaml", config.File{Controls: controls()})
+	var p *config.Problems
+	if !errors.As(err, &p) {
+		t.Fatalf("config: %v", err)
+	}
+	if got, want := strings.Join(p.List, "\n"), strings.Join([]string{
+		`controls.sast.enabled: expected true or false, got "maybe"`,
+		`controls.sast.gosec.enabled: expected true or false, got "true"`,
+		`controls.tls.draugrTls.enabled: expected true or false, got 1`,
+	}, "\n"); got != want {
+		t.Errorf("config:\n got %s\nwant %s", got, want)
+	}
+	if p.Hint != "" {
+		t.Errorf("config hint = %q, want none", p.Hint)
+	}
+}
+
+// A report holding another kind of problem as well keeps its closing line, which that problem needs.
+func TestAnEnabledProblemBesideAMisspelledControlKeepsTheHint(t *testing.T) {
+	m := &saga.Model{Config: saga.Config{Controls: map[string]saga.ControllerSettings{
+		"sast": {"enabled": map[string]any{"on": true}},
+		"scaa": {},
+	}}}
+	err := checkControlNames(builtins.Registry(), m)
+	if err == nil {
+		t.Fatal("accepted a misspelled control")
+	}
+	for _, want := range []string{"got a mapping", `"scaa" is not a control`, "run `draugr controls`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should hold %q:\n%v", want, err)
+		}
+	}
+}
+
 func TestReachabilityAnalyzerInAScannerBlockSaysWhereItGoes(t *testing.T) {
 	// Names something real, in the wrong place. "not a scanner" would send the reader hunting a
 	// typo they did not make.
@@ -336,5 +411,56 @@ func TestKnownReachabilityAnalyzerIsAccepted(t *testing.T) {
 	}}
 	if err := checkControlNames(builtins.Registry(), model); err != nil {
 		t.Fatalf("valid descriptor rejected: %v", err)
+	}
+}
+
+// A descriptor written for an earlier release names the control by its old name. It is refused,
+// and the error names the current one rather than guessing from spelling, which here would find
+// nothing: the two names share no letters worth matching.
+func TestARenamedControlNamesItsReplacement(t *testing.T) {
+	m := &saga.Model{Config: saga.Config{Controls: map[string]saga.ControllerSettings{
+		"infrastructure": {"enabled": true},
+	}}}
+	err := checkControlNames(builtins.Registry(), m)
+	if err == nil {
+		t.Fatal("config.controls.infrastructure was accepted")
+	}
+	if !strings.Contains(err.Error(), `"infrastructure" is not a control this build of Draugr provides, it is "kubernetes" now`) {
+		t.Errorf("error does not name the replacement: %v", err)
+	}
+}
+
+func TestControlsArgumentNamesARenamedControl(t *testing.T) {
+	cmd := newControlsCommand()
+	cmd.SetOut(&strings.Builder{})
+	cmd.SetArgs([]string{"infrastructure"})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), `it is "kubernetes" now`) {
+		t.Errorf("draugr controls infrastructure: %v, want the replacement named", err)
+	}
+}
+
+// A problem a control's own Validate finds names where it is and why it fails, so it closes with no
+// pointer to the option list, which would not help with it; and it is printed once however many
+// components inherit the setting.
+func TestAControlsOwnRefusalIsPrintedOnceWithNoOptionsHint(t *testing.T) {
+	signer := saga.ControllerSettings{"name": "chainguard", "images": []any{"cgr.dev/*"},
+		"keyless": saga.ControllerSettings{"issuer": "https://token.actions.githubusercontent.com"}}
+	m := &saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{"provenance": {"signers": []any{signer}}}},
+		Components: []saga.Component{
+			{Name: "api", Images: []saga.Image{{Image: "cgr.dev/chainguard/static"}}},
+			{Name: "web", Images: []saga.Image{{Image: "cgr.dev/chainguard/node"}}},
+		},
+	}
+	err := checkControlNames(builtins.Registry(), m)
+	if err == nil {
+		t.Fatal("a signer with no identity was accepted")
+	}
+	if n := strings.Count(err.Error(), "declares no identity"); n != 1 {
+		t.Errorf("the refusal is printed %d times, want once:\n%v", n, err)
+	}
+	if strings.Contains(err.Error(), "draugr controls") {
+		t.Errorf("a control's own refusal closes with a hint that does not apply:\n%v", err)
 	}
 }

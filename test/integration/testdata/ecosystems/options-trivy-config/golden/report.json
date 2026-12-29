@@ -1,4 +1,77 @@
 {
+  "actions": [
+    {
+      "clears": 2,
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "10782772787d659f",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "acme/Dockerfile",
+          "repository": "./options-trivy-config"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "derived/Dockerfile",
+          "repository": "./options-trivy-config"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "DRAUGR-0002"
+      ],
+      "severity": "high",
+      "summary": "The base image alpine:3.19 is not from registry.acme.example.",
+      "title": "Fix DRAUGR-0002 “Base image from an untrusted registry”",
+      "where": [
+        "acme/Dockerfile:1",
+        "derived/Dockerfile:1"
+      ]
+    },
+    {
+      "clears": 2,
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "2e8a7c8a456e3fe4",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "derived/Dockerfile",
+          "repository": "./options-trivy-config"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "user/Dockerfile",
+          "repository": "./options-trivy-config"
+        }
+      ],
+      "priority": "P2",
+      "ruleIds": [
+        "DRAUGR-0001"
+      ],
+      "severity": "medium",
+      "summary": "The image has no maintainer label.",
+      "title": "Fix DRAUGR-0001 “Image names no maintainer”",
+      "where": [
+        "derived/Dockerfile:1",
+        "user/Dockerfile:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "acme": {},
+    "default": {},
+    "derived": {},
+    "trivyignore": {},
+    "user": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -10,6 +83,48 @@
       "total": 4,
       "verdict": "fail",
       "warnings": 2
+    }
+  ],
+  "dependencyFiles": [
+    {
+      "component": "acme",
+      "control": "iac",
+      "read": 1,
+      "scanners": [
+        "trivy-config"
+      ]
+    },
+    {
+      "component": "default",
+      "control": "iac",
+      "read": 1,
+      "scanners": [
+        "trivy-config"
+      ]
+    },
+    {
+      "component": "derived",
+      "control": "iac",
+      "read": 1,
+      "scanners": [
+        "trivy-config"
+      ]
+    },
+    {
+      "component": "trivyignore",
+      "control": "iac",
+      "read": 1,
+      "scanners": [
+        "trivy-config"
+      ]
+    },
+    {
+      "component": "user",
+      "control": "iac",
+      "read": 1,
+      "scanners": [
+        "trivy-config"
+      ]
     }
   ],
   "descriptor": {
@@ -24,6 +139,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -60,6 +180,7 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 5,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 5
   },
   "suppressed": {
@@ -69,5 +190,19 @@
     "p4": 0,
     "total": 1
   },
+  "targets": [
+    {
+      "components": [
+        "acme",
+        "default",
+        "derived",
+        "trivyignore",
+        "user"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./options-trivy-config"
+    }
+  ],
   "verdict": "fail"
 }

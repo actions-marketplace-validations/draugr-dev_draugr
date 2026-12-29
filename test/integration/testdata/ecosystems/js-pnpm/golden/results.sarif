@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "js-pnpm",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./js-pnpm\"]",
+              "repositoryScopes": "[{\"url\":\"./js-pnpm\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./js-pnpm",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "js-pnpm",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pnpm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./js-pnpm",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"

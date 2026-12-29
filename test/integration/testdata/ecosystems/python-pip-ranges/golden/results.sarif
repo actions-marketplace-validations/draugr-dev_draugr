@@ -15,6 +15,25 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "python-pip-ranges",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./python-pip-ranges\"]",
+              "repositoryScopes": "[{\"url\":\"./python-pip-ranges\"}]",
+              "settings": "{\"sca\":{\"trivyFs\":\"36651e11ed229123\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./python-pip-ranges",
               "revision": "<cleared>"
@@ -49,15 +68,19 @@
           "properties": {
             "component": "python-pip-ranges",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12",
+              "range": ">=0.12",
               "version": "0.12"
             },
             "priority": "P1",
             "repository": "./python-pip-ranges",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

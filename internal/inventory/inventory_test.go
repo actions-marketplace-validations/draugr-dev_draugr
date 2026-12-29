@@ -1,9 +1,11 @@
 package inventory
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/draugr-dev/draugr/internal/manifests"
@@ -38,6 +40,13 @@ func TestReadFindsWhatATreeHolds(t *testing.T) {
 		"web/vendor/lib/widget.js":       "",
 		"web/src/app.js":                 "",
 		"web/node_modules/x/x-1.0.0.js":  "",
+		// A file named as a test may carry a version without being a library; vendor/ still says so.
+		// A library copied into a test directory under its own name is still a copy.
+		"web/src/release-2.2.test.js":          "",
+		"web/src/upgrade-1.4.spec.js":          "",
+		"web/tests/release-2.2-notes.js":       "",
+		"web/tests/fixtures/jquery-3.0.min.js": "",
+		"web/tests/vendor/qunit-1.11.0.js":     "",
 
 		"ml/setup.py":         "setup(install_requires=['requests'])\n",
 		"ml/requirements.txt": "requests\n",
@@ -51,14 +60,17 @@ func TestReadFindsWhatATreeHolds(t *testing.T) {
 		"deploy/chart/templates/deployment.yaml":   deployment,
 		"deploy/k8s/deployment.yml":                deployment,
 
-		"Dockerfile":          "FROM scratch\n",
-		"Dockerfile.prod":     "FROM scratch\n",
-		"svc/api.Dockerfile":  "FROM scratch\n",
-		"svc/Containerfile":   "FROM scratch\n",
-		"api/openapi.yaml":    "openapi: 3.0.0\ninfo:\n  title: shop\n",
-		"api/v1/swagger.json": `{"swagger": "2.0"}`,
-		"config.yaml":         "name: shop\n",
-		"config.json":         `{"name": "shop"}`,
+		"Dockerfile":      "FROM scratch\n",
+		"Dockerfile.prod": "FROM scratch\n",
+		// An ignore file named for a Dockerfile is not one.
+		"Dockerfile.prod.dockerignore":      "*.md\n",
+		"svc/Containerfile.containerignore": "*.md\n",
+		"svc/api.Dockerfile":                "FROM scratch\n",
+		"svc/Containerfile":                 "FROM scratch\n",
+		"api/openapi.yaml":                  "openapi: 3.0.0\ninfo:\n  title: shop\n",
+		"api/v1/swagger.json":               `{"swagger": "2.0"}`,
+		"config.yaml":                       "name: shop\n",
+		"config.json":                       `{"name": "shop"}`,
 	})
 
 	got := Read(root)
@@ -68,7 +80,7 @@ func TestReadFindsWhatATreeHolds(t *testing.T) {
 		got, want []string
 	}{
 		{"Go", got.Go, []string{".", "tools"}},
-		{"VendoredJS", got.VendoredJS, []string{"web/static/angular.1.2.js", "web/static/jquery-1.8.3.min.js", "web/vendor/lib/widget.js"}},
+		{"VendoredJS", got.VendoredJS, []string{"web/static/angular.1.2.js", "web/static/jquery-1.8.3.min.js", "web/tests/fixtures/jquery-3.0.min.js", "web/tests/release-2.2-notes.js", "web/tests/vendor/qunit-1.11.0.js", "web/vendor/lib/widget.js"}},
 		{"Terraform", got.Terraform, []string{"deploy/terraform"}},
 		{"Helm", got.Helm, []string{"deploy/chart"}},
 		{"Kubernetes", got.Kubernetes, []string{"deploy/k8s/deployment.yml"}},
@@ -106,6 +118,33 @@ func TestReadAnEmptyTree(t *testing.T) {
 	got := Read(t.TempDir())
 	if len(got.Dependencies)+len(got.Go)+len(got.VendoredJS)+len(got.Parts)+len(got.Dockerfiles) != 0 {
 		t.Errorf("an empty tree reported contents: %+v", got)
+	}
+}
+
+// The directories holding docs, examples and tests are listed outermost first and only once, at
+// any depth, with near misses and anything under vendor/ or node_modules/ left out. What they hold
+// is still read.
+func TestReadListsNonShippingDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"docs/examples/values.yaml":           "a: 1\n",
+		"test/integration/testdata/x.go":      "",
+		"internal/foo/testdata/in.json":       "{}",
+		"src/__tests__/app.test.js":           "",
+		"contest/main.go":                     "",
+		"docsite/index.js":                    "",
+		"vendor/github.com/x/y/testdata/z.go": "",
+		"web/node_modules/pkg/test/a.js":      "",
+		"tests/Dockerfile":                    "FROM scratch\n",
+	})
+	got := Read(root)
+	want := []string{"docs", "internal/foo/testdata", "src/__tests__", "test", "tests"}
+	if !slices.Equal(got.NonShipping, want) {
+		t.Errorf("NonShipping = %v, want %v", got.NonShipping, want)
+	}
+	if !slices.Equal(got.Dockerfiles, []string{"tests/Dockerfile"}) {
+		t.Errorf("Dockerfiles = %v, want the one under tests/ still read", got.Dockerfiles)
 	}
 }
 
@@ -215,4 +254,91 @@ func paths(files []manifests.File) []string {
 		out[i] = f.Path
 	}
 	return out
+}
+
+// cfnParameters pushes a CloudFormation template's Resources past the head read to name an OpenAPI
+// document, as a long Parameters section does.
+var cfnParameters = func() string {
+	var b strings.Builder
+	b.WriteString("Parameters:\n")
+	for i := range 80 {
+		fmt.Fprintf(&b, "  Param%d: {Type: String, Description: a parameter the template takes}\n", i)
+	}
+	return b.String()
+}()
+
+// The infrastructure code Trivy's default misconfiguration scanners read is found, each kind in its
+// own field, and the files that look like it and are not are left out.
+func TestReadFindsTheInfrastructureTrivyReads(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"cfn/stack.yaml": "AWSTemplateFormatVersion: '2010-09-09'\n" + cfnParameters +
+			"Resources:\n  Bucket:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: !Ref Param0\n",
+		"cfn/stack.json":     `{"Resources": {"Bucket": {"Type": "AWS::S3::Bucket"}}}`,
+		"azure/main.json":    `{"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", "resources": [{"type": "Microsoft.Storage/storageAccounts"}]}`,
+		"azure/comment.json": "{\n  // a comment, which ARM allows\n  \"$schema\": \"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#\",\n  \"parameters\": {\"name\": {\"type\": \"string\"}}\n}\n",
+		"azure/ui.json":      `{"$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#", "handler": "Microsoft.Azure.CreateUIDef", "parameters": {"basics": []}}`,
+		"plan/tfplan.json":   `{"format_version": "1.2", "terraform_version": "1.9.0", "planned_values": {}}`,
+		"k8s/service.json":   `{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"}}`,
+		"tf/vars.tfvars":     "region = \"us-east-1\"\n",
+		"tf/main.tf.json":    `{"resource": {}}`,
+		"tofu/main.tofu":     "",
+		"ops/ansible.cfg":    "[defaults]\n",
+		"ops/site.yml":       "- hosts: web\n  tasks:\n    - name: ping\n      ping:\n",
+		"play/deploy.yaml":   "---\n# deploy the app\n- name: deploy\n  hosts: all\n  roles: [app]\n",
+		"lists/steps.yaml":   "- name: a list item that is no play\n  run: make\n",
+		"settings/app.yaml":  "resources:\n  cpu: 1\n",
+		"package.json":       `{"name": "shop", "Resources": "not an object"}`,
+		"svc/app.dockerfile": "FROM scratch\n",
+		"Containerfile.prod": "FROM scratch\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, "infra", "group_vars"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	got := Read(root)
+
+	for _, c := range []struct {
+		field     string
+		got, want []string
+	}{
+		{"CloudFormation", got.CloudFormation, []string{"cfn/stack.json", "cfn/stack.yaml"}},
+		{"AzureARM", got.AzureARM, []string{"azure/comment.json", "azure/main.json"}},
+		{"TerraformPlans", got.TerraformPlans, []string{"plan/tfplan.json"}},
+		{"Kubernetes", got.Kubernetes, []string{"k8s/service.json"}},
+		{"Terraform", got.Terraform, []string{"tf", "tofu"}},
+		{"Ansible", got.Ansible, []string{"infra/group_vars", "ops/ansible.cfg", "ops/site.yml", "play/deploy.yaml"}},
+		{"Dockerfiles", got.Dockerfiles, []string{"Containerfile.prod", "svc/app.dockerfile"}},
+	} {
+		if !slices.Equal(c.got, c.want) {
+			t.Errorf("%s = %q, want %q", c.field, c.got, c.want)
+		}
+	}
+}
+
+// What says a tree serves something: a Dockerfile that exposes a port, a Kubernetes Service or
+// Ingress (a Helm template's included), and a Compose file that publishes a port. A Dockerfile,
+// a Deployment and a Compose file without those do not.
+func TestReadFindsWhatSaysTheTreeServes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"api/Dockerfile":                      "FROM golang:1.26\nexpose 8080/tcp\n",
+		"worker/Dockerfile":                   "FROM golang:1.26\n# EXPOSE nothing; a comment is no instruction\n",
+		"deploy/k8s/web.yaml":                 deployment + "---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\n",
+		"deploy/k8s/job.yaml":                 deployment,
+		"deploy/chart/Chart.yaml":             "apiVersion: v2\nname: web\n",
+		"deploy/chart/templates/ingress.yaml": "{{- if .Values.ingress.enabled }}\napiVersion: networking.k8s.io/v1\nkind: Ingress\n",
+		"compose.yaml":                        "services:\n  web:\n    image: shop\n    ports:\n      - \"8080:8080\"\n",
+		"docker-compose.test.yml":             "services:\n  db:\n    image: postgres\n",
+	})
+	want := []string{"api/Dockerfile", "compose.yaml", "deploy/chart/templates/ingress.yaml", "deploy/k8s/web.yaml"}
+	if got := Read(root).Serves; !slices.Equal(got, want) {
+		t.Errorf("Serves = %q, want %q", got, want)
+	}
+	// Every Compose file is listed, whether or not it publishes a port, and nothing else is.
+	if got, want := Read(root).Compose, []string{"compose.yaml", "docker-compose.test.yml"}; !slices.Equal(got, want) {
+		t.Errorf("Compose = %q, want %q", got, want)
+	}
 }

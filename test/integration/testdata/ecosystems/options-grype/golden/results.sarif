@@ -5,8 +5,84 @@
       "automationDetails": {
         "id": "options-grype/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "by-advisory",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "default",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            }
+          ]
+        }
+      ],
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "by-advisory",
+            "fields": {
+              "controls": "[\"images\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-grype\"]",
+              "repositoryScopes": "[{\"url\":\"./options-grype\"}]",
+              "settings": "{\"images\":{\"grype\":\"a8753321bb5645e8\",\"trivy\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "default",
+            "fields": {
+              "controls": "[\"images\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-grype\"]",
+              "repositoryScopes": "[{\"url\":\"./options-grype\"}]",
+              "settings": "{\"images\":{\"grype\":\"26b3426b2593763c\",\"trivy\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "tool": "grype",
             "version": "<cleared>"
@@ -29,20 +105,23 @@
             "text": "A critical vulnerability in python package: pyyaml, version 5.3.1 was found in image 127.0.0.1:18080/options-grype:1.0 at: /usr/lib/python3.12/site-packages/PyYAML-5.3.1.dist-info/METADATA"
           },
           "partialFingerprints": {
-            "primaryLocationLineHash": "574524fd2e1f6d23e4c865fe5506af9c5bb88eec807d8f76cbb0d6daa5b402e6:1"
+            "primaryLocationLineHash": "b937f087b9519e8cdd36d91ea09c7e5f33ebb46ad3ee5d711cf44554139f88ca:1"
           },
           "properties": {
             "component": "by-advisory",
             "control": "images",
+            "fingerprint": "<cleared>",
             "image": "127.0.0.1:18080/options-grype:1.0",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "5.4",
               "fixedVersion": "5.4",
               "name": "pyyaml",
               "purl": "pkg:pypi/pyyaml@5.3.1",
               "version": "5.3.1"
             },
             "priority": "P1",
+            "scanner": "grype",
             "security-severity": "9",
             "tool": "grype"
           },
@@ -63,20 +142,23 @@
             "text": "A critical vulnerability in python package: pyyaml, version 5.3.1 was found in image 127.0.0.1:18080/options-grype:1.0 at: /usr/lib/python3.12/site-packages/PyYAML-5.3.1.dist-info/METADATA"
           },
           "partialFingerprints": {
-            "primaryLocationLineHash": "574524fd2e1f6d23e4c865fe5506af9c5bb88eec807d8f76cbb0d6daa5b402e6:1"
+            "primaryLocationLineHash": "b937f087b9519e8cdd36d91ea09c7e5f33ebb46ad3ee5d711cf44554139f88ca:1"
           },
           "properties": {
             "component": "default",
             "control": "images",
+            "fingerprint": "<cleared>",
             "image": "127.0.0.1:18080/options-grype:1.0",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "5.4",
               "fixedVersion": "5.4",
               "name": "pyyaml",
               "purl": "pkg:pypi/pyyaml@5.3.1",
               "version": "5.3.1"
             },
             "priority": "P1",
+            "scanner": "grype",
             "security-severity": "9",
             "tool": "grype"
           },

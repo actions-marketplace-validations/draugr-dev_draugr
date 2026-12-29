@@ -1,0 +1,1352 @@
+{
+  "$comment": "Generated in full from the Saga schema and pkg/config; before editing it by hand, read docs/contributing/schema.md in the draugr repository.",
+  "$defs": {
+    "control_cloud": {
+      "additionalProperties": false,
+      "description": "Check a live cloud account against the provider's CIS Benchmark.",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "prowler": {
+          "additionalProperties": false,
+          "description": "prowler, published by prowler-cloud.",
+          "properties": {
+            "compliance": {
+              "description": "The Prowler compliance framework to run, such as cis_4.0_gcp or cis_6.0_aws. It applies to the accounts of the cloud its suffix names; the others are checked against cis_5.0_gcp on Google Cloud, cis_7.0_aws on AWS and cis_6.0_azure on Azure. `prowler \u003cgcp|aws|azure\u003e --list-compliance` lists them.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9_.]+_(gcp|aws|azure))$",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_dast": {
+      "additionalProperties": false,
+      "description": "Find problems only visible from outside a running app (dynamic testing).",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "nuclei": {
+          "additionalProperties": false,
+          "description": "nuclei, published by projectdiscovery.",
+          "properties": {
+            "concurrency": {
+              "default": 25,
+              "description": "Most templates run at once. 1 to 1000.",
+              "type": "integer"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "excludeTags": {
+              "description": "Template tags to skip, e.g. [\"wordpress\"]. Lowercase. Added to headers and intrusive, which are skipped whatever this lists, intrusive until intrusive is true.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9][a-z0-9_.-]*)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "interactsh": {
+              "default": true,
+              "description": "Whether to run the templates that need Nuclei's public callback servers (oast.pro, oast.live, oast.site, oast.online, oast.fun, oast.me). false skips them and contacts none of the servers.",
+              "type": "boolean"
+            },
+            "intrusive": {
+              "default": false,
+              "description": "Also run the templates tagged intrusive, some of which write to the endpoint, such as creating a user or uploading a file with PUT. Declares the mutate effect, so config.allowEffects must list mutate.",
+              "type": "boolean"
+            },
+            "rateLimit": {
+              "default": 150,
+              "description": "Most requests sent per second, across the whole scan. 1 to 10000.",
+              "type": "integer"
+            },
+            "retries": {
+              "default": 1,
+              "description": "Times a failed request is sent again. 0 to 10.",
+              "type": "integer"
+            },
+            "tags": {
+              "description": "Run only the templates carrying one of these tags, e.g. [\"cve\", \"exposure\"]. Lowercase. headers is refused, and intrusive needs intrusive: true.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9][a-z0-9_.-]*)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "templates": {
+              "description": "Template files or directories to run instead of the community set, relative to where Draugr runs. Tag exclusions apply to them too, so a template of yours that writes to the endpoint should carry the intrusive tag. They run as written, including any that connect to another port or host.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "timeout": {
+              "default": "10s",
+              "description": "How long to wait for each response, in whole seconds, e.g. \"30s\". 1s to 10m.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_headers": {
+      "additionalProperties": false,
+      "description": "Check how a running site answers a browser, the settings that stop a page being abused.",
+      "properties": {
+        "draugrHeaders": {
+          "additionalProperties": false,
+          "description": "draugr-headers, published by draugr.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "control_iac": {
+      "additionalProperties": false,
+      "description": "Find settings that leave a door open, in Terraform, Kubernetes and Dockerfiles.",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "kics": {
+          "additionalProperties": false,
+          "description": "kics, published by checkmarx.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "trivyConfig": {
+          "additionalProperties": false,
+          "description": "trivy-config, published by aquasecurity.",
+          "properties": {
+            "checks": {
+              "description": "Paths to Rego check files, or directories of them, relative to where Draugr runs. Adds your own misconfiguration rules to Trivy's built-in ones. Without namespaces, every check must declare a package, and the package's first name is the namespace it runs under.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "namespaces": {
+              "description": "Top-level Rego package names whose checks Trivy evaluates, e.g. [\"user\"] for package user.tags. Unset, Draugr derives the list from the package lines in checks; set, only the listed namespaces run.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_images": {
+      "additionalProperties": false,
+      "description": "Find known flaws in the operating system and packages baked into a container image.",
+      "properties": {
+        "cpeMatches": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding matched only by CPE stays in the report, suppressed with the reason matched by CPE only, and out of the counts and the gate."
+            },
+            {
+              "const": "report",
+              "description": "Each finding matched only by CPE is counted, marked cpe. The default."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings Grype matched only through a CPE built from the package's name count: on a package type it has no matcher for, such as dart-pub and pod, and on an Alpine apk package, for a flaw Alpine's own data does not list. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "grype": {
+          "additionalProperties": false,
+          "description": "grype, published by anchore.",
+          "properties": {
+            "byCve": {
+              "default": true,
+              "description": "Report a finding under its CVE rather than the advisory ID the source used, where a CVE exists. On by default. Turn it off to see the advisory identifier Grype matched on.",
+              "type": "boolean"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "trivy": {
+          "additionalProperties": false,
+          "description": "trivy, published by aquasecurity.",
+          "properties": {
+            "dbRepository": {
+              "description": "OCI repositories to pull the vulnerability database from, in priority order. Point it at an internal mirror where the runner cannot reach a public registry.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "pkgTypes": {
+              "default": [
+                "os",
+                "library"
+              ],
+              "description": "Which package types to analyze. Defaults to both. Narrow it to [\"library\"] when the OS layer is somebody else's responsibility, a base image maintained by a platform team, so the report covers what this component controls.",
+              "items": {
+                "enum": [
+                  "os",
+                  "library"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_kubernetes": {
+      "additionalProperties": false,
+      "description": "Check a Kubernetes cluster against the CIS Benchmark, rather than taking it on trust.",
+      "properties": {
+        "draugrK8sPolicies": {
+          "additionalProperties": false,
+          "description": "draugr-k8s-policies, published by draugr.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "kubeBench": {
+          "additionalProperties": false,
+          "description": "kube-bench, published by aquasecurity.",
+          "properties": {
+            "configDir": {
+              "description": "Path to kube-bench's cfg/ tree of benchmark definitions. Needed when the binary is on PATH and its cfg lives beside it rather than in /etc/kube-bench/cfg.",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "targets": {
+              "default": "policies",
+              "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\". Defaults to policies, the section a scan from outside the control plane can answer.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kubeBenchJob": {
+          "additionalProperties": false,
+          "description": "kube-bench-job, published by aquasecurity.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "image": {
+              "description": "kube-bench image the Job runs. Pin it to a digest for a reproducible benchmark, and to an internal mirror where the cluster cannot reach a public registry.",
+              "type": "string"
+            },
+            "namespace": {
+              "default": "default",
+              "description": "Namespace to create the Job in. It must already exist; Draugr does not create namespaces.",
+              "type": "string"
+            },
+            "nodeSelector": {
+              "description": "Node selector for the Job, as comma-separated key=value pairs. One Job runs every target on a node it matches. Unset, one Job runs on a control-plane node and one on a worker.",
+              "type": "string"
+            },
+            "targets": {
+              "default": "master,node,etcd,controlplane",
+              "description": "Comma-separated kube-bench targets to run, e.g. \"master,node\".",
+              "type": "string"
+            },
+            "timeout": {
+              "default": "5m",
+              "description": "How long to wait for the Job to finish, e.g. \"5m\".",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_licenses": {
+      "additionalProperties": false,
+      "description": "Report license terms attached to code you did not write, where they carry an obligation.",
+      "properties": {
+        "deny": {
+          "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form. A component may add to the project's list; it cannot remove from it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "devDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each license finding in a development dependency stays in the report, suppressed with the reason development dependency, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each license finding in a development dependency is counted, marked dev."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether license findings in development dependencies count. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "mendLicenses": {
+          "additionalProperties": false,
+          "description": "mend-licenses, published by mend.io.",
+          "properties": {
+            "deny": {
+              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "productToken": {
+              "description": "The Mend product this component reports into. Required. It identifies a product and grants no access, so it belongs in the descriptor rather than the environment.",
+              "type": "string"
+            },
+            "project": {
+              "description": "Prefix for each Mend project name, \u003cproject\u003e-\u003crepository\u003e. Each repository reports into its own project, suffixed with the paths and an 8-character hash when the component sets paths or ignore. Unset, names start at the repository.",
+              "type": "string"
+            },
+            "resultTimeout": {
+              "default": "10m",
+              "description": "How long to wait for Mend to finish analyzing an upload, e.g. \"15m\". Raise it for large monorepos, where the agent's upload finishes long before the analysis does.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            "settings": {
+              "description": "Unified Agent configuration keys, passed through verbatim. The agent runs over a checkout already restricted to the component's paths and ignore.",
+              "type": "object"
+            },
+            "warn": {
+              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]. \"unknown\" matches any license the scanner could not identify.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "trivyLicense": {
+          "additionalProperties": false,
+          "description": "trivy-license, published by aquasecurity.",
+          "properties": {
+            "deny": {
+              "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "full": {
+              "default": false,
+              "description": "Also read LICENSE files and source headers, not only package metadata. Finds licenses no manifest declares, and is markedly slower, it reads every file rather than the dependency list.",
+              "type": "boolean"
+            },
+            "warn": {
+              "description": "SPDX identifiers reported as warnings rather than failures, e.g. [\"GPL-3.0-only\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "warn": {
+          "description": "SPDX identifiers reported as a warning rather than an error, e.g. [\"MPL-2.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "control_provenance": {
+      "additionalProperties": false,
+      "description": "Check that a container image is signed by the identity this descriptor expects.",
+      "properties": {
+        "cosign": {
+          "additionalProperties": false,
+          "description": "cosign, published by sigstore.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "notation": {
+          "additionalProperties": false,
+          "description": "notation, published by notaryproject.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "signers": {
+          "description": "Who is expected to have signed what. A signer names itself, the images it covers, and the identity to check against.",
+          "items": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "keyless"
+                ]
+              },
+              {
+                "required": [
+                  "github"
+                ]
+              },
+              {
+                "required": [
+                  "x509"
+                ]
+              }
+            ],
+            "properties": {
+              "github": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "repository",
+                      "workflow",
+                      "ref"
+                    ]
+                  }
+                ],
+                "description": "A GitHub Actions signer written as its parts. Expands to the keyless issuer and identity, which draugr validate prints.",
+                "properties": {
+                  "ref": {
+                    "description": "The git ref the workflow ran at, e.g. \"refs/heads/main\" or \"refs/tags/v3\".",
+                    "type": "string"
+                  },
+                  "repository": {
+                    "description": "The repository whose workflow signs, as owner/name. A job calling a reusable workflow is signed as that workflow's repository, not as the caller's.",
+                    "type": "string"
+                  },
+                  "workflow": {
+                    "description": "The workflow file, e.g. \".github/workflows/release.yml\".",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "images": {
+                "description": "Image references this signer covers, where * matches any run of characters, e.g. [\"ghcr.io/acme/*\"]. An image no signer covers is observed rather than checked.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "keyless": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "issuer"
+                    ]
+                  }
+                ],
+                "description": "A Sigstore keyless signature, identified by who issued the token and which workload it named.",
+                "oneOf": [
+                  {
+                    "required": [
+                      "identity"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "identityRegexp"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "identity": {
+                    "description": "The exact signing identity, e.g. \"https://github.com/acme/ci/.github/workflows/release.yml@refs/tags/v3\". A job calling a reusable workflow is signed as that workflow, not as the caller. Run the control with no signers declared and read it back from --format sarif.",
+                    "type": "string"
+                  },
+                  "identityRegexp": {
+                    "description": "A Go regular expression the identity must match, for a signer covering several workflows. A pattern loose enough to match anything accepts a signature from anybody.",
+                    "type": "string"
+                  },
+                  "issuer": {
+                    "description": "The OIDC issuer, e.g. \"https://token.actions.githubusercontent.com\" for GitHub Actions or your GitLab instance URL for GitLab CI.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "name": {
+                "description": "What to call this signer, e.g. \"our-ci\". Referenced by an image's signedBy.",
+                "type": "string"
+              },
+              "x509": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "required": [
+                      "trustStore",
+                      "subject"
+                    ]
+                  }
+                ],
+                "description": "A Notary Project signature, identified by the certificate it carries and the roots that certificate must chain to. What Azure Pipelines produces with a key in Azure Key Vault, and what an in-house PKI produces.",
+                "properties": {
+                  "subject": {
+                    "description": "The certificate subject to require, as a comma-separated distinguished name, e.g. \"C=US, ST=WA, O=Acme, CN=Acme Release Signing\". Run notation inspect on the image to read the exact string.",
+                    "type": "string"
+                  },
+                  "trustStore": {
+                    "description": "Path to a PEM file of root certificates the signing certificate must chain to, relative to where Draugr runs.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "trustRoot": {
+          "description": "Path to a Sigstore trusted-root JSON file, for a runner that cannot reach the transparency log. Without one, a runner with no egress reports an error rather than a pass.",
+          "type": "string"
+        },
+        "unmatched": {
+          "anyOf": [
+            {
+              "const": "observe",
+              "description": "Report the identity found and expect nothing. Most of what a project runs is published by somebody else, so this is where a policy starts rather than where it ends."
+            },
+            {
+              "const": "warn",
+              "description": "Report an image no signer covers as a warning, without failing the gate on it."
+            },
+            {
+              "const": "fail",
+              "description": "Require every image to be covered by a signer. The end state, once the inventory has been worked through."
+            }
+          ],
+          "default": "observe",
+          "description": "What an image no signer covers is worth. Defaults to observe.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "control_sast": {
+      "additionalProperties": false,
+      "description": "Find patterns in a repo's own code that let somebody in (static analysis).",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "gosec": {
+          "additionalProperties": false,
+          "description": "gosec, published by securego.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "exclude": {
+              "description": "Skip these gosec rules, by ID, e.g. [\"G104\"]. For rules that do not apply to the codebase, a finding you have judged and accepted belongs in exclusions, where it stays in the report marked suppressed.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|G[0-9]{3})$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "include": {
+              "description": "Run only these gosec rules, by ID, e.g. [\"G101\", \"G204\"]. Everything else is skipped.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|G[0-9]{3})$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tags": {
+              "description": "Go build tags to compile with, e.g. [\"integration\"]. Code behind a tag gosec does not build is code it does not analyze.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "semgrep": {
+          "additionalProperties": false,
+          "description": "semgrep, published by semgrep.",
+          "properties": {
+            "config": {
+              "default": "p/default",
+              "description": "Ruleset to run: a Semgrep registry ref (e.g. p/owasp-top-ten), a URL, or a rules file or directory on disk, resolved relative to where Draugr runs. Defaults to p/default.",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "writeAccessInputs": {
+              "anyOf": [
+                {
+                  "const": "lower",
+                  "description": "Rank such a finding P4 and mark it write access only. The default."
+                },
+                {
+                  "const": "report",
+                  "description": "Keep the band its severity gives."
+                }
+              ],
+              "default": "lower",
+              "description": "How a GitHub Actions run-shell-injection finding is ranked where only people with write access to the repository set every value its step inserts: the event's name, the kind of ref, and inputs of a workflow dispatched by hand.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_sca": {
+      "additionalProperties": false,
+      "description": "Find known flaws in the libraries a repo depends on (software composition analysis).",
+      "properties": {
+        "cpeMatches": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding matched only by CPE stays in the report, suppressed with the reason matched by CPE only, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding matched only by CPE is counted, marked cpe."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings Grype matched only through a CPE built from the package's name count: on a package type it has no matcher for, such as dart-pub and pod, and on an Alpine apk package, for a flaw Alpine's own data does not list. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "devDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding in a development dependency stays in the report, suppressed with the reason development dependency, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding in a development dependency is counted, marked dev."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings in development dependencies count. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "grypeFs": {
+          "additionalProperties": false,
+          "description": "grype-fs, published by anchore.",
+          "properties": {
+            "byCve": {
+              "default": true,
+              "description": "Report a finding under its CVE rather than the advisory ID the source used, where a CVE exists. On by default. Turn it off to see the advisory identifier Grype matched on.",
+              "type": "boolean"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "mendSca": {
+          "additionalProperties": false,
+          "description": "mend-sca, published by mend.io.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "productToken": {
+              "description": "The Mend product this component reports into. Required. It identifies a product and grants no access, so it belongs in the descriptor rather than the environment.",
+              "type": "string"
+            },
+            "project": {
+              "description": "Prefix for each Mend project name, \u003cproject\u003e-\u003crepository\u003e. Each repository reports into its own project, suffixed with the paths and an 8-character hash when the component sets paths or ignore. Unset, names start at the repository.",
+              "type": "string"
+            },
+            "resultTimeout": {
+              "default": "10m",
+              "description": "How long to wait for Mend to finish analyzing an upload, e.g. \"15m\". Raise it for large monorepos, where the agent's upload finishes long before the analysis does.",
+              "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+              "type": "string"
+            },
+            "settings": {
+              "description": "Unified Agent configuration keys, passed through verbatim. The agent runs over a checkout already restricted to the component's paths and ignore.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "nonShippingPaths": {
+          "anyOf": [
+            {
+              "const": "report",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, is counted, labeled with the kind of directory, and listed after the findings in shipped code. The default."
+            },
+            {
+              "const": "suppress",
+              "description": "Each finding in a file under a docs, examples or tests directory, or in a Go test file, stays in the report, suppressed with the reason in docs, examples or tests, and out of the counts and the gate."
+            }
+          ],
+          "default": "report",
+          "description": "Whether findings in files under a docs, examples or tests directory count, such as docs/, examples/, tests/ and testdata/ at any depth, and in Go test files, named *_test.go. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "osvScanner": {
+          "additionalProperties": false,
+          "description": "osv-scanner, published by google.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "ownPackages": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding about the project's own package stays in the report, suppressed with the reason \"the project's own package\", and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding about the project's own package is counted, with own beside its package."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings about the project's own package count, such as a package-lock.json's root or a Cargo workspace member. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "providedDependencies": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Each finding in a dependency the runtime provides stays in the report, suppressed with the reason provided by the runtime, and out of the counts and the gate. The default."
+            },
+            {
+              "const": "report",
+              "description": "Each finding in a dependency the runtime provides is counted, marked provided."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether findings in provided and system dependencies, which the runtime supplies, count. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "retirejs": {
+          "additionalProperties": false,
+          "description": "retirejs, published by RetireJS.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "trivyFs": {
+          "additionalProperties": false,
+          "description": "trivy-fs, published by aquasecurity.",
+          "properties": {
+            "dbRepository": {
+              "description": "OCI repositories to pull the vulnerability database from, in priority order. Point it at an internal mirror where the runner cannot reach a public registry.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "detectionPriority": {
+              "anyOf": [
+                {
+                  "const": "precise",
+                  "description": "Pinned versions only. The default."
+                },
+                {
+                  "const": "comprehensive",
+                  "description": "Also a range such as \u003e=1.2 in requirements.txt, read as its minimum version, and Go standard-library vulnerabilities."
+                }
+              ],
+              "default": "precise",
+              "description": "How Trivy decides which version of a dependency is installed.",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "filePatterns": {
+              "description": "More files for an analyzer to read, each analyzer:regex, e.g. [\"pip:requirements-.*\\\\.txt\"]. Trivy's pip analyzer reads only requirements.txt.",
+              "items": {
+                "pattern": "^(.*\\$\\{\\{.*\\}\\}.*|[a-z0-9-]+:.+)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "includeDevDeps": {
+              "default": false,
+              "deprecated": true,
+              "description": "Deprecated: write config.controls.sca.devDependencies instead. true is read as devDependencies: report. Trivy reads development dependencies on every run.",
+              "type": "boolean"
+            },
+            "pkgTypes": {
+              "default": [
+                "os",
+                "library"
+              ],
+              "description": "Which package types to analyze. Defaults to both. Narrow it to [\"library\"] when the OS layer is somebody else's responsibility, a base image maintained by a platform team, so the report covers what this component controls.",
+              "items": {
+                "enum": [
+                  "os",
+                  "library"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resolveMaven": {
+              "default": false,
+              "description": "Fetch each dependency's pom from Maven Central and the repositories the pom names, to read a pom.xml's transitive dependencies. Sends every dependency's coordinates to them. Ignored with --offline.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_secrets": {
+      "additionalProperties": false,
+      "description": "Find passwords and keys committed by accident.",
+      "properties": {
+        "detectSecretsBaselines": {
+          "anyOf": [
+            {
+              "const": "suppress",
+              "description": "Findings on hashes in a detect-secrets baseline stay in the report, suppressed with the reason \"a hash in a detect-secrets baseline\", and out of the counts and the gate."
+            },
+            {
+              "const": "report",
+              "description": "Findings on hashes in a detect-secrets baseline are counted."
+            }
+          ],
+          "default": "suppress",
+          "description": "Whether generic-api-key findings on a hashed_secret line of a .secrets.baseline file count. The line holds the SHA-1 of a value detect-secrets found, not the value. A component's setting replaces the project's.",
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "gitleaks": {
+          "additionalProperties": false,
+          "description": "gitleaks, published by gitleaks.",
+          "properties": {
+            "config": {
+              "description": "Path to a Gitleaks TOML rules file, relative to where Draugr runs, for a ruleset shared across repositories. It replaces each scanned repository's own .gitleaks.toml. Without it, that file applies, or Gitleaks' built-in rules where the repository has none.",
+              "type": "string"
+            },
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "history": {
+              "default": false,
+              "description": "Also scan the repository's commit history, for credentials removed from the tree but still fetchable by anyone who can clone. Off by default: it needs a full clone with every branch and tag, and takes several times as long as a tree scan. On a repository that commits large data many times it can also need tens of GB of memory. paths and ignore lower neither cost.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_threats": {
+      "additionalProperties": false,
+      "description": "Check whether a component's hosts appear on public lists of known-hostile addresses.",
+      "properties": {
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        },
+        "urlhaus": {
+          "additionalProperties": false,
+          "description": "urlhaus, published by abuse.ch.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "virustotal": {
+          "additionalProperties": false,
+          "description": "virustotal, published by VirusTotal (Google).",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is opt-in, so it runs only when set to true.",
+              "type": "boolean"
+            },
+            "requestsPerMinute": {
+              "default": 4,
+              "description": "Override the assumed API allowance. Defaults to the public tier's 4. Raise it only to what your key actually permits, exceeding VirusTotal's limit risks losing access, and their stated penalty for terms violations is a permanent ban.",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "control_tls": {
+      "additionalProperties": false,
+      "description": "Check the certificates and encryption a component's running endpoints offer visitors.",
+      "properties": {
+        "draugrTls": {
+          "additionalProperties": false,
+          "description": "draugr-tls, published by draugr.",
+          "properties": {
+            "enabled": {
+              "description": "Run this scanner. It is a default for this control, so it runs unless set to false.",
+              "type": "boolean"
+            },
+            "expiryErrorDays": {
+              "default": 14,
+              "description": "Report an error when the certificate expires within this many days. Defaults to 14.",
+              "type": "integer"
+            },
+            "expiryWarnDays": {
+              "default": 30,
+              "description": "Report a warning when the certificate expires within this many days. Defaults to 30. Lower it for endpoints with automated renewal so the gate only fires when renewal has failed.",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "enabled": {
+          "description": "Whether this control runs. An entry with no `enabled` key counts as enabled; an absent entry means disabled.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "controllers": {
+      "additionalProperties": false,
+      "description": "Security controls, keyed by name. A control runs only when enabled here (or on a component). Each scanner is configured under its own key inside the control.",
+      "properties": {
+        "cloud": {
+          "$ref": "#/$defs/control_cloud"
+        },
+        "dast": {
+          "$ref": "#/$defs/control_dast"
+        },
+        "headers": {
+          "$ref": "#/$defs/control_headers"
+        },
+        "iac": {
+          "$ref": "#/$defs/control_iac"
+        },
+        "images": {
+          "$ref": "#/$defs/control_images"
+        },
+        "kubernetes": {
+          "$ref": "#/$defs/control_kubernetes"
+        },
+        "licenses": {
+          "$ref": "#/$defs/control_licenses"
+        },
+        "provenance": {
+          "$ref": "#/$defs/control_provenance"
+        },
+        "sast": {
+          "$ref": "#/$defs/control_sast"
+        },
+        "sca": {
+          "$ref": "#/$defs/control_sca"
+        },
+        "secrets": {
+          "$ref": "#/$defs/control_secrets"
+        },
+        "threats": {
+          "$ref": "#/$defs/control_threats"
+        },
+        "tls": {
+          "$ref": "#/$defs/control_tls"
+        }
+      },
+      "type": "object"
+    },
+    "toolSettings": {
+      "additionalProperties": false,
+      "description": "Settings for one tool.",
+      "properties": {
+        "version": {
+          "description": "The version to install, e.g. `0.69.3`.",
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://draugr.dev/schema/draugr.config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The draugr.config.yaml file: settings for the machine or organization running a scan, layered underneath every descriptor it scans. See https://draugr.dev/docs/latest/reference/cli/#draugr-config",
+  "properties": {
+    "cache": {
+      "additionalProperties": false,
+      "description": "Where scan results are reused between runs, and for how long.",
+      "properties": {
+        "dir": {
+          "description": "The directory results are cached in. Unset leaves caching off. Overridden by `--cache-dir`.",
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        },
+        "readOnly": {
+          "description": "Serve cached results without writing new ones. A project file's `false` does not override a `true` set in `~/.draugr/config.yaml`. Overridden by `--cache-read-only`.",
+          "type": "boolean"
+        },
+        "requireDigest": {
+          "description": "Refuse to cache an image named only by a tag, which can be rebuilt under the same name. A project file's `false` does not override a `true` set in `~/.draugr/config.yaml`. Overridden by `--cache-require-digest`.",
+          "type": "boolean"
+        },
+        "ttl": {
+          "description": "How long a cached result stays usable, as a duration such as `24h`. `0s` means no expiry; unset keeps the built-in default. Overridden by `--cache-ttl`.",
+          "pattern": "^\\+?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "controllers": {
+      "$ref": "#/$defs/controllers",
+      "description": "Deprecated: write `controls`. Read as `controls`; `controls` wins where both set a key."
+    },
+    "controls": {
+      "$ref": "#/$defs/controllers",
+      "description": "Default settings for each control, merged underneath a descriptor's `config.controls`, so a project overrides only the keys it names. Settings apply to a control the descriptor turns on, and `enabled: true` in a block turns its control on for a descriptor that leaves it out. The same shape as `config.controls` in a Saga."
+    },
+    "log": {
+      "additionalProperties": false,
+      "description": "What Draugr logs, and in which format.",
+      "properties": {
+        "format": {
+          "description": "How log records are written. Overridden by `--log-format`.",
+          "enum": [
+            "console",
+            "json",
+            "text"
+          ],
+          "type": "string"
+        },
+        "level": {
+          "description": "The least severe level logged. Overridden by `--log-level`.",
+          "enum": [
+            "trace",
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "offline": {
+      "description": "Make no network calls: optional fetches are skipped, and commands that exist to download refuse. A more specific file's `false` does not turn it off. Overridden by `--offline` and `$DRAUGR_OFFLINE`.",
+      "type": "boolean"
+    },
+    "output": {
+      "additionalProperties": false,
+      "description": "How a console report is rendered. A flag on the command line overrides each setting.",
+      "properties": {
+        "evidence": {
+          "description": "Also print what stands behind the verdict: tool provenance, what each control measured against, the scanned revision, and what the run cost. Overridden by `--evidence`.",
+          "type": "boolean"
+        },
+        "offerInstall": {
+          "description": "Whether `draugr scan` on a terminal offers to install the scanners it is missing. Unset means it offers.",
+          "type": "boolean"
+        },
+        "palette": {
+          "anyOf": [
+            {
+              "const": "standard",
+              "description": "The colors of the HTML report and the website. Meant for a dark terminal; its yellow is hard to read on white."
+            },
+            {
+              "const": "light-background",
+              "description": "Amber, blue and crimson in place of yellow, blue-grey and red, readable on white and on dark terminals."
+            }
+          ],
+          "description": "The colors of every command's output on a terminal that announces full color in `$COLORTERM`. Other terminals keep their own sixteen colors.",
+          "type": "string"
+        },
+        "tips": {
+          "description": "Whether a console scan prints its contextual tips and its progress line. Unset means it prints them. Overridden by `--no-tips` and `$DRAUGR_NO_TIPS`.",
+          "type": "boolean"
+        },
+        "top": {
+          "description": "How many rows a console report lists. `0` keeps the command's own default, a cap for `scan` and every row for `diff`. Overridden by `--top`.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "const": "findings",
+              "description": "A row per finding, with what argued with its band underneath."
+            },
+            {
+              "const": "actions",
+              "description": "A row per thing to do, each saying how many findings it clears."
+            },
+            {
+              "const": "compact",
+              "description": "One line per finding."
+            },
+            {
+              "const": "verdict",
+              "description": "The verdict, the count in each band and where the findings went, naming no finding."
+            }
+          ],
+          "description": "What a console report shows. Overridden by `--view`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "publish": {
+      "additionalProperties": false,
+      "description": "Defaults for where a run is delivered.",
+      "properties": {
+        "apiUrl": {
+          "description": "Where the `draugr-api` publisher posts when `$DRAUGR_API_URL` is unset. In a project's draugr.config.yaml it is used only on the origin of `publish.apiUrl` in `~/.draugr/config.yaml`, or one `$DRAUGR_API_ORIGINS` lists. Never holds a token.",
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "scan": {
+      "additionalProperties": false,
+      "description": "How a scan runs on this machine.",
+      "properties": {
+        "jobs": {
+          "description": "How many scan jobs run at once. `0` means one per CPU or per 2 GiB of memory, whichever is fewer. Overridden by `--jobs`.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limitToolThreads": {
+          "description": "Whether each tool's threads and Go build processes are held to its job's share of half the CPUs or one per 4 GiB of memory, whichever is fewer, for less memory and a slower scan. Unset means each tool sizes itself to the machine. Overridden by `--limit-tool-threads`.",
+          "type": "boolean"
+        },
+        "shareWorkers": {
+          "description": "Whether Semgrep's analysis processes and Trivy's files in flight are held to each job's share of the bound `limitToolThreads` applies, for less memory and CPU and a slower scan, and turns that limit on. Unset means each tool sizes its own pool. Overridden by `--share-workers`.",
+          "type": "boolean"
+        },
+        "toolMemory": {
+          "description": "The most resident memory one tool may use, with the processes it starts, before Draugr stops it and fails its control, as a whole number of KiB, MiB, GiB or TiB such as `8GiB`. Enforced on Linux only. Unset or `0` means no bound. Overridden by `--tool-memory`.",
+          "pattern": "^(0|[0-9]+(KiB|MiB|GiB|TiB))$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "tools": {
+      "additionalProperties": false,
+      "description": "The version of each external tool `draugr tools install` provisions, keyed by tool name.",
+      "properties": {
+        "cosign": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "gitleaks": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "gosec": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "govulncheck": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "grype": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "kube-bench": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "notation": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "nuclei": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "osv-scanner": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "retire": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "semgrep": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "syft": {
+          "$ref": "#/$defs/toolSettings"
+        },
+        "trivy": {
+          "$ref": "#/$defs/toolSettings"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "title": "Draugr configuration",
+  "type": "object"
+}

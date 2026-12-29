@@ -9,7 +9,6 @@ package surfaces
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/draugr-dev/draugr/internal/english"
 	"github.com/draugr-dev/draugr/pkg/saga"
@@ -26,18 +25,19 @@ import (
 // because something noticed the service exists is not a decision Draugr gets to make on someone's
 // behalf.
 var Controls = map[string][]string{
-	"repositories":   {"sca", "secrets", "sast", "iac"},
-	"images":         {"images"},
-	"hosts":          {"headers", "tls"},
-	"infrastructure": {"infrastructure"},
+	"repositories": {"sca", "secrets", "sast", "iac"},
+	"images":       {"images"},
+	"hosts":        {"headers", "tls"},
+	"kubernetes":   {"kubernetes"},
+	"cloud":        {"cloud"},
 }
 
 // NeverSuggested names controls that examine a surface and are never turned on for anybody.
 //
-// Two questions, two answers. "What should a descriptor enable for this" must not answer dast, and
-// "what is looking at this" must, because a host nothing is testing is a host nothing is testing
-// however the omission came about. Reporting coverage from the enabling list described a host as
-// covered by two controls when three exist.
+// Listed in a gap when they are off, so a gap names every control that would look at the surface.
+// They do not cover it. dast probes a service for vulnerabilities and leaves the response headers
+// and the TLS configuration to headers and tls, down to skipping its own header templates, so a
+// host with dast on and both of those off has headers and TLS nobody checked.
 var NeverSuggested = map[string][]string{
 	"hosts": {"dast"},
 }
@@ -58,8 +58,10 @@ func ComponentHas(c *saga.Component, surface string) bool {
 		return len(c.Images) > 0
 	case "hosts":
 		return len(c.Hosts) > 0
-	case "infrastructure":
-		return len(c.Infrastructure) > 0
+	case "kubernetes":
+		return len(c.Kubernetes) > 0
+	case "cloud":
+		return len(c.Cloud) > 0
 	}
 	return false
 }
@@ -68,8 +70,8 @@ func ComponentHas(c *saga.Component, surface string) bool {
 type Gap struct {
 	// Component and Surface name what was declared and went unexamined.
 	Component, Surface string
-	// Controls are the ones that would have looked at it, every one of them off. Partial cover is
-	// still cover, so a gap is only a gap when none of them is enabled.
+	// Controls are the ones that would have looked at it and are off: every control Controls maps the
+	// surface to, and any NeverSuggested one that is off too.
 	Controls []string
 }
 
@@ -90,22 +92,71 @@ func Gaps(model *saga.Model) []Gap {
 			if !ComponentHas(c, surface) {
 				continue
 			}
-			all := examine(surface)
+			// Partial cover among the controls Controls maps the surface to is still cover: one of them
+			// enabled means someone is looking at what they look at. A NeverSuggested control looks at
+			// something else, so it is named when off and covers nothing when on.
+			if covered(c, surface, model.Config) {
+				continue
+			}
 			var off []string
-			for _, name := range all {
+			for _, name := range examine(surface) {
 				if !c.ControllerEnabled(name, model.Config) {
 					off = append(off, name)
 				}
 			}
-			// Partial cover is still cover: one enabled control means someone is looking, and that
-			// includes the case where the only one off is the one Draugr would never have
-			// suggested.
-			if len(off) == len(all) {
-				out = append(out, Gap{Component: c.Name, Surface: surface, Controls: off})
+			out = append(out, Gap{Component: c.Name, Surface: surface, Controls: off})
+		}
+	}
+	return out
+}
+
+// Off is a control that is off for a surface components declare, where another control examines
+// that surface, so it is no gap. A suggestion rather than a caveat: the surface is being looked at,
+// and the control is one more way of looking.
+type Off struct {
+	Control, Surface string
+	// Components are the components that declare the surface and have the control off, in the
+	// descriptor's order.
+	Components []string
+}
+
+// OffControls names each control that is off for a surface a component declares, beside another
+// control that examines it, grouped by control and surface. A surface no suggested control examines
+// is a gap, which Gaps reports with every control off, and is left out here so a reader is told once.
+func OffControls(model *saga.Model) []Off {
+	var out []Off
+	at := map[string]int{}
+	for i := range model.Components {
+		c := &model.Components[i]
+		for _, surface := range sortedKeys(Controls) {
+			if !ComponentHas(c, surface) || !covered(c, surface, model.Config) {
+				continue
+			}
+			for _, name := range examine(surface) {
+				if c.ControllerEnabled(name, model.Config) {
+					continue
+				}
+				key := name + "\x00" + surface
+				if j, ok := at[key]; ok {
+					out[j].Components = append(out[j].Components, c.Name)
+					continue
+				}
+				at[key] = len(out)
+				out = append(out, Off{Control: name, Surface: surface, Components: []string{c.Name}})
 			}
 		}
 	}
 	return out
+}
+
+// covered reports whether one of the controls Controls maps the surface to is on for the component.
+func covered(c *saga.Component, surface string, cfg saga.Config) bool {
+	for _, name := range Controls[surface] {
+		if c.ControllerEnabled(name, cfg) {
+			return true
+		}
+	}
+	return false
 }
 
 // Uncovered is Gaps as sentences, for a caller with one line to say it in.
@@ -123,21 +174,10 @@ func Uncovered(model *saga.Model) []string {
 	out := make([]string, 0, len(gaps))
 	for _, g := range gaps {
 		out = append(out, fmt.Sprintf("%s declares the %s surface, and the %s %s not enabled",
-			g.Component, g.Surface, andList(g.Controls),
+			g.Component, g.Surface, english.And(g.Controls),
 			english.Choose(len(g.Controls), "control is", "controls are")))
 	}
 	return out
-}
-
-// andList joins names the way a sentence does, so three of them do not read as a chain of ands.
-func andList(names []string) string {
-	switch len(names) {
-	case 0:
-		return ""
-	case 1:
-		return names[0]
-	}
-	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
 // sortedKeys returns a map's keys in order, so the list is stable between runs.
@@ -150,19 +190,21 @@ func sortedKeys[V any](m map[string][]V) []string {
 	return out
 }
 
-// EnableControls turns on the controls the discovered components can be checked with.
+// EnableControls turns on the controls that check the surfaces a survey found, given the components
+// it found. A component the descriptor holds and the survey did not find brings none: a control left
+// out for it may have been left out on purpose.
 //
 // Only controls the descriptor says nothing about are touched. A control someone set, including
-// one they set to `enabled: false`. Is left exactly as it is, because `--merge` runs against a
+// one they set to `enabled: false`, is left exactly as it is, because `--merge` runs against a
 // descriptor people edit, and a survey that re-enabled something you had switched off would be a
 // worse failure than the one this fixes.
 //
 // Returns the controls it added, so the command can say what it did rather than changing the
 // descriptor silently.
-func EnableControls(model *saga.Model) []string {
+func EnableControls(model *saga.Model, found []saga.Component) []string {
 	wanted := map[string]bool{}
-	for i := range model.Components {
-		c := &model.Components[i]
+	for i := range found {
+		c := &found[i]
 		for surface, controls := range Controls {
 			if !ComponentHas(c, surface) {
 				continue

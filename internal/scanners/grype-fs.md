@@ -8,7 +8,7 @@ order: 80
 # Scanner: `grype-fs`
 
 - **Control:** `sca`
-- **Tool:** [Anchore Grype](https://github.com/anchore/grype), `grype dir:<checkout> -q -o sarif`
+- **Tool:** [Anchore Grype](https://github.com/anchore/grype), `grype dir:<checkout> -o sarif`
 - **Status:** ✅ implemented, **opt-in** (Trivy runs by default)
 - **Targets:** source repositories
 - **License / terms:** see [license, terms and what is sent](#license-terms-and-what-is-sent)
@@ -62,6 +62,8 @@ language-ecosystem finding under the advisory that described it, `GHSA-8q59-q68h
 reports the CVE for the same flaw. Since this scanner is meant to run *beside* Trivy, leaving that
 alone would make one vulnerability arrive under two identities, count twice, and slip past an
 exclusion someone wrote against the CVE. Set `byCve: false` to see the identifier Grype matched on.
+KEV and EPSS still read the CVE Grype relates to that identifier, and the row names it beside its
+mark.
 
 **No filtering flags.** `--fail-on`, `--only-fixed`, `--ignore-states` and `--exclude` all drop
 findings inside the tool, where Draugr cannot mark them suppressed or record who accepted them.
@@ -70,8 +72,66 @@ findings inside the tool, where Draugr cannot mark them suppressed or record who
 **It writes an inventory beside its SARIF.** Grype's SARIF names no file it read without a
 finding, so the scan also asks for `-o cyclonedx-json` into a temporary file and counts the
 `syft:location` paths in it. Those are the files the report counts as read, and every other
-dependency file in the checkout is listed under **Unread**, see [`sca`](../controllers/sca.md#unread).
-A run that writes no inventory is an error rather than a scan that read nothing.
+dependency file in the checkout is listed as unread, see [`sca`](../controllers/sca.md#unread).
+Each package in it with a package URL, other than an operating system's, is listed at the first
+file it was found in, so [dependency health](../../docs/reference/saga-schema.md#dependency-health-configdependencyhealth)
+asks about it whether or not it has a finding. A run that writes no inventory is an error rather
+than a scan that read nothing.
+
+**Every `pom.xml` it reads is read in part.** Grype reads the dependencies a pom declares and none
+of their own poms, and its configuration has no setting that changes this. A dependency whose
+version comes from a parent POM or BOM that Grype could not read is left out of the inventory, so
+the inventory cannot show a pom read in full. Each pom is listed as `transitive dependencies not
+read by Grype`, a reason that names no action because none clears it. Where
+[`trivy-fs`](trivy-fs.md) read the same pom in part, the row shows Trivy's reason instead, which
+names the action that clears it, and where Trivy read the pom in full the row clears, see
+[`sca`](../controllers/sca.md#unread).
+
+**Each finding's package is read from Grype's JSON report.** Grype's SARIF states a package once
+per advisory and package name, and a lockfile often holds one package at several versions, each a
+match of the same advisory. The version, fixed version and package URL therefore come from the
+finding's own entry in the JSON report the same run writes, which is what correlates it with
+Trivy's copy at that version. A finding with no entry there takes the package the SARIF states only
+where it is that finding's version, and otherwise carries none. [`grype`](grype.md) reads image
+findings the same way.
+
+**Development dependencies take Trivy's mark.** Grype marks no development dependency. A Grype
+finding takes the `dev` mark from [`trivy-fs`](trivy-fs.md)'s finding about the same package in the
+same file, and `config.controls.sca.devDependencies` decides whether it counts; see
+[Development dependencies](../../docs/reference/saga-schema.md#development-dependencies).
+
+**Draugr reads each dependency's scope from the `pom.xml`.** Grype reports every dependency a `pom.xml` declares, with no
+scope. Draugr reads the scope from the pom: a finding on a `test` dependency is marked `dev`, and one
+on a `provided` or `system` dependency is marked `provided`, which
+`config.controls.sca.providedDependencies` decides; see
+[Provided dependencies](../../docs/reference/saga-schema.md#provided-dependencies).
+[`trivy-fs`](trivy-fs.md) reports none of these dependencies, because Trivy's pom parser leaves them
+out.
+
+**Draugr names every `pom.xml` that declares a vulnerable package.** Syft, which Grype reads
+packages through, lists a package that several poms declare at one version once, at one of them.
+Draugr reads the version each pom Grype read declares for the package, from the dependency, a
+property, or the same pom's `dependencyManagement`, and gives every pom that declares the same
+version the finding and the package. A pom whose version for the package comes from a parent POM or
+a BOM is not named, because the checkout does not say which version it resolves to.
+
+**Draugr marks a match Grype made only through a CPE.** For a package type with no matcher of its
+own, such as `dart-pub` and `pod`, and for an Alpine `apk` package, Grype matches a CPE built from
+the package's name and version, so a package named like a product takes that product's advisories.
+Draugr reads the match details from
+Grype's JSON report and marks a finding whose every match is such a CPE match `cpe`, which
+`config.controls.sca.cpeMatches` decides; see
+[CPE matches](../../docs/reference/saga-schema.md#cpe-matches). A binary Grype identified by its
+contents is not marked.
+
+**Grype reports the project's own package as a dependency.** Through Syft, it reports a
+`package-lock.json`'s root and each member of a Cargo workspace, and matches each against the
+advisories of a published package with the same name. Draugr reads the dependency file in the
+checkout and marks each finding about one of the project's own packages `own`, which
+`config.controls.sca.ownPackages` decides; see
+[Own packages](../../docs/reference/saga-schema.md#own-packages). Grype gives a workspace member no
+package URL, so its finding is not counted as one with [`trivy-fs`](trivy-fs.md)'s finding about the
+same flaw.
 
 **One scan per repository.** A component may hold several, and each is scanned and attributed
 separately, findings from two repositories that share a path stay two findings.
@@ -80,8 +140,10 @@ separately, findings from two repositories that share a path stay two findings.
 
 A match that an `ignore:` rule in the repository's `.grype.yaml` set aside is reported suppressed
 with `origin: scanner`, `.grype.yaml` as its source, and the rule's `reason`. Grype runs at the root
-of the checkout, and a checkout scoped by `paths:` keeps that file, so a rule in it applies to every
-component the repository holds. `.grype/config.yaml` is read only from a checkout with no `paths:`.
+of the checkout, and a checkout scoped by `paths:` keeps that file and `.grype/config.yaml`, so a
+rule in either applies to every component the repository holds. A pull request that adds or edits
+either file is held to its base until it merges, as [`draugr
+diff`](../../docs/reference/cli.md#draugr-diff-basesarif-headsarif) describes.
 [`grype`](grype.md#exclusions) has how the excluded matches are read, and what is not reported.
 
 ## The database
@@ -122,5 +184,8 @@ account, no key, no telemetry.
 
 ## Data
 
-The **vulnerability database**, from `grype.anchore.io`. The same copy `grype` reads, warmed
-once per run.
+The **vulnerability database**, from `grype.anchore.io`. The same copy `grype` reads,
+downloaded once per run and read once before the first scan.
+
+Grype runs with `GRYPE_CHECK_FOR_APP_UPDATE=false`, so a scan never asks
+`toolbox-data.anchore.io` whether a newer Grype exists.

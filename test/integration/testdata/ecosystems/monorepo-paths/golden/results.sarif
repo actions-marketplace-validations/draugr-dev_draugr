@@ -15,6 +15,38 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-paths\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-paths\",\"paths\":[\"services/api\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-paths\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-paths\",\"paths\":[\"services/web\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./monorepo-paths",
               "revision": "<cleared>"
@@ -60,18 +92,22 @@
             "text": "aws-access-token has detected secret for file services/api/deploy/aws.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "api",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -100,8 +136,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -109,6 +147,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -137,8 +176,10 @@
           "properties": {
             "component": "api",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-eval"
@@ -162,18 +203,22 @@
             "text": "aws-access-token has detected secret for file services/web/deploy/aws.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "web",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -202,8 +247,10 @@
           "properties": {
             "component": "web",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -211,6 +258,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -239,8 +287,10 @@
           "properties": {
             "component": "web",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-paths",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-eval"

@@ -1,4 +1,172 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "5e34096b9ae1f7ff",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "Dockerfile",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "DS-0002"
+      ],
+      "severity": "high",
+      "summary": "Specify at least 1 USER command in Dockerfile with non-root user as argument",
+      "title": "Fix DS-0002 “Image user should not be 'root'”",
+      "where": [
+        "Dockerfile:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "47551b084382262a",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 7,
+          "path": "deploy/chart/templates/deployment.yaml",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "KSV-0009"
+      ],
+      "severity": "high",
+      "summary": "Deployment 'app' should not set 'spec.template.spec.hostNetwork' to true",
+      "title": "Fix KSV-0009 “Access to host network”",
+      "where": [
+        "deploy/chart/templates/deployment.yaml:7"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "ce4821349db9e107",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 24,
+          "path": "deploy/k8s/deployment.yaml",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "KSV-0017"
+      ],
+      "severity": "high",
+      "summary": "Container 'app' of Deployment 'app' should set 'securityContext.privileged' to false",
+      "title": "Fix KSV-0017 “Privileged”",
+      "where": [
+        "deploy/k8s/deployment.yaml:24"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "a5182d83d55aba38",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 10,
+          "path": "deploy/terraform/main.tf",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "AWS-0107"
+      ],
+      "severity": "high",
+      "summary": "Security group rule allows unrestricted ingress from any IP address.",
+      "title": "Fix AWS-0107 “Security groups should not allow unrestricted ingress to…”",
+      "where": [
+        "deploy/terraform/main.tf:10"
+      ]
+    },
+    {
+      "clears": 2,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "161bacf04b155939",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 26,
+          "path": "deploy/chart/templates/deployment.yaml",
+          "repository": "./iac"
+        },
+        {
+          "kind": "file",
+          "line": 24,
+          "path": "deploy/k8s/deployment.yaml",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P2",
+      "ruleIds": [
+        "KSV-0125"
+      ],
+      "severity": "medium",
+      "summary": "Container app in deployment app (namespace: null) uses an image from an untrusted registry. · +1 more",
+      "title": "Fix KSV-0125 “Restrict container images to trusted registries”",
+      "where": [
+        "deploy/chart/templates/deployment.yaml:26",
+        "deploy/k8s/deployment.yaml:24"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "iac",
+      "control": "iac",
+      "findings": "<cleared>",
+      "id": "17f8923b3f454dbc",
+      "kind": "infrastructure",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "Dockerfile",
+          "repository": "./iac"
+        }
+      ],
+      "priority": "P3",
+      "ruleIds": [
+        "DS-0026"
+      ],
+      "severity": "low",
+      "summary": "Add HEALTHCHECK instruction in your Dockerfile",
+      "title": "Fix DS-0026 “No HEALTHCHECK defined”",
+      "where": [
+        "Dockerfile:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "iac": {}
+  },
   "controls": [
     {
       "errors": 4,
@@ -10,6 +178,16 @@
       "total": 7,
       "verdict": "fail",
       "warnings": 2
+    }
+  ],
+  "dependencyFiles": [
+    {
+      "component": "iac",
+      "control": "iac",
+      "read": 5,
+      "scanners": [
+        "trivy-config"
+      ]
     }
   ],
   "descriptor": {
@@ -24,6 +202,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -60,7 +243,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "iac"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./iac"
+    }
+  ],
   "verdict": "fail"
 }

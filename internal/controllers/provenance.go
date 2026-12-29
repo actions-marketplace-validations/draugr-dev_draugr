@@ -23,6 +23,7 @@ const (
 	subjectKey    = "subject"
 	unmatchedKey  = "unmatched"
 	trustRootKey  = "trustRoot"
+	declaredKey   = "declared"
 )
 
 // Unmatched is what an image no signer covers is worth.
@@ -68,6 +69,11 @@ func (Provenance) Info() plugin.ControllerInfo {
 // that applies only under a prefix is a scoped rule, and the scope belongs on the thing it scopes.
 // It also keeps the control out of deciding which images are "ours", a judgment it would get wrong
 // on a surveyed cluster, where every image arrives with no `builtBy` and reads as self-built.
+//
+// What a signer has to declare, one trust model and the parts that model needs, is written in
+// oneOf and allOf, which an editor reads and plugin.ValidateConfig does not. The controller refuses
+// the same signers when it reads them, with a message saying what a missing part would match, and a
+// second, generic message beside it would only repeat it less usefully.
 var provenanceOptionSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -78,6 +84,11 @@ var provenanceOptionSchema = json.RawMessage(`{
         "type": "object",
         "additionalProperties": false,
         "required": ["name"],
+        "oneOf": [
+          {"required": ["keyless"]},
+          {"required": ["github"]},
+          {"required": ["x509"]}
+        ],
         "properties": {
           "name": {
             "type": "string",
@@ -92,6 +103,11 @@ var provenanceOptionSchema = json.RawMessage(`{
             "type": "object",
             "additionalProperties": false,
             "description": "A Sigstore keyless signature, identified by who issued the token and which workload it named.",
+            "allOf": [{"required": ["issuer"]}],
+            "oneOf": [
+              {"required": ["identity"]},
+              {"required": ["identityRegexp"]}
+            ],
             "properties": {
               "issuer": {
                 "type": "string",
@@ -111,6 +127,7 @@ var provenanceOptionSchema = json.RawMessage(`{
             "type": "object",
             "additionalProperties": false,
             "description": "A Notary Project signature, identified by the certificate it carries and the roots that certificate must chain to. What Azure Pipelines produces with a key in Azure Key Vault, and what an in-house PKI produces.",
+            "allOf": [{"required": ["trustStore", "subject"]}],
             "properties": {
               "trustStore": {
                 "type": "string",
@@ -126,6 +143,7 @@ var provenanceOptionSchema = json.RawMessage(`{
             "type": "object",
             "additionalProperties": false,
             "description": "A GitHub Actions signer written as its parts. Expands to the keyless issuer and identity, which draugr validate prints.",
+            "allOf": [{"required": ["repository", "workflow", "ref"]}],
             "properties": {
               "repository": {
                 "type": "string",
@@ -146,6 +164,7 @@ var provenanceOptionSchema = json.RawMessage(`{
     },
     "unmatched": {
       "type": "string",
+      "default": "observe",
       "description": "What an image no signer covers is worth. Defaults to observe.",
       "anyOf": [
         {"const": "observe", "description": "Report the identity found and expect nothing. Most of what a project runs is published by somebody else, so this is where a policy starts rather than where it ends."},
@@ -233,6 +252,7 @@ func (Provenance) Plan(model saga.Model, comp *saga.Component) ([]plugin.ScanJob
 			// none of the others, because a scanner's schema is closed and a key it has no use
 			// for would fail the job rather than be ignored.
 			cfg["signer"] = e.Name
+			cfg[declaredKey] = signerNames(signers)
 			switch want {
 			case notationScanner:
 				cfg[trustStoreKey], cfg[subjectKey] = e.TrustStore, e.Subject
@@ -281,6 +301,7 @@ func (Provenance) Aggregate(reports []sarif.Report) (plugin.ControlResult, error
 func provenanceAccount(reports []sarif.Report) []sarif.Provenance {
 	signers := map[string]bool{}
 	verifiers := map[string]bool{}
+	declared := map[string]bool{}
 	var images, byDigest, unsigned, verified, observedCount int
 	var observed []string
 	for _, rep := range reports {
@@ -295,6 +316,15 @@ func provenanceAccount(reports []sarif.Report) []sarif.Provenance {
 				case f.Key == "signer" && f.Value != "" && f.Value != "no signer declared":
 					signers[f.Value] = true
 					verified++
+				case f.Key == declaredKey:
+					// Each job names the signers its component is judged by, the project's and its
+					// own, so the union over the jobs is every signer the run was measured against.
+					var names []string
+					if json.Unmarshal([]byte(f.Value), &names) == nil {
+						for _, name := range names {
+							declared[name] = true
+						}
+					}
 				case f.Key == "pinned" && f.Value == "digest":
 					byDigest++
 				case f.Key == "observed" && strings.HasSuffix(f.Value, "\tunsigned"):
@@ -309,10 +339,15 @@ func provenanceAccount(reports []sarif.Report) []sarif.Provenance {
 	if images == 0 {
 		return nil
 	}
+	// A signer that matched an image is declared by definition, so it counts even where a verifier
+	// did not hand the declared names back.
+	for name := range signers {
+		declared[name] = true
+	}
 
 	// The shape the other controls in this block use: what was covered, over what, and the one
 	// qualifier that changes how much the coverage is worth. `coverage` and `scope` are the
-	// infrastructure control's own keys, carrying the same meaning here.
+	// kubernetes control's own keys, carrying the same meaning here.
 	//
 	// Counts, not lists. The things worth saying grow with the descriptor: an identity is about
 	// ninety-five characters and a project can declare a dozen signers over twenty images. Written
@@ -320,7 +355,7 @@ func provenanceAccount(reports []sarif.Report) []sarif.Provenance {
 	// it had at exactly the sizes where it mattered. A count says the same thing at any size.
 	fields := []sarif.Field{
 		{Key: "coverage", Value: describeCoverage(images, verified, observedCount, unsigned)},
-		{Key: "scope", Value: describeScope(len(signers))},
+		{Key: "scope", Value: describeScope(len(declared), len(signers))},
 	}
 	// Said whether or not anything failed. A green verdict over images named by tag is a weaker
 	// statement than it looks, and this is the line that says so. Stated as what is pinned rather
@@ -384,15 +419,33 @@ func splitObserved(note string) (ref, subject, issuer string) {
 	return parts[0], parts[1], parts[2]
 }
 
-// describeScope is how much of a policy the run was measured against.
+// describeScope is how much of a policy the run was measured against: how many signers were
+// declared, and, where some of them match none of the images, how many do.
 //
-// The count rather than the names. A signer's identity answers a different question, "which one
+// The second count is what keeps a pattern that matches nothing visible. Counted only from the
+// signers that matched an image, a descriptor whose every pattern missed would read as one with no
+// signers at all, and its reader would go looking for a block that is there.
+//
+// Counts rather than names. A signer's identity answers a different question, "which one
 // refused", and that one is answered on the finding, beside the image it refused.
-func describeScope(signers int) string {
-	if signers == 0 {
+func describeScope(declared, matching int) string {
+	switch {
+	case declared == 0:
 		return "no signers declared"
+	case matching == declared:
+		return english.Count(declared, "signer")
+	default:
+		return fmt.Sprintf("%s, %d matching an image", english.Count(declared, "signer"), matching)
 	}
-	return english.Count(signers, "signer")
+}
+
+// signerNames lists the names of the signers a component is judged by, for the job to hand back.
+func signerNames(signers []signer) []string {
+	names := make([]string, 0, len(signers))
+	for _, s := range signers {
+		names = append(names, s.Name)
+	}
+	return names
 }
 
 // describeCoverage says what happened to the images, in the vocabulary the control uses: an image
@@ -433,8 +486,18 @@ func describePinning(byDigest, total int) string {
 // Each of them fails the same way without this, and it is the way that matters: no expectation
 // resolves, the image falls through to observed, and the scan passes having verified nothing. A
 // control that reports a pass it did not establish is worse than one that is not there.
+//
+// A signer declared under config.controls is resolved again for every component that inherits it,
+// and fails the same way each time, so a problem already found is reported once.
 func (Provenance) Validate(model saga.Model) []error {
 	var problems []error
+	seen := map[string]bool{}
+	report := func(err error) {
+		if !seen[err.Error()] {
+			seen[err.Error()] = true
+			problems = append(problems, err)
+		}
+	}
 	problems = append(problems, noScannerLevelExpectation("config.controls", model.Config.Controls)...)
 	for i := range model.Components {
 		comp := &model.Components[i]
@@ -442,12 +505,12 @@ func (Provenance) Validate(model saga.Model) []error {
 			fmt.Sprintf("components[%q].controls", comp.Name), comp.Controls)...)
 		signers, err := provenanceSigners(model, comp)
 		if err != nil {
-			problems = append(problems, err)
+			report(err)
 			continue
 		}
 		for _, img := range comp.Images {
 			if _, err := signerFor(signers, img); err != nil {
-				problems = append(problems, fmt.Errorf("components[%q].controls.%s: %w", comp.Name, provenanceControl, err))
+				report(fmt.Errorf("components[%q].controls.%s: %w", comp.Name, provenanceControl, err))
 			}
 		}
 	}
@@ -464,7 +527,7 @@ func (Provenance) Validate(model saga.Model) []error {
 // touching the signer that appears to govern it. Plan overwrites all of them on every job, so this
 // refuses a key that would do nothing rather than one that would do harm, which is the right order
 // to build the two guarantees in.
-var controlSetKeys = []string{"signer", "issuer", "identity", "identityRegexp", unmatchedKey, trustRootKey}
+var controlSetKeys = []string{"signer", "issuer", "identity", "identityRegexp", unmatchedKey, trustRootKey, declaredKey}
 
 // noScannerLevelExpectation refuses a control-set key written under a scanner's own block.
 func noScannerLevelExpectation(where string, controls map[string]saga.ControllerSettings) []error {
@@ -715,13 +778,18 @@ func signerFor(signers []signer, img saga.Image) (*signer, error) {
 		return nil, fmt.Errorf("image %q is signed by %q, which no signer declares (%s)",
 			img.Image, img.SignedBy, declaredSigners(signers))
 	}
+	// The image as declared, and by its repository and digest where it declares one beside a tag.
+	// Both name the artifact that is verified, and a pattern written in either spelling covers it.
+	// Matched against `image` alone, a signer naming the digest, as `draugr survey provenance`
+	// writes one, would cover nothing, and the image would be observed rather than checked.
+	spellings := []string{img.Image}
+	if pinned := img.PinnedRef(); pinned != img.Image {
+		spellings = append(spellings, pinned)
+	}
 	var matched []*signer
 	for i := range signers {
-		for _, pattern := range signers[i].Images {
-			if saga.WildcardMatch(pattern, img.Image) {
-				matched = append(matched, &signers[i])
-				break
-			}
+		if coversAny(signers[i].Images, spellings) {
+			matched = append(matched, &signers[i])
 		}
 	}
 	switch len(matched) {
@@ -740,6 +808,18 @@ func signerFor(signers []signer, img saga.Image) (*signer, error) {
 	sort.Strings(names)
 	return nil, fmt.Errorf("image %q is covered by more than one signer (%s); narrow the patterns, or name one with signedBy",
 		img.Image, strings.Join(names, ", "))
+}
+
+// coversAny reports whether any of a signer's patterns matches any of the names an image goes by.
+func coversAny(patterns, names []string) bool {
+	for _, pattern := range patterns {
+		for _, name := range names {
+			if saga.WildcardMatch(pattern, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // declaredSigners names what is available, for an error about a name that is not.

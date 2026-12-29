@@ -12,10 +12,11 @@ order: 10
   its response headers against the OWASP Secure Headers guidance.
 - **Status:** ✅ implemented
 - **Target:** a running endpoint (`HostTarget`), a component's `hosts:`
-- **Effects:** `network` (sends an HTTP GET to the endpoint and follows its redirects)
+- **Effects:** `network` (sends an HTTP GET to the endpoint and follows its redirects, and sends it again at TLS 1.2 alone when the TLS handshake is reset, closed or times out)
 - **License / terms:** native Draugr code (Apache-2.0). [OWASP Secure Headers
   Project](https://owasp.org/www-project-secure-headers/) is a **reference only**, no code or
   data is bundled.
+- **Video:** [Saga: security headers, read for what they allow](https://youtu.be/-ifG8jhG38s) (1:35)
 
 ## What it does
 
@@ -34,6 +35,39 @@ checklist is **tuned by the host's `type`** so browser-only headers aren't flagg
 Severities: missing hardening headers → `warning`; softer recommendations and
 information-disclosure → `note`; wildcard CORS with credentials → `error`. See the
 [HTTP security headers glossary entry](../../docs/reference/glossary.md#http-security-headers).
+
+If the final response has a non-2xx status, the scanner still evaluates its headers. The
+`unread-checks` caveat names the endpoint and HTTP status so the findings can be read in context.
+
+### A handshake that fails
+
+When the TLS handshake is reset, closed or times out, the scanner sends the request once more with
+TLS 1.2 as the highest version it offers, and judges the headers it gets back. Some servers, and the
+firewalls and load balancers in front of them, drop a handshake that offers TLS 1.3's post-quantum
+key exchange and accept one that does not, and a TLS 1.2 handshake does not offer it. A handshake
+that fails on the certificate is not sent again this way; the next section covers it, and the second
+request follows the same rule. When the second request fails too, the control ends in `ERROR` with
+both requests' errors, the second after `retried at TLS 1.2`. The second request can add up to 15
+seconds, or 30 when the certificate fallback also runs.
+
+### A certificate that fails verification
+
+The request verifies the server's certificate. When it fails only on that certificate (expired or
+not yet valid, from an authority the system does not trust, or issued for another name) and the
+same run's [`tls`](../controllers/tls.md) control has a job on the same URL in the same component,
+the scanner asks again without verifying it and evaluates the headers it gets back. `tls` reports
+the certificate as a finding, with its fix, so `headers` gives its own answer rather than ending
+in `ERROR` over the same fact.
+
+The decision is made from what the run plans, before any job starts. If the `tls` job for that URL
+then fails, on a timeout or a canceled run, `tls` shows `ERROR` and no finding describes the
+certificate, while the headers judged past it still stand. Read a `headers` result beside a `tls`
+error on the same host with that in mind.
+
+Only the declared host and port are read that way. A redirect to any other endpoint is verified as
+usual, since nothing in the run reports that one's certificate. Without `tls` in the run, a refused
+handshake, or an unsupported protocol, the fetch's error stands and the control ends in `ERROR`.
+The request carries no credential, so none reaches a server whose certificate failed: a host declared with a user and password in its URL keeps the error instead. It goes straight to the host, as the `tls` control does, and not through a proxy set in the environment, so the certificate it reads past is the one `tls` reports.
 
 ### Grading the Content-Security-Policy
 

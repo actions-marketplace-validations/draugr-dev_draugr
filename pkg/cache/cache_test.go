@@ -102,7 +102,7 @@ func TestLocalCompressesEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	//nolint:gosec // a path under the test's own temp dir
+	// #nosec G304 -- a path under the test's own temp dir
 	stored, err := os.ReadFile(filepath.Join(dir, "k"+entrySuffix))
 	if err != nil {
 		t.Fatal(err)
@@ -323,5 +323,161 @@ func TestLocalPutReportsAnUnwritableDirectory(t *testing.T) {
 	}
 	if err := NewLocal(filepath.Join(file, "sub"), 0).Put("k", sampleReport()); err == nil {
 		t.Error("Put under a path that is a file returned no error")
+	}
+}
+
+// A finding's score survives the disk, so a cached run ranks a critical as critical. A score that
+// was absent stays absent, and one of zero stays a score.
+func TestLocalKeepsWhichResultsCarryAScore(t *testing.T) {
+	c := NewLocal(t.TempDir(), 0)
+	report := sarif.Report{Tool: "prowler", Results: []sarif.Result{
+		{RuleID: "critical", Level: sarif.LevelError, Score: 9.5, HasScore: true},
+		{RuleID: "unscored", Level: sarif.LevelWarning},
+		{RuleID: "zero", Level: sarif.LevelNote, Score: 0, HasScore: true},
+	}}
+	if err := c.Put("k", report); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("miss")
+	}
+	for i, want := range []bool{true, false, true} {
+		if got.Results[i].HasScore != want {
+			t.Errorf("%s: HasScore = %v, want %v", got.Results[i].RuleID, got.Results[i].HasScore, want)
+		}
+	}
+	if got.Results[0].Severity("") != sarif.SeverityCritical {
+		t.Errorf("a cached 9.5 is %s, want critical", got.Results[0].Severity(""))
+	}
+}
+
+// A finding's `uses:` reference survives the disk, so a cached run shows the same folded row as the
+// run that stored it. A result with none stays without one.
+func TestLocalKeepsEachResultsUsesReference(t *testing.T) {
+	c := NewLocal(t.TempDir(), 0)
+	report := sarif.Report{Tool: "Semgrep OSS", Results: []sarif.Result{
+		{RuleID: "mutable-action-tag", Uses: "actions/checkout@v4"},
+		{RuleID: "other"},
+		{RuleID: "mutable-action-tag", Uses: "codecov/codecov-action@v5"},
+	}}
+	if err := c.Put("k", report); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("miss")
+	}
+	for i, want := range []string{"actions/checkout@v4", "", "codecov/codecov-action@v5"} {
+		if got.Results[i].Uses != want {
+			t.Errorf("result %d: Uses = %q, want %q", i, got.Results[i].Uses, want)
+		}
+	}
+	// An index past the results is ignored rather than trusted.
+	bad := entry{Report: sarif.Report{Results: []sarif.Result{{RuleID: "a"}}}, Uses: map[int]string{5: "x/y@v1", -1: "x/y@v1"}}
+	bad.restoreUses()
+	if bad.Report.Results[0].Uses != "" {
+		t.Error("an index past the results marked a result")
+	}
+}
+
+// The repository an imported finding is about survives the disk, so a cached import is correlated
+// with its native copy as the run that stored it was.
+func TestLocalKeepsEachImportedResultsRepository(t *testing.T) {
+	c := NewLocal(t.TempDir(), 0)
+	report := sarif.Report{Tool: "Semgrep OSS", Results: []sarif.Result{
+		{RuleID: "a", ImportedRepository: "github.com/acme/api"},
+		{RuleID: "b"},
+	}}
+	if err := c.Put("k", report); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("miss")
+	}
+	for i, want := range []string{"github.com/acme/api", ""} {
+		if got.Results[i].ImportedRepository != want {
+			t.Errorf("result %d: ImportedRepository = %q, want %q", i, got.Results[i].ImportedRepository, want)
+		}
+	}
+	bad := entry{Report: sarif.Report{Results: []sarif.Result{{RuleID: "a"}}}, ImportedRepositories: map[int]string{3: "x", -1: "x"}}
+	bad.restoreUses()
+	if bad.Report.Results[0].ImportedRepository != "" {
+		t.Error("an index past the results marked a result")
+	}
+}
+
+// The format an imported finding was read from survives the disk, so a cached import of a tool's
+// JSON names its copy of a flaw as the run that stored it did.
+func TestLocalKeepsEachImportedResultsFormat(t *testing.T) {
+	c := NewLocal(t.TempDir(), 0)
+	report := sarif.Report{Tool: "trivy", Results: []sarif.Result{
+		{RuleID: "a", ImportFormat: "trivy-json"},
+		{RuleID: "b"},
+	}}
+	if err := c.Put("k", report); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("miss")
+	}
+	for i, want := range []string{"trivy-json", ""} {
+		if got.Results[i].ImportFormat != want {
+			t.Errorf("result %d: ImportFormat = %q, want %q", i, got.Results[i].ImportFormat, want)
+		}
+	}
+	bad := entry{Report: sarif.Report{Results: []sarif.Result{{RuleID: "a"}}}, ImportFormats: map[int]string{3: "x", -1: "x"}}
+	bad.restoreUses()
+	if bad.Report.Results[0].ImportFormat != "" {
+		t.Error("an index past the results marked a result")
+	}
+}
+
+// The resource a finding names survives the disk, so a cached report keeps two tools' copies of a
+// check on two resources apart as the run that stored it did.
+func TestLocalKeepsEachResultsResource(t *testing.T) {
+	c := NewLocal(t.TempDir(), 0)
+	report := sarif.Report{Tool: "KICS", Results: []sarif.Result{
+		{RuleID: "a", Resource: sarif.Resource{Name: "etcd0", Container: "etcd0"}},
+		{RuleID: "b"},
+		{RuleID: "c", Resource: sarif.Resource{Name: "web"}},
+	}}
+	if err := c.Put("k", report); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Get("k")
+	if !ok {
+		t.Fatal("miss")
+	}
+	for i, want := range []sarif.Resource{{Name: "etcd0", Container: "etcd0"}, {}, {Name: "web"}} {
+		if got.Results[i].Resource != want {
+			t.Errorf("result %d: Resource = %+v, want %+v", i, got.Results[i].Resource, want)
+		}
+	}
+	bad := entry{Report: sarif.Report{Results: []sarif.Result{{RuleID: "a"}}},
+		Resources: map[int]sarif.Resource{3: {Name: "x"}, -1: {Name: "x"}}}
+	bad.restoreUses()
+	if bad.Report.Results[0].Resource != (sarif.Resource{}) {
+		t.Error("an index past the results marked a result")
+	}
+}
+
+// An entry written before scores were recorded takes a non-zero score as present.
+func TestLocalReadsAnEntryWrittenBeforeScoresWereRecorded(t *testing.T) {
+	e := entry{Report: sarif.Report{Results: []sarif.Result{
+		{RuleID: "scored", Score: 9.5},
+		{RuleID: "unscored"},
+	}}}
+	e.restoreScores()
+	if !e.Report.Results[0].HasScore || e.Report.Results[1].HasScore {
+		t.Errorf("results = %+v", e.Report.Results)
+	}
+	// An index past the results is ignored rather than trusted.
+	bad := entry{Report: sarif.Report{Results: []sarif.Result{{RuleID: "a"}}}, Scored: []int{5}}
+	bad.restoreScores()
+	if bad.Report.Results[0].HasScore {
+		t.Error("an index past the results marked a result")
 	}
 }

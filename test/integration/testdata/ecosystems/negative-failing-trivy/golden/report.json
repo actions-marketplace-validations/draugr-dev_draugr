@@ -1,4 +1,7 @@
 {
+  "componentLabels": {
+    "negative-failing-trivy": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -26,6 +29,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -33,6 +41,20 @@
   "release": {
     "version": "1.0"
   },
+  "scanners": [
+    {
+      "failed": [
+        {
+          "component": "negative-failing-trivy",
+          "control": "sca",
+          "detail": "run trivy-fs: exit status 2: sealed fixture: this program failed on purpose",
+          "kind": "repository",
+          "target": "./negative-failing-trivy"
+        }
+      ],
+      "name": "trivy-fs"
+    }
+  ],
   "stats": {
     "cache": {
       "enabled": false,
@@ -43,7 +65,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 0
   },
+  "targets": [
+    {
+      "components": [
+        "negative-failing-trivy"
+      ],
+      "detail": "run trivy-fs: exit status 2: sealed fixture: this program failed on purpose",
+      "kind": "repository",
+      "status": "failed",
+      "target": "./negative-failing-trivy"
+    }
+  ],
   "verdict": "fail"
 }

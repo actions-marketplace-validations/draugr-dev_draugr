@@ -5,6 +5,50 @@
       "automationDetails": {
         "id": "negative-failing-trivy/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": false,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "scan-error"
+              },
+              "level": "error",
+              "message": {
+                "text": "sca: run trivy-fs: exit status 2: sealed fixture: this program failed on purpose"
+              },
+              "properties": {
+                "controls": [
+                  "sca"
+                ],
+                "kind": "scan-error"
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "draugr/provenance": [
+          {
+            "component": "negative-failing-trivy",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-failing-trivy\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-failing-trivy\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          }
+        ]
+      },
       "results": [],
       "tool": {
         "driver": {

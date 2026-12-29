@@ -46,7 +46,7 @@ func TestASuppliersClaimSuppressesAndSaysWhose(t *testing.T) {
 		"api": {resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "vendor/acme.json")},
 	}}
 
-	n, docs, unmatched := applyVEX(controls, set)
+	n, docs, unmatched := applyVEX(controls, set, all)
 	if n != 1 {
 		t.Fatalf("imported = %d, want 1", n)
 	}
@@ -60,9 +60,6 @@ func TestASuppliersClaimSuppressesAndSaysWhose(t *testing.T) {
 	if res.Suppression.Author != "Acme Ltd" {
 		t.Errorf("author = %q, want the document's", res.Suppression.Author)
 	}
-	if res.Suppression.AcceptedBy != "" {
-		t.Error("acceptedBy is for a decision this project made, and must stay empty here")
-	}
 	if res.Suppression.Asserted == "" {
 		t.Error("a claim's own date is what makes a stale one visible")
 	}
@@ -71,6 +68,29 @@ func TestASuppliersClaimSuppressesAndSaysWhose(t *testing.T) {
 	}
 	if len(docs) != 1 || docs[0].Provenance.Applied != 1 {
 		t.Errorf("provenance = %+v, want one document credited with one finding", docs)
+	}
+}
+
+// A retire.js advisory with no CVE or GitHub advisory id is named in a statement as the finding's
+// rule id, with the library's package URL, and the statement reaches every vendored copy of it.
+func TestAClaimNamesARetireJSAdvisoryByItsRuleID(t *testing.T) {
+	site := finding("api", "retirejs:jquery:11974", "pkg:npm/jquery@1.11.2")
+	site.Location.URI = "site/apache-maven-fluido-1.5.min.js"
+	docs := site
+	docs.Location.URI = "docs/apache-maven-fluido-1.5.min.js"
+	other := finding("api", "CVE-2015-9251", "pkg:npm/jquery@1.11.2")
+	controls := controlsWith(site, docs, other)
+	set := vex.Set{ByComponent: map[string][]vex.Resolved{
+		"api": {resolved("Acme Ltd", "retirejs:jquery:11974", "pkg:npm/jquery@1.11.2", "not_affected", "vendor/acme.json")},
+	}}
+
+	if n, _, unmatched := applyVEX(controls, set, all); n != 2 || len(unmatched) != 0 {
+		t.Fatalf("imported = %d, unmatched = %+v; want both copies and no unmatched claim", n, unmatched)
+	}
+	for _, res := range controls["sca"].Report.Results {
+		if want := res.RuleID == "retirejs:jquery:11974"; res.Suppressed() != want {
+			t.Errorf("%s in %s: suppressed = %v, want %v", res.RuleID, res.Location.URI, res.Suppressed(), want)
+		}
 	}
 }
 
@@ -85,7 +105,7 @@ func TestOneSuppliersClaimDoesNotReachAnotherComponent(t *testing.T) {
 		"api": {resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "vendor/acme.json")},
 	}}
 
-	n, _, _ := applyVEX(controls, set)
+	n, _, _ := applyVEX(controls, set, all)
 	if n != 1 {
 		t.Fatalf("imported = %d, want 1, only the component that declared the source", n)
 	}
@@ -113,7 +133,7 @@ func TestAProjectWideClaimReachesEveryComponent(t *testing.T) {
 		resolved("Platform Team", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "platform.json"),
 	}}
 
-	n, _, _ := applyVEX(controls, set)
+	n, _, _ := applyVEX(controls, set, all)
 	if n != 2 {
 		t.Fatalf("imported = %d, want 2, a project-wide document applies to every component", n)
 	}
@@ -127,7 +147,7 @@ func TestAnAffectedClaimChangesNothingAndIsNotReportedUnmatched(t *testing.T) {
 		"api": {resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "affected", "vendor/acme.json")},
 	}}
 
-	n, _, unmatched := applyVEX(controls, set)
+	n, _, unmatched := applyVEX(controls, set, all)
 	if n != 0 {
 		t.Errorf("imported = %d, want 0, affected concedes exposure", n)
 	}
@@ -144,19 +164,20 @@ func TestAnAffectedClaimChangesNothingAndIsNotReportedUnmatched(t *testing.T) {
 func TestALocalDecisionIsNotOverwrittenByASupplier(t *testing.T) {
 	res := finding("api", "CVE-1", "pkg:pypi/flask@0.12.2")
 	res.Suppression = &sarif.Suppression{
-		Kind: "external", Justification: "we accepted this", AcceptedBy: "A. Engineer",
+		Kind: "external", Justification: "we accepted this", Origin: sarif.OriginSaga,
+		Source: "draugr.saga.yaml", Line: 12,
 	}
 	controls := controlsWith(res)
 	set := vex.Set{ByComponent: map[string][]vex.Resolved{
 		"api": {resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "vendor/acme.json")},
 	}}
 
-	n, _, _ := applyVEX(controls, set)
+	n, _, _ := applyVEX(controls, set, all)
 	if n != 0 {
 		t.Errorf("imported = %d, want 0, the local decision already covered it", n)
 	}
 	got := controls["sca"].Report.Results[0].Suppression
-	if got.AcceptedBy != "A. Engineer" || got.Origin == sarif.OriginVEX {
+	if got.Justification != "we accepted this" || got.Source != "draugr.saga.yaml" || got.Origin != sarif.OriginSaga {
 		t.Errorf("suppression = %+v, want this project's own reason intact", got)
 	}
 }
@@ -168,7 +189,7 @@ func TestAClaimThatMatchesNothingIsReported(t *testing.T) {
 		"api": {resolved("Acme Ltd", "CVE-999", "pkg:pypi/other@1.0", "not_affected", "vendor/acme.json")},
 	}}
 
-	n, docs, unmatched := applyVEX(controls, set)
+	n, docs, unmatched := applyVEX(controls, set, all)
 	if n != 0 {
 		t.Fatalf("imported = %d, want 0", n)
 	}
@@ -184,11 +205,91 @@ func TestAClaimThatMatchesNothingIsReported(t *testing.T) {
 
 func TestNoSourcesChangesNothing(t *testing.T) {
 	controls := controlsWith(finding("api", "CVE-1", "pkg:pypi/flask@0.12.2"))
-	n, docs, unmatched := applyVEX(controls, vex.Set{})
+	n, docs, unmatched := applyVEX(controls, vex.Set{}, all)
 	if n != 0 || docs != nil || unmatched != nil {
 		t.Errorf("applyVEX with no sources = (%d, %+v, %+v), want it inert", n, docs, unmatched)
 	}
 	if controls["sca"].Report.Results[0].Suppressed() {
 		t.Error("nothing was configured and nothing should be suppressed")
+	}
+}
+
+// all is a run that covered everything, so every claim it did not match is reported.
+func all(string) bool { return true }
+
+// A claim is unmatched only where everything it could have matched ran. A component the run left
+// out, or a run narrowed by control, says nothing about whether the claim still applies.
+func TestAClaimIsUnmatchedOnlyWhereTheRunLooked(t *testing.T) {
+	set := vex.Set{ByComponent: map[string][]vex.Resolved{
+		"api": {resolved("Base Images", "CVE-1", "pkg:deb/debian/apt@2.6.1", "affected", "vendor/base.json")},
+		"web": {resolved("Base Images", "CVE-2", "pkg:deb/debian/zlib@1.2", "affected", "vendor/web.json")},
+	}}
+	onlyWeb := func(c string) bool { return c == "web" }
+	_, _, unmatched := applyVEX(controlsWith(), set, onlyWeb)
+	if len(unmatched) != 1 || unmatched[0].Vulnerability != "CVE-2" {
+		t.Errorf("unmatched = %+v, want web's claim only; api did not run", unmatched)
+	}
+	if _, _, unmatched := applyVEX(controlsWith(), set, func(string) bool { return false }); len(unmatched) != 0 {
+		t.Errorf("a run narrowed by control reported %+v as unmatched", unmatched)
+	}
+}
+
+// A project document applies to every component, so its claim is unmatched only when no component's
+// findings matched it, and only when every component ran.
+func TestAProjectClaimIsUnmatchedOnlyWhenNoComponentMatchedIt(t *testing.T) {
+	set := vex.Set{
+		Project: []vex.Resolved{
+			resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "vendor/project.json"),
+			resolved("Acme Ltd", "CVE-9", "pkg:pypi/gone@1.0", "not_affected", "vendor/stale.json"),
+		},
+		ByComponent: map[string][]vex.Resolved{"web": {resolved("Web Ltd", "CVE-5", "pkg:npm/x@1", "affected", "vendor/web.json")}},
+	}
+	controls := controlsWith(finding("api", "CVE-1", "pkg:pypi/flask@0.12.2"), finding("web", "CVE-5", "pkg:npm/x@1"))
+
+	n, _, unmatched := applyVEX(controls, set, all)
+	if n != 1 {
+		t.Fatalf("imported = %d, want api's finding", n)
+	}
+	if len(unmatched) != 1 || unmatched[0].Vulnerability != "CVE-9" {
+		t.Errorf("unmatched = %+v, want only the claim no component matched; CVE-1 matched in api", unmatched)
+	}
+
+	controls = controlsWith(finding("api", "CVE-1", "pkg:pypi/flask@0.12.2"), finding("web", "CVE-5", "pkg:npm/x@1"))
+	if _, _, unmatched := applyVEX(controls, set, func(c string) bool { return c != "" }); len(unmatched) != 0 {
+		t.Errorf("with a component left out, a project claim was reported as unmatched: %+v", unmatched)
+	}
+}
+
+// Two suppliers' documents, each excusing a different finding: each suppression names the document
+// that excused it, the statement within it, and the digest of the bytes read, so a policy trusting
+// one source and not the other can tell them apart. A statement the supplier gave no id carries none.
+func TestEachSuppressionNamesTheDocumentAndStatementThatExcusedIt(t *testing.T) {
+	acme := resolved("Acme Ltd", "CVE-1", "pkg:pypi/flask@0.12.2", "not_affected", "vendor/acme.json")
+	acme.Document.Statements[0].ID = "https://acme.example/vex/2026-08/stmt-1"
+	acme.Provenance.Digest = "sha256:aaaa"
+	globex := resolved("Globex", "CVE-2", "pkg:pypi/jinja2@2.10", "not_affected", "vendor/globex.json")
+	globex.Provenance.Digest = "sha256:bbbb"
+
+	controls := controlsWith(
+		finding("api", "CVE-1", "pkg:pypi/flask@0.12.2"),
+		finding("api", "CVE-2", "pkg:pypi/jinja2@2.10"),
+	)
+	set := vex.Set{ByComponent: map[string][]vex.Resolved{"api": {acme, globex}}}
+	if n, _, _ := applyVEX(controls, set, all); n != 2 {
+		t.Fatalf("imported = %d, want 2", n)
+	}
+	want := map[string]sarif.Suppression{
+		"CVE-1": {Source: "vendor/acme.json", StatementID: "https://acme.example/vex/2026-08/stmt-1", Digest: "sha256:aaaa"},
+		"CVE-2": {Source: "vendor/globex.json", StatementID: "", Digest: "sha256:bbbb"},
+	}
+	for _, res := range controls["sca"].Report.Results {
+		s, w := res.Suppression, want[res.RuleID]
+		if s == nil {
+			t.Fatalf("%s was not suppressed", res.RuleID)
+		}
+		if s.Source != w.Source || s.StatementID != w.StatementID || s.Digest != w.Digest {
+			t.Errorf("%s: source %q, statement %q, digest %q; want %q, %q, %q",
+				res.RuleID, s.Source, s.StatementID, s.Digest, w.Source, w.StatementID, w.Digest)
+		}
 	}
 }

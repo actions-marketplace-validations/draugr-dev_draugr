@@ -6,23 +6,35 @@ CONTROLS
   sca  FAIL   2 P1 1 P2
 
 SIGNALS
-  KEV   1 finding raised
+  KEV   1 finding listed · 1 raised
   EPSS  1 finding raised
 
-FIX FIRST  all 3, by priority
-  P1  critical  CVE-2024-3094 · xz: malicious code in the upstream tarballs
-      ↑ KEV · scanner trivy · fix upgrade to 0.5.12
+FIX FIRST  3 findings, by priority
+  P1  critical  CVE-2024-3094
+      xz: malicious code in the upstream tarballs
+      ↑ KEV · scanner trivy · github.com/ulikunitz/xz 0.5.11 → 0.5.12
       go.mod:12
 
-  P1  high      CVE-2019-20477 · PyYAML: command execution through python/object/apply constructor
-      ↑ EPSS 0.87 · scanner trivy · fix upgrade to 5.2
+  P1  high      CVE-2019-20477
+      PyYAML: command execution through python/object/apply constructor
+      ↑ EPSS 0.87 · scanner trivy · PyYAML 3.13 → 5.2
       app/requirements.txt:4
 
-  P2  high      CVE-2018-1000656 · python-flask: Denial of Service via crafted JSON file
-      scanner trivy · fix upgrade to 0.12.3
+  P2  high      CVE-2018-1000656
+      python-flask: Denial of Service via crafted JSON file
+      scanner trivy · flask 0.12.2 → 0.12.3
       app/requirements.txt:2
 
 TRY
-  --view compact         one line each, to see how much there is
-  --view actions         the same findings as a list of things to do
-  draugr explain <rule>  what a rule means and how to fix it
+  --view compact                     one line each, to see how much there is
+  --view actions                     the same findings as a list of things to do
+  config.exclude                     set aside; findings stay, suppressed
+    - rules: [<full rule id>]
+      paths: [<file without :line>]
+      reason: <why it is set aside>
+      expires: <YYYY-MM-DD>
+  draugr explain <rule>              what a rule means and how to fix it, from .draugr/out
+
+DRAUGR  FAIL  2 P1 1 P2 0 P3 0 P4
+  sca fails
+  FIX FIRST  CVE-2024-3094 · github.com/ulikunitz/xz 0.5.11 → 0.5.12 · go.mod:12

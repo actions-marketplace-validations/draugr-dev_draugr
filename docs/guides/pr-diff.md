@@ -8,9 +8,11 @@ order: 30
 # Gate PRs on new findings
 
 `draugr diff` compares two scans and classifies every finding as **new**, **unaccepted**,
-**accepted**, **fixed** or **unchanged**, the security delta of a change, typically a PR's head vs its base
+**accepted**, **fixed**, **moved**, **reranked** or **unchanged**, the security delta of a change, typically a PR's head vs its base
 branch. This lets you gate a PR only on the findings it *introduces*, not the pre-existing backlog,
 so the gate stays adoptable where a whole-backlog gate would block every PR.
+
+Video: [Saga gate on new findings: judge a pull request on what it adds](https://youtu.be/oFM0fuN0egw) (1:37).
 
 ## How it works
 
@@ -31,27 +33,56 @@ files in, one answer out, the same answer forever.
 
 ### What counts as "the same finding"
 
-A finding in `base` and a finding in `head` are the same finding when either of two keys matches:
+A finding in `base` and a finding in `head` are the same finding when one of these keys matches:
 
 | Key | Made of | Survives |
 |---|---|---|
 | content | tool, rule, file, a hash of the lines around the finding, component, repository | the finding moving within the file, a scanner rewording its message |
 | identity | tool, rule, file, message, component, repository | the finding moving within the file |
+| package | tool, rule, file or image, package name and version, component, repository, for a finding about an installed package | the vulnerability feed rewording the advisory, or changing its fixed version or score |
+| objects | tool, rule, location, component, repository, for a finding that lists the objects failing a check | an object joining or leaving the check |
 
-The content key is tried first, and only findings that carry a content hash have one. Either key
-matching pairs the two findings, so a finding whose surrounding lines were edited still matches on
-its identity.
+The keys are tried in the order listed, and a finding has the content key only where it carries a
+content hash. Any key matching pairs the two findings, so a finding whose surrounding lines were
+edited still matches on its identity.
 
-Neither key includes the line number or the severity. Code moves, and a finding that slid down
+Findings pair one to one. A file can hold several findings with the same identity, one rule
+reporting the same message on three lines, and each base finding pairs with at most one head
+finding. Three in `head` against two in `base` is two unchanged and one new; one in `head` against
+two in `base` is one unchanged and one fixed. Within one identity, findings pair in line order.
+
+No key includes the line number or the severity. Code moves, and a finding that slid down
 twelve lines is not a fix plus a new problem. A CVE that gets re-scored is still the same CVE.
 
-The component and the repository are part of both keys. The same flaw in two components, or the
+The component and the repository are part of every key. The same flaw in two components, or the
 same file in two repositories, is two findings. A repository is compared by its identity rather
 than as written, so `https://…/api`, `https://…/api.git` and `git@…:api.git` are one repository.
 
+A finding about an installed package, a dependency or an image's operating-system package, also has
+the package key. Its message is the feed's text about the advisory: the description, the version
+that fixes it and whether it has an exploit score yet. The feed changes those between two scans of
+an unchanged package, and an image finding has no line to hash, so the package at its version pairs
+it instead. Upgrading the package changes the version, and the finding is fixed.
+
+A finding that lists the objects failing a check, such as a `kubernetes` check naming every pod
+that runs privileged, also has the objects key, tried last. Its message is its list of objects, so it changes whenever one
+object joins or leaves the list. A check that gained an object is **new**, which a gate on new
+findings judges; one that only kept or lost objects is **unchanged**, as the `head` lists it. In
+neither case is the check at `base` fixed, because it still fails. Both scans have to come from a
+Draugr that records the objects on the finding (`objects` in
+[the property bag](../reference/report-schema.md#what-each-finding-carries)); against an older
+`base` the message is the key, as for any other finding.
+
+A finding matched by none of the keys is then tried against the other side with the component left
+out of each key. A pair found this way is **moved**: the same tool, rule, file and repository, now
+reported under a different component, which is what splitting or renaming a component does to every
+finding it held. A pair whose suppression differs is not a move, because an exclusion that stopped
+covering the finding, or started to, is a decision to review; it is reported as unaccepted or
+accepted.
+
 The message is part of the identity key, which is why both sides have to come from the same
 Draugr: a release that rewords what a scanner reported changes the key for any finding without a
-content hash. See [do not pay for the base scan twice](#do-not-pay-for-the-base-scan-twice).
+content hash or a package. See [do not pay for the base scan twice](#do-not-pay-for-the-base-scan-twice).
 
 What each kind of change does, from scans of one repository holding a leaked AWS key, each change a
 commit scanned as `head` against the original as `base`:
@@ -63,6 +94,7 @@ commit scanned as `head` against the original as `base`:
 | the file renamed | new and fixed | the file is part of both keys |
 | the credential removed | fixed | |
 | a second component scanning the same repository | new for the second component, unchanged for the first | the component is part of both keys |
+| the component split in two, `paths` dividing the repository | moved | the tool, rule, file and repository match under another component |
 
 A rename is the case to recognize, because nothing about the finding changed except where it
 lives:
@@ -91,9 +123,10 @@ Both rows are one credential, moved from `config.go` to `settings.go`, and a gat
 (`--fail-on-new`) fails on it, because at `head` the credential is still in the code.
 
 Whatever is in `head` and not in `base` is **new**; in `base` and not in `head` is **fixed**; in
-both is **unchanged**.
+both at the same priority band is **unchanged**, and in both at another band is
+[**reranked**](#reranked-findings).
 
-Two more, for the findings somebody decided about rather than changed:
+Three more, for the findings somebody decided about rather than changed:
 
 - **accepted**, suppressed in `head` and not in `base`. Somebody added an exclusion, or a finding
   arrived that an existing rule already covers. **Accepting a risk is not fixing it**, and this is
@@ -102,33 +135,64 @@ Two more, for the findings somebody decided about rather than changed:
   it reached its `expires` date. Nobody introduced this finding and nothing about it was ever
   fixed, which is why it is not called reopened: a decision about it ended, and that is the part
   that needs acting on.
+- **still accepted**, suppressed in `base` and still suppressed in `head`. The acceptance predates
+  the change and the change left it alone. It counts toward the headline's unchanged total and is
+  never listed as a change.
 
-Everything the change touched is one table, ranked by priority, with what happened in its own
-column. A state that did not happen is not named, so a diff with nothing accepted does not make
-anybody read past a zero:
+A change that does all of it at once, in a repository holding leaked AWS keys: it adds
+`billing.go` with a new key, deletes `old.go`, removes the exclusion covering `legacy.go` and adds
+one covering `fixtures/`, and leaves `config.go` and the already excluded `vendor_client.go` as
+they were. Everything the change touched is one table, ranked by priority, with what happened in
+its own column:
 
 ```console
-DRAUGR DIFF  pass  1 unaccepted  28 unchanged
+$ draugr diff out-base/results.sarif out-head/results.sarif --fail-on-new P1
+DRAUGR DIFF  FAIL  1 new  1 unaccepted  1 accepted  1 fixed  2 unchanged
 
- unchanged  13 P1 13 P2 1 P3 0 P4
+ new             1 P1 0 P2 0 P3 0 P4
+ unaccepted      1 P1 0 P2 0 P3 0 P4
+ accepted        1 P1 0 P2 0 P3 0 P4
+ unchanged       1 P1 0 P2 0 P3 0 P4
+ still accepted  1 P1 0 P2 0 P3 0 P4
 
 Gate: fails on any P1 this change introduces.
 
-CHANGED  1, by priority
-  Change        Priority  Severity  Rule            Scanner  Location                Upgrade
-  ! unaccepted  P1        critical  CVE-2019-20477  trivy    app/requirements.txt:4  PyYAML 5.1 → 5.2
-              command execution through python/object/apply constructor in FullLoader
+CHANGED  4, by priority
+  Change        Priority  Severity  Rule              Scanner   Location
+  + new         P1        high      aws-access-token  gitleaks  billing.go:3
+              aws-access-token has detected secret for file billing.go.
+  ! unaccepted  P1        high      aws-access-token  gitleaks  legacy.go:3
+              aws-access-token has detected secret for file legacy.go.
+  ~ accepted    P1        high      aws-access-token  gitleaks  fixtures/seed.go:3
+              aws-access-token has detected secret for file fixtures/seed.go.
+  - fixed       P1        high      aws-access-token  gitleaks  old.go:3
+              aws-access-token has detected secret for file old.go.
+
+TRY
+  --view compact     one line each, to see how much there is
+  --view actions     the same findings as a list of things to do
+  --format markdown  the comment a pull request gets
+draugr: differential gate: 1 new finding at or above the threshold
 ```
 
-The `unchanged` strip counts the unchanged findings by band, leaving out findings suppressed in both
-scans. It is the work this change inherited, which the gate does not ask about. The gate is stated
-before the list of changes. The pull-request comment draws the same strips as lines under its
-headline, in the same order:
+The strips under the headline count the findings in `head` by band, one strip per state. Every
+finding in `head` is in exactly one of them, so together they are the `head` scan; `fixed` has no
+strip because a fixed finding is not in `head`. The `unchanged` strip is the work this change
+inherited and the `still accepted` strip is the risk it inherited, and the gate asks about
+neither. A state that did not happen is not named, in the headline, the strips or the table, so a
+diff with nothing accepted does not make anybody read past a zero.
+
+`--format markdown` on the same pair opens the pull-request comment with the same headline and the
+same strips, in the same order:
 
 ```markdown
-✅ **pass** · ⚠️ 1 unaccepted · 28 unchanged
+❌ **FAIL** · 🔺 1 new · ⚠️ 1 unaccepted · 🤝 1 accepted · ✅ 1 fixed · 2 unchanged
 
-_unchanged_ · **13 P1** · **13 P2** · **1 P3** · 0 P4
+_new_ · **1 P1** · 0 P2 · 0 P3 · 0 P4<br>
+_unaccepted_ · **1 P1** · 0 P2 · 0 P3 · 0 P4<br>
+_accepted_ · **1 P1** · 0 P2 · 0 P3 · 0 P4<br>
+_unchanged_ · **1 P1** · 0 P2 · 0 P3 · 0 P4<br>
+_still accepted_ · **1 P1** · 0 P2 · 0 P3 · 0 P4
 
 _Gate: fails on any P1 this change introduces._
 ```
@@ -136,6 +200,190 @@ _Gate: fails on any P1 this change introduces._
 `--view compact` is the same table one line each, and `--view actions` groups it into the things
 somebody would do. `--top` caps the listing, and is `0` by default because a diff is already only
 what one change did.
+
+`--view verdict` leaves the table out: the comment is the verdict, the gate and the count of new,
+fixed and unchanged findings in each band, and names no finding. Use it where people other than the
+ones who fix the findings can read the pull request, as on a public repository, and upload the
+SARIF to code scanning for the list. See
+[the verdict view of a diff](../reference/cli.md#the-verdict-view-of-a-diff).
+
+### Objects in a check
+
+A check that lists the objects failing it, such as a `kubernetes` check naming every pod that runs
+privileged, is one row in `CHANGED` however many objects it lists, and the row's message quotes all
+of them, most of them there before the change. The `OBJECTS` block after the table names the ones
+the change touched: every object that joined a check, then every object that left one, each with
+the check's rule, component and cluster. A check that only lost objects is unchanged and has no row
+in `CHANGED`, so this block is the only place it appears. Here a debug pod was started in `prod`
+and an old one removed from `staging`:
+
+```console
+$ draugr diff base/results.sarif head/results.sarif --view compact
+DRAUGR DIFF  5 new  12 unchanged
+
+ new        0 P1 5 P2 0 P3 0 P4
+ unchanged  0 P1 11 P2 1 P3 0 P4
+
+CHANGED  5 from draugr-k8s-policies, by priority
+  Change  Priority  Severity  Rule              Location
+  + new   P2        high      draugr/cis/5.2.2  kubernetes/prod
+  + new   P2        medium    draugr/cis/5.1.6  kubernetes/prod
+  + new   P2        medium    draugr/cis/5.2.7  kubernetes/prod
+  + new   P2        medium    draugr/cis/5.6.2  kubernetes/prod
+  + new   P2        medium    draugr/cis/5.6.4  kubernetes/prod
+
+OBJECTS  4 joined, 4 left
+  + joined  default/debug-shell      draugr/cis/5.1.6  api · kubernetes/prod
+  + joined  default/debug-shell/app  draugr/cis/5.2.2  api · kubernetes/prod
+  + joined  default/debug-shell/app  draugr/cis/5.2.7  api · kubernetes/prod
+  + joined  default/debug-shell      draugr/cis/5.6.2  api · kubernetes/prod
+  - left    apps/old-debug           draugr/cis/5.1.6  web · kubernetes/staging
+  - left    apps/old-debug/app       draugr/cis/5.2.2  web · kubernetes/staging
+  - left    apps/old-debug/app       draugr/cis/5.2.7  web · kubernetes/staging
+  - left    apps/old-debug           draugr/cis/5.6.2  web · kubernetes/staging
+
+TRY
+  --view actions     the same findings as a list of things to do
+  --fail-on-new P1   no gate was set; this makes the diff decide the exit code
+  --format markdown  the comment a pull request gets
+```
+
+`draugr/cis/5.1.6` in `prod` is a new row in `CHANGED` and a line in `OBJECTS`, because it is one
+check that did both: `default/debug-shell` joined it, which makes it new, and it failed at `base`
+too, for the pods it listed then. `draugr/cis/5.6.4` failed only at `head`, so it is new and has no
+objects to name.
+
+Without `--view compact`, each check's rule and place is a line of its own with its objects under
+it, and a check that both gained and lost objects is named once over each. `--format markdown`
+lists the same objects after the table, under `### Objects`.
+
+When every row in `CHANGED` is a check listing objects and one scanner made them all, the heading
+names that scanner and the table has no Scanner column, in the console and in the comment alike.
+
+### Moved findings
+
+A moved finding is one that changed component and nothing else. The gate does not read moved
+findings, as it does not read accepted ones, so a pull request that divides a repository into
+components passes a gate on new findings whatever backlog the repository carries.
+
+A move lists one row per pair of components, with how many findings moved and how their priorities
+changed. A finding whose priority changed is listed again on its own row, because the component it
+now belongs to declares a different exposure or criticality, and that declaration is the part of
+the pull request to check. Here one component, `shop`, is split into `api`, `checkout` and
+`storefront` with `paths`, and no code changes:
+
+```console
+$ draugr diff out-base/results.sarif out-head/results.sarif --fail-on-new P1
+DRAUGR DIFF  pass  45 moved  0 unchanged
+
+ moved  20 P1 24 P2 1 P3 0 P4
+
+Gate: fails on any P1 this change introduces.
+
+Nothing is new or fixed.
+
+MOVED  45
+  From  To          Findings  Priority
+  shop  api         32        unchanged
+  shop  checkout    6         4 P1 → P2
+  shop  storefront  7         2 P1 → P2
+
+PRIORITY CHANGED  6, by priority
+  Priority  Severity  Rule            Scanner  Component          Location
+  P1 → P2   high      CVE-2020-14040  trivy    shop → checkout    checkout/go.mod:5
+            possibility to trigger an infinite loop in encoding/unicode could lead to crash
+  P1 → P2   high      CVE-2021-38561  trivy    shop → checkout    checkout/go.mod:5
+            golang: out-of-bounds read in golang.org/x/text/language leads to DoS
+  P1 → P2   high      CVE-2022-32149  trivy    shop → checkout    checkout/go.mod:5
+            golang: golang.org/x/text/language: ParseAcceptLanguage takes a long time to parse complex tags
+  P1 → P2   high      CVE-2026-56852  trivy    shop → checkout    checkout/go.mod:5
+            Denial of Service via invalid UTF-8 input
+  P1 → P2   high      NSWG-ECO-328    trivy    shop → storefront  web/package-lock.json:12
+            Cross-Site Scripting (XSS)
+  P1 → P2   high      NSWG-ECO-329    trivy    shop → storefront  web/package-lock.json:12
+            XSS via improper selector detection
+
+TRY
+  --view compact     one line each, to see how much there is
+  --format markdown  the comment a pull request gets
+```
+
+`checkout` declares `exposure: internal`, so its findings rank lower than they did under `shop`,
+which declared `public`. `--top` caps the priority-changed rows; the pairs are always listed.
+`--format markdown` carries the same two tables under `### Moved` and `### Priority changed`, and
+`--format json` lists each move under `moved` with the component and priority it had in `base`.
+
+### Reranked findings
+
+A reranked finding is one in both scans and excused in neither, in the same component, whose
+priority band changed. Declaring a component's `exposure` and `criticality`, a new exploitation
+signal and a reachability verdict all do it. Reranked findings are not counted as unchanged, and the
+gate does not read them, since nobody introduced them.
+
+The headline says how many were raised and how many lowered. The `RERANKED` table lists each finding
+with the band it had and the band it has, raised ones first. Here the `worker` and `platform` components
+declared their context between the two scans, and a line under the heading names what each declared:
+
+```console
+$ draugr diff out-base/results.sarif out-head/results.sarif --fail-on-new P1 --view compact
+DRAUGR DIFF  pass  5 reranked (5 lowered)  2 unchanged
+
+ reranked   0 P1 1 P2 1 P3 3 P4
+ unchanged  1 P1 0 P2 1 P3 0 P4
+
+Gate: fails on any P1 this change introduces.
+
+Nothing is new or fixed. Only priorities changed.
+
+RERANKED  5 · 5 lowered
+  worker: exposure public (assumed) → internal, criticality critical (assumed) → supporting
+  platform: exposure public (assumed) → internal, criticality critical (assumed) → supporting
+
+  Priority  Severity  Rule            Scanner      Component  Location
+  P1 → P2   critical  CVE-2026-4800   trivy        worker     worker/package-lock.json:73
+  P1 → P3   high      KSV-0014        Trivy        platform   deploy/pod.yaml:8
+  P2 → P4   medium    CVE-2020-28500  trivy        worker     worker/package-lock.json:73
+  P2 → P4   medium    ↓               Semgrep OSS  worker     worker/reconcile.js:54
+            javascript.lang.security.audit.dangerous-spawn-shell.dangerous-spawn-shell
+  P3 → P4   low       KSV-0110        Trivy        platform   deploy/pod.yaml:4
+
+TRY
+  --format markdown  the comment a pull request gets
+```
+
+A component whose reranked rows all moved because it declared a new exposure or criticality gets
+one line under the heading. `(assumed)` marks a value it had not declared, which Draugr ranks as
+`public` and `critical`. What moved a single finding goes on a line under its row, after the rule id
+when the id was too long for its column and moved there:
+
+- `↑ KEV` or `↑ EPSS`: an exploitation signal raised the severity.
+- `↓ unreachable`: reachability analysis found no path from the code to it, so the severity was
+  lowered.
+- `↓ pinned`: a lockfile pins the reference, which holds the band at P3.
+- `↓ kernel headers`: a kernel advisory matched to a kernel headers package, which holds the band
+  at P4.
+- `↓ write access only`: a workflow shell injection whose step inserts only values people with write
+  access set, which holds the band at P4.
+- `↑ floor`: the control holds the band up whatever the component declares, or `↑ converter <name>`
+  where a declared converter does.
+- `↑ minimum severity high`: the control's minimum severity raised the scanner's rating.
+- `severity medium → high`: the scanner rated the finding again.
+- `no longer KEV`, `no longer unreachable` and the like: the base had the mark and the head does not.
+- `(was EPSS)`: the head has a different value for the same mark.
+
+`--view compact` drops the lines under the rows and keeps the component lines. A row with no line
+under it moved only for its component's line, or had the same recorded inputs in both scans. A base written before 0.189.0 in which no
+finding carries an exposure or criticality names no classification, because it cannot say what its
+components declared.
+
+A finding that changed component and band is moved rather than reranked, because the component it
+moved to is why its band changed, and `PRIORITY CHANGED` lists it with both. `--top` caps the
+reranked rows and `--min-priority` leaves them alone, as it leaves moved ones. `--format markdown`
+carries the table under `### Reranked`, with the component lines as a list above it and a `Why`
+column where a row has its own. `--format json` lists each finding under `reranked` with the band it
+had in `base` (`fromPriority`), which way it went (`direction`) and what changed (`changed`, each
+with its `input`, the `from` and `to` values the scans recorded and the console's `text`), counted
+in the summary's `reranked`, `raised` and `lowered`.
 
 ### Where the base comes from
 
@@ -150,6 +398,100 @@ what one change did.
 The three templates gate a merge request on new findings with nothing to set up, GitLab's at `P1`
 by default. Scanning both sides by hand is where to start anywhere else. What to do about the second scan is
 the next section, because the answer is usually not the artifact.
+
+### When the base has no descriptor
+
+The pull request that adds a repository's first descriptor has nothing at its base to scan. Given
+the head report alone, `draugr diff` compares it against no findings, so every finding is new and
+the gate applies to them:
+
+```console
+$ draugr diff head/results.sarif --fail-on-new P1 --view compact
+DRAUGR DIFF  FAIL  4 new
+
+ new  3 P1 0 P2 1 P3 0 P4
+
+Gate: fails on any P1 this change introduces.
+
+Base: none, so every finding is new.
+
+CHANGED  4, by priority
+  Change  Priority  Severity  Rule                 Scanner      Component  Location
+  + new   P1        high      aws-access-token     gitleaks     api        services/api/deploy/aws.env:1
+  + new   P1        high      aws-access-token     gitleaks     web        services/web/deploy/aws.env:1
+  + new   P1        high      draugr-fixture-eval  Semgrep OSS  api        services/api/src/index.js:4
+  + new   P3        high      draugr-fixture-eval  Semgrep OSS  web        services/web/src/index.js:4
+
+TRY
+  --view actions     the same findings as a list of things to do
+  --format markdown  the comment a pull request gets
+```
+
+The three templates diff the head alone when the base commit has no descriptor. A pull request with
+no descriptor at the head fails, because there is nothing to scan: the GitHub Action with a message
+naming the missing descriptor, and the GitLab and Azure DevOps templates with the scan's own error,
+`draugr.saga.yaml does not exist`.
+
+### When the release refuses the base's descriptor
+
+A release can refuse a descriptor an earlier release accepted, as 0.164.0 refuses
+`config.exclude[].acceptedBy`. The three templates validate the base's descriptor before scanning
+the base, and scan a refused one with the head's copy, with a warning that quotes the refusal. The
+pull request that removes the key is gated like any other, and both trees are read with the head's
+descriptor.
+
+### When a pull request changes its own descriptor
+
+A pull request is held to the descriptor its base declared until it merges, as the
+[reference](../reference/cli.md#draugr-diff-basesarif-headsarif) describes. Sometimes a descriptor
+change is the point: a control the team no longer wants, a component that really is less exposed
+than declared, an `ignore` entry for generated files, a repository's `revision` moved to a new
+release, or a control's settings changed, such as `sca` moved from `trivyFs` to another scanner or a
+`semgrep` ruleset swapped. Each of the last three changes what a scan reads or looks for, as a
+shorter `paths` does, so it fails the gate like a control turned off, until the pipeline trusts the
+change. Turning on one more scanner, a block that sets only `enabled: true`, passes.
+
+The same holds for a file outside the descriptor that can set a finding aside or change what a
+scanner finds: a VEX document the descriptor names, a `.trivyignore`, `.gitleaksignore`,
+`.semgrepignore` or `.gitleaks.toml` at the root of a scanned repository, a `.semgrepignore` in any
+of its directories, or a ruleset a setting names, edited in place. A pull request that adds one or
+edits one fails until the pipeline trusts it, and the run names it: `This change adds
+.gitleaksignore, which can set findings aside or change what a scanner finds, so the gate fails
+until the pipeline trusts this change.`, and its first line counts it, `1 file needs trust`. A
+comment beside the line, such as `# nosemgrep`, is not held; the listing marks the finding `accepted
+by this change` for a reviewer to read.
+
+A `${{ NAME }}` reference is compared as written, not as the value it held in each scan, so
+`revision: ${{ GITHUB_SHA }}` is not a moved revision although the base's commit and the head's
+differ. A literal equal to the value of a variable the descriptor references is recorded as that
+reference, so the two scans' records can show `${{ ROOT }}/rules.yml` where the descriptor says
+`/work/rules.yml`. [Substitution](../reference/saga-schema.md#substitution) describes both.
+
+The failing run prints a digest of the pull request's descriptor, which covers those files too:
+
+```console
+The base ran sca on api and this change does not, so nothing it adds there was looked for, and 1 finding from the base reads as not scanned rather than fixed.
+If this change is intended, add --trust-descriptor-change 57a32d4c7cbd861d to the pipeline file in this pull request; it trusts this change only, not a later edit.
+```
+
+Add it to the pipeline in the same pull request, `trust-descriptor-change` in the GitHub Action,
+`DRAUGR_TRUST_DESCRIPTOR_CHANGE` in the GitLab template, `trustDescriptorChange` in the Azure
+DevOps one:
+
+```yaml
+- uses: draugr-dev/draugr@v0
+  with:
+    saga: draugr.saga.yaml
+    fail-on-new: P1
+    trust-descriptor-change: 57a32d4c7cbd861d   # turns off sca on api; remove once merged
+```
+
+The run is then judged by the pull request's own descriptor and still lists what the base's would
+have decided. The digest names this descriptor only, so a later edit is held to its base again;
+remove the line once the pull request merges.
+
+The switch is as strong as the review your pipeline files get. Put the workflow or template file
+under `CODEOWNERS` with a required review, as the descriptor should be.
 
 ## Do not pay for the base scan twice
 
@@ -209,41 +551,68 @@ Pin the version in both places if you take this route:
 
 ```yaml
 - uses: draugr-dev/draugr@v0
-  with: { version: v0.120.0 }     # the same version that produced the stored base
+  with: { saga: draugr.saga.yaml, version: v0.120.0 }   # the version that produced the stored base
 ```
 
 and re-scan the base whenever you move it. The cache above avoids the whole question, which is why
 it is the one to reach for first.
 
+A stored base from 0.189.3 or earlier also recorded no `.semgrepignore` below a checkout's root, so
+the comparison reads that file at the commit the base was scanned at. A shallow clone, which is what
+`actions/checkout` makes by default, does not hold that commit, and a nested `.semgrepignore` is then
+held as though the pull request added it. The run prints the command that fetches the one commit it
+needs, `git fetch --no-tags --depth 1 origin <commit>`. Scanning the base again with the new release
+settles it too. The action and the GitLab and Azure templates scan both sides with one release, so
+they never compare against an older base.
+
 ## In CI: let the action do it
 
 On GitHub, you don't wire this up by hand. The first-party action's default **`mode: auto`** runs a
 diff on `pull_request` events. It scans the base and head for you and posts one sticky new/fixed
-comment, and a full scan on push. One workflow, one Saga:
+comment, and a full scan on a push to `main`. One workflow, and the Saga `draugr init` writes:
 
 ```yaml
-on: [push, pull_request]
+name: Security
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
-  security-events: write   # push: code scanning
-  pull-requests: write     # PR: the diff comment
+  pull-requests: write          # the pull-request comment
+  security-events: write        # the Security tab, on a push
 jobs:
   draugr:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }        # diff needs the base commit
-      - uses: draugr-dev/draugr@v0
+        with:
+          fetch-depth: 0          # the comparison needs the base commit
+      - id: draugr
+        uses: draugr-dev/draugr@v0   # pin @vX.Y.Z for reproducible CI
         with:
           saga: draugr.saga.yaml
-          tools: true
-          fail-on-new: high             # gate only on findings this PR introduces
+          tools: true             # provision the scanners the controls need
+          fail-on-new: P1         # fail a pull request on a new P1 finding
+      - if: always() && github.event_name == 'push'   # even when the gate fails
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.draugr.outputs.sarif }}
 ```
+
+This is [`examples/github-actions.yml`](../../examples/github-actions.yml). The push trigger names
+`main` so that a pull request from a branch of this repository runs once, as a diff, rather than
+once more as a full scan of the branch. `fail-on-new` is set in the workflow because `draugr init`
+writes no `config.gate.failOnNew`, and a diff with no threshold fails on nothing.
 
 `diff-view: actions` changes what the comment says, grouping the change into the things somebody
 would do rather than listing every finding. GitLab's template takes `DRAUGR_DIFF_VIEW`, and Azure's
 takes `diffView`. It belongs in the template because which shape a team wants is a property of how
 they review rather than of the change.
+
+The GitHub Action posts this comment on a public repository by default, and `log: findings` lists
+the findings instead; see
+[what a public repository's log shows](github-action.md#what-a-public-repositorys-log-shows).
 
 See the [GitHub Action guide](github-action.md) for all inputs and modes. The rest of this page
 covers running `draugr diff` directly, for other CI systems, or to understand what the action does
@@ -303,6 +672,20 @@ filtered inputs reads every finding the filter removed as fixed.
 findings at or above the given severity / priority, matched as described in [what counts as "the
 same finding"](#what-counts-as-the-same-finding).
 
+The same gate can be written in the descriptor as
+[`config.gate.failOnNew`](../reference/saga-schema.md#configgate), where it is reviewed with the rest
+of the policy, and `--fail-on-new` overrides it for one run.
+
+`draugr scan --base main/results.sarif` applies it within the scan, by the comparison `draugr diff`
+makes, and the scan is then judged as the diff judges a pair. Its verdict and exit code come from the
+gate on new findings, its console prints the change in the layout `draugr diff` prints, and its last
+line on a failure names the gate, the new findings that met it and the base's revision, as
+`draugr: fails on <band>: <n> new findings since <revision>`. The whole run's outcome against
+`--fail-on` decides nothing, and the `report.json` the scan writes and publishes records it as
+`gate.wholeRun` beside the gate, the base and the verdict. Its JUnit report fails only the new
+findings that met the gate, the ones the exit code failed on. See [gating on new
+findings](../reference/cli.md#gating-on-new-findings).
+
 ## Post the delta as a PR comment
 
 `--publish` posts the diff as a **sticky** pull-request comment, updated in place on each push,
@@ -318,6 +701,13 @@ with `$GITHUB_TOKEN`, `azure-pr-comment` under Azure Pipelines with `$SYSTEM_ACC
 step; see [Azure Pipelines](azure-pipelines.md#a-sticky-comment). GitLab needs a token with `api`
 scope, because the `CI_JOB_TOKEN` in every job cannot post notes; see [reports &
 publishers](reports-and-publishers.md#gitlab).
+
+GitHub gives a fork's pull request a read-only `GITHUB_TOKEN`, so the comment cannot be posted there,
+and `--publish` then exits non-zero after reporting the gate. The [Action](github-action.md) leaves
+`--publish` off for a fork and writes the diff to the job summary. A workflow that runs `draugr
+diff` itself passes the flag only when `github.event.pull_request.head.repo.full_name` equals
+`github.repository`. `head.repo.fork` is true for a pull request between two branches of a fork,
+whose token can post.
 
 The diff keeps its **own** sticky comment, separate from the one a Saga's PR-comment publisher
 maintains. A pipeline can run both, the state of the branch, and what this pull request changed, and

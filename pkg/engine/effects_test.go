@@ -33,7 +33,7 @@ func (s effectScanner) Scan(context.Context, plugin.Target, plugin.Config) (sari
 	return sarif.Report{Tool: s.name}, nil
 }
 
-// effectController plans one job for the scanner under test.
+// effectController plans one job for the scanner under test per image the component lists.
 type effectController struct{ scanner string }
 
 func (c effectController) Info() plugin.ControllerInfo {
@@ -44,7 +44,11 @@ func (c effectController) Plan(_ saga.Model, comp *saga.Component) ([]plugin.Sca
 	if comp == nil {
 		return nil, nil
 	}
-	return []plugin.ScanJob{{Scanner: c.scanner, Target: plugin.ImageTarget{Ref: "alpine:3"}}}, nil
+	var jobs []plugin.ScanJob
+	for _, img := range comp.Images {
+		jobs = append(jobs, plugin.ScanJob{Scanner: c.scanner, Target: plugin.ImageTarget{Ref: img.Image}})
+	}
+	return jobs, nil
 }
 
 func (c effectController) Aggregate(reports []sarif.Report) (plugin.ControlResult, error) {
@@ -157,6 +161,90 @@ func TestReadOnlyScannerRecordsNoEffects(t *testing.T) {
 	}
 }
 
+// optionController plans one job per component image, setting the option "opt" on the jobs of
+// the components named in on.
+type optionController struct {
+	scanner string
+	on      map[string]bool
+}
+
+func (c optionController) Info() plugin.ControllerInfo {
+	return plugin.ControllerInfo{Name: "images", Scope: plugin.ScopeComponent, DefaultScanners: []string{c.scanner}}
+}
+
+func (c optionController) Plan(_ saga.Model, comp *saga.Component) ([]plugin.ScanJob, error) {
+	if comp == nil {
+		return nil, nil
+	}
+	var jobs []plugin.ScanJob
+	for _, img := range comp.Images {
+		jobs = append(jobs, plugin.ScanJob{Scanner: c.scanner, Target: plugin.ImageTarget{Ref: img.Image},
+			Config: plugin.Config{"opt": c.on[comp.Name]}})
+	}
+	return jobs, nil
+}
+
+func (c optionController) Aggregate(reports []sarif.Report) (plugin.ControlResult, error) {
+	return plugin.ControlResult{Control: "images", Report: sarif.Merge(reports...)}, nil
+}
+
+// twoComponentModel is two components, each with an image of its own.
+func twoComponentModel() saga.Model {
+	return saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{"images": {"enabled": true}}},
+		Components: []saga.Component{
+			{Name: "api", Images: []saga.Image{{Image: "acme/api:1"}}},
+			{Name: "web", Images: []saga.Image{{Image: "acme/web:1"}}},
+		},
+	}
+}
+
+// An effect an option turns on belongs to the jobs whose config sets it: recorded when one of two
+// components sets it, and not when neither does.
+func TestOptionEffectIsRecordedOnlyForTheJobsThatSetIt(t *testing.T) {
+	s := effectScanner{name: "resolves", effects: []plugin.Effect{{
+		Kind: plugin.EffectDisclosure, Detail: "sends coordinates", Option: "opt",
+	}}}
+	for name, tc := range map[string]struct {
+		on   map[string]bool
+		want int
+	}{
+		"one of two sets it": {map[string]bool{"api": true}, 1},
+		"neither sets it":    {nil, 0},
+	} {
+		reg := NewRegistry()
+		reg.RegisterController(optionController{scanner: s.name, on: tc.on})
+		reg.RegisterScanner(s)
+		res, err := New(reg).Run(context.Background(), twoComponentModel())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(res.Effects) != tc.want {
+			t.Errorf("%s: effects = %+v, want %d", name, res.Effects, tc.want)
+		}
+	}
+}
+
+// A consent-gated effect behind an option refuses only the job that sets it.
+func TestOptionEffectIsGatedOnlyWhereSet(t *testing.T) {
+	s := effectScanner{name: "creates", effects: []plugin.Effect{{
+		Kind: plugin.EffectMutate, Detail: "creates a Job", Option: "opt",
+	}}}
+	run := func(on map[string]bool) error {
+		reg := NewRegistry()
+		reg.RegisterController(optionController{scanner: s.name, on: on})
+		reg.RegisterScanner(s)
+		_, err := New(reg).Run(context.Background(), twoComponentModel())
+		return err
+	}
+	if err := run(nil); err != nil {
+		t.Errorf("no job sets the option, so nothing needs accepting: %v", err)
+	}
+	if err := run(map[string]bool{"web": true}); err == nil || !strings.Contains(err.Error(), "creates a Job") {
+		t.Errorf("the job setting the option should be refused, got %v", err)
+	}
+}
+
 func TestDedupeEffects(t *testing.T) {
 	net := plugin.Effect{Kind: plugin.EffectNetwork, Detail: "probes"}
 	mut := plugin.Effect{Kind: plugin.EffectMutate, Detail: "creates"}
@@ -182,5 +270,90 @@ func TestEffectKindRequiresConsent(t *testing.T) {
 		if got := kind.RequiresConsent(); got != want {
 			t.Errorf("%s.RequiresConsent() = %v, want %v", kind, got, want)
 		}
+	}
+}
+
+// specController plans one host job per component, with spec on the hosts of the components named
+// in spec.
+type specController struct {
+	scanner string
+	spec    map[string]bool
+}
+
+func (c specController) Info() plugin.ControllerInfo {
+	return plugin.ControllerInfo{Name: "images", Scope: plugin.ScopeComponent, DefaultScanners: []string{c.scanner}}
+}
+
+func (c specController) Plan(_ saga.Model, comp *saga.Component) ([]plugin.ScanJob, error) {
+	if comp == nil {
+		return nil, nil
+	}
+	host := plugin.HostTarget{URL: "https://" + comp.Name + ".example.com"}
+	if c.spec[comp.Name] {
+		host.Spec = &plugin.HostSpec{Path: "./" + comp.Name + ".yaml"}
+	}
+	return []plugin.ScanJob{{Scanner: c.scanner, Target: host}}, nil
+}
+
+func (c specController) Aggregate(reports []sarif.Report) (plugin.ControlResult, error) {
+	return plugin.ControlResult{Control: "images", Report: sarif.Merge(reports...)}, nil
+}
+
+// A consent-gated effect that a host's spec turns on refuses the job whose host declares spec and
+// no other. Accepted, it runs, and it is recorded for that job alone.
+func TestSpecEffectIsGatedOnlyForAHostWithSpec(t *testing.T) {
+	s := effectScanner{name: "fuzzes", effects: []plugin.Effect{
+		{Kind: plugin.EffectNetwork, Detail: "probes"},
+		{Kind: plugin.EffectMutate, Detail: "fuzzes every parameter", Spec: true},
+	}}
+	run := func(spec map[string]bool, allow ...string) (Result, error) {
+		reg := NewRegistry()
+		reg.RegisterController(specController{scanner: s.name, spec: spec})
+		reg.RegisterScanner(s)
+		model := twoComponentModel()
+		model.Config.AllowEffects = saga.EffectPermissions(allow)
+		return New(reg).Run(context.Background(), model)
+	}
+	if _, err := run(nil); err != nil {
+		t.Errorf("no host declares spec, so nothing needs accepting: %v", err)
+	}
+	if _, err := run(map[string]bool{"web": true}); err == nil || !strings.Contains(err.Error(), "fuzzes every parameter") ||
+		strings.Contains(err.Error(), "images/api/") {
+		t.Errorf("only the host with spec should be refused, naming what it would do, got %v", err)
+	}
+	res, err := run(map[string]bool{"web": true}, "mutate")
+	if err != nil {
+		t.Fatalf("mutate accepted: %v", err)
+	}
+	mutates := 0
+	for _, e := range res.Effects {
+		if e.Kind == plugin.EffectMutate {
+			mutates++
+		}
+	}
+	if mutates != 1 {
+		t.Errorf("effects = %+v, want mutate recorded once, for the host with spec", res.Effects)
+	}
+}
+
+// A component with two targets plans a job for each, and an unaccepted effect is refused the same
+// way for both, so the refusal is reported once: one thing to fix, said once.
+func TestAnUnacceptedEffectIsRefusedOnceForEveryJobItStops(t *testing.T) {
+	var ran bool
+	s := effectScanner{
+		name: "creates-things", ran: &ran,
+		effects: []plugin.Effect{{Kind: plugin.EffectMutate, Detail: "creates a Job in the cluster"}},
+	}
+	m := effectModel()
+	m.Components[0].Images = append(m.Components[0].Images, saga.Image{Image: "alpine:4"})
+	_, err := effectEngine(t, s).Run(context.Background(), m)
+	if err == nil {
+		t.Fatal("expected the run to refuse a scanner with an unaccepted effect")
+	}
+	if n := strings.Count(err.Error(), "creates a Job in the cluster"); n != 1 {
+		t.Errorf("the refusal is reported %d times, want once:\n%v", n, err)
+	}
+	if ran {
+		t.Error("the scanner ran despite its effect not being accepted")
 	}
 }

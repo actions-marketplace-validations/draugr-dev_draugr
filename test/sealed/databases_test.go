@@ -1,8 +1,11 @@
 package sealed
 
 import (
+	"archive/zip"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,12 +350,56 @@ func TestWriteGrypeDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if imported.Digest != "xxh64:"+digest || imported.ClientVersion != "v6.1.9" {
-		t.Errorf("import.json = %s, want the database's digest xxh64:%s and v6.1.9", raw, digest)
+	if imported.Digest != "xxh64:"+digest || imported.ClientVersion != grypeClientVersion() {
+		t.Errorf("import.json = %s, want the database's digest xxh64:%s and %s", raw, digest, grypeClientVersion())
+	}
+	if err := GrypeDBRewritten(home); err != nil {
+		t.Errorf("GrypeDBRewritten on the database as written: %v", err)
 	}
 	// Written twice, the second replaces the first rather than failing on tables that exist.
 	if err := WriteGrypeDB(home, advs, built); err != nil {
 		t.Errorf("rewrite: %v", err)
+	}
+}
+
+// A Grype whose schema addition is later than the database's rehydrates it and records its own
+// schema in import.json. The check names the schema it found, which is the value the constants
+// need, and stays quiet where there is no database to judge.
+func TestGrypeDBRewritten(t *testing.T) {
+	if err := GrypeDBRewritten(t.TempDir()); err != nil {
+		t.Errorf("no database: %v", err)
+	}
+
+	home := t.TempDir()
+	if err := WriteGrypeDB(home, loadTestAdvisories(t), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(home, ".cache", "grype", "db", "6", "import.json")
+	// A later addition than the pinned one, which is what a newer Grype records after rehydrating.
+	later := fmt.Sprintf("v%d.%d.%d", GrypeSchemaModel, grypeSchemaRevision, grypeSchemaAddition+1)
+	if err := writeJSON(record, map[string]string{"digest": "xxh64:0", "client_version": later}); err != nil {
+		t.Fatal(err)
+	}
+	err := GrypeDBRewritten(home)
+	if err == nil || !strings.Contains(err.Error(), later) || !strings.Contains(err.Error(), "test/sealed/grypedb.go") {
+		t.Errorf("rewritten for %s: err = %v, want it to name the schema and the file to change", later, err)
+	}
+
+	if err := os.WriteFile(record, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := GrypeDBRewritten(home); err == nil {
+		t.Error("an unreadable import record passed")
+	}
+
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(record, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := GrypeDBRewritten(home); err == nil {
+		t.Error("an import record that cannot be read passed")
 	}
 }
 
@@ -380,4 +427,88 @@ func TestWriteGrypeDBIntoAFile(t *testing.T) {
 	if _, err := xxh64File(filepath.Join(blocked, "missing")); err == nil {
 		t.Error("digested a file that does not exist")
 	}
+}
+
+func TestWriteOSVDB(t *testing.T) {
+	home := t.TempDir()
+	fetched := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := WriteOSVDB(home, loadTestAdvisories(t), fetched); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, ".draugr", "data", "osv-scanner", "osv-scalibr")
+	path := filepath.Join(root, "PyPI", "all.zip")
+	if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(fetched) {
+		t.Fatalf("PyPI archive: %v %v", info, err)
+	}
+	z, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = z.Close() }()
+	if len(z.File) != 1 || z.File[0].Name != "CVE-2018-1000656.json" {
+		t.Fatalf("PyPI archive holds %v", z.File)
+	}
+	r, err := z.File[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		ID       string `json:"id"`
+		Affected []struct {
+			Package struct{ Ecosystem, Name string } `json:"package"`
+			Ranges  []struct {
+				Events []map[string]string `json:"events"`
+			} `json:"ranges"`
+		} `json:"affected"`
+		DatabaseSpecific struct{ Severity string } `json:"database_specific"`
+	}
+	if err := json.NewDecoder(r).Decode(&rec); err != nil {
+		t.Fatal(err)
+	}
+	a := rec.Affected[0]
+	if rec.ID != "CVE-2018-1000656" || a.Package.Ecosystem != "PyPI" || a.Package.Name != "flask" ||
+		a.Ranges[0].Events[1]["fixed"] != "0.12.3" || rec.DatabaseSpecific.Severity != "HIGH" {
+		t.Errorf("record = %+v", rec)
+	}
+	if raw := readZipEntry(t, filepath.Join(root, "Go", "all.zip"), "CVE-2021-38561.json"); !strings.Contains(raw, `{"fixed":"0.3.7"}`) {
+		t.Errorf("the Go record keeps the module system's v: %s", raw)
+	}
+	// retire.js identifies a library by its file, so js advisories have no OSV ecosystem to go in.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == "js" {
+			t.Error("wrote a database for js")
+		}
+	}
+}
+
+func TestWriteOSVDBIntoAFile(t *testing.T) {
+	blocked := filepath.Join(t.TempDir(), "home")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteOSVDB(blocked, loadTestAdvisories(t), time.Now()); err == nil {
+		t.Error("wrote a database under a file")
+	}
+}
+
+func readZipEntry(t *testing.T, path, name string) string {
+	t.Helper()
+	z, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = z.Close() }()
+	r, err := z.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

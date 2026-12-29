@@ -19,8 +19,8 @@ import (
 // And a line that redraws itself is noise in a CI log, where the file keeps every frame, so the
 // same output that helps a person watching costs a reader of the log a screen of carriage returns.
 //
-// Suppressed by --no-tips and DRAUGR_NO_TIPS alongside the other advisory output: somebody who has
-// turned that off has said they want the report and nothing else.
+// Suppressed by --no-tips, DRAUGR_NO_TIPS and output.tips: false alongside the other advisory
+// output: somebody who has turned that off has said they want the report and nothing else.
 type progressLine struct {
 	w io.Writer
 	// mu serializes writes. The engine reports under its own lock, but nothing promises the same
@@ -38,6 +38,10 @@ type progressLine struct {
 	// wondering whether anything is happening.
 	last  engine.ProgressEvent
 	start time.Time
+	// now is the clock a frame's figures are read against. A field so a test can hold time still,
+	// since a figure computed from the wall clock moves on between the line that sets it up and the
+	// one that checks it, by a whole second on a slow enough machine.
+	now func() time.Time
 	// stop ends the repaint loop. Buffered so done never blocks on a ticker that has already
 	// gone away.
 	stop chan struct{}
@@ -83,11 +87,14 @@ func (p *progressLine) writeThrough(b []byte) (int, error) {
 	return p.w.Write(b)
 }
 
-// erase clears every drawn line. Callers hold mu.
+// erase clears every drawn line and leaves the cursor at the start of the frame's first row.
+// Callers hold mu.
 //
 // Moves back over the frame and clears each row rather than overwriting with spaces: the frame is
 // several lines now, and a terminal that has scrolled since would otherwise have blanks written
-// over whatever moved into their place.
+// over whatever moved into their place. The cursor sits on the frame's last row, so a frame of n
+// rows is n clears and n-1 moves up; one more move would clear the row above the frame, which is
+// the reader's own, usually the command they typed.
 func (p *progressLine) erase() {
 	if p.drawn == 0 {
 		return
@@ -95,7 +102,7 @@ func (p *progressLine) erase() {
 	// One write, for the reason draw builds one: a block cleared a row at a time is a block a
 	// reader watches empty.
 	var b strings.Builder
-	for range p.drawn {
+	for range p.drawn - 1 {
 		b.WriteString("\r\033[2K\033[1A")
 	}
 	b.WriteString("\r\033[2K")
@@ -107,7 +114,7 @@ func (p *progressLine) erase() {
 
 // newProgressLine returns a renderer, or nil when nothing should be drawn.
 func newProgressLine(w io.Writer, opts scanOptions) *progressLine {
-	if opts.noTips || tipsDisabled() || !tui.IsTerminal(w) {
+	if opts.tipsOff() || !tui.IsTerminal(w) {
 		return nil
 	}
 	return newProgressLineFor(w)
@@ -117,7 +124,7 @@ func newProgressLine(w io.Writer, opts scanOptions) *progressLine {
 // terminal. Separated from newProgressLine so a test can exercise the drawing without a terminal.
 func newProgressLineFor(w io.Writer) *progressLine {
 	p := &progressLine{
-		w: w, painter: tui.For(w), start: time.Now(), stop: make(chan struct{}, 1),
+		w: w, painter: tui.For(w), start: time.Now(), now: time.Now, stop: make(chan struct{}, 1),
 	}
 	p.columns = func() int { return tui.Columns(w) }
 	active.Store(p)
@@ -173,7 +180,13 @@ func (p *progressLine) update(ev engine.ProgressEvent) {
 // taking whatever the reader had on it. A line too long to fit is unreadable either way; this one
 // is also destructive, and only on a window narrow enough that whoever wrote it never sees it.
 func (p *progressLine) draw(ev engine.ProgressEvent) {
-	lines := progressFrame(ev, p.painter, time.Since(p.start))
+	// Read once, so the headline and every step describe the same moment. A renderer built without a
+	// clock reads the wall clock.
+	now := time.Now()
+	if p.now != nil {
+		now = p.now()
+	}
+	lines := progressFrame(ev, p.painter, now.Sub(p.start), now)
 	if len(lines) == 0 {
 		return
 	}
@@ -256,13 +269,16 @@ func (p *progressLine) done() {
 // the reader watches work disappear and cannot tell finished from not started.
 //
 // A row that stays, and changes state, answers all three.
-func progressFrame(ev engine.ProgressEvent, col tui.Painter, elapsed time.Duration) []string {
+//
+// elapsed is how long the run has been going, and now is the moment the frame describes, which each
+// step's own clock is read against.
+func progressFrame(ev engine.ProgressEvent, col tui.Painter, elapsed time.Duration, now time.Time) []string {
 	if ev.Total == 0 {
 		return nil
 	}
 	lines := []string{progressHeadline(ev, col, elapsed)}
 	for _, st := range ev.Steps {
-		lines = append(lines, progressStepLine(st, col))
+		lines = append(lines, progressStepLine(st, col, now))
 	}
 	return lines
 }
@@ -270,6 +286,11 @@ func progressFrame(ev engine.ProgressEvent, col tui.Painter, elapsed time.Durati
 // progressHeadline is the count, and the failures if there are any.
 func progressHeadline(ev engine.ProgressEvent, col tui.Painter, elapsed time.Duration) string {
 	line := fmt.Sprintf("Scanning %d/%d", ev.Complete, ev.Total)
+	// Before any job starts, the run may be waiting on a scanner's data. Named, so a first run that
+	// spends its first minute downloading a database does not read as a run that is stuck at 0.
+	if ev.Refreshing != "" {
+		line = "Refreshing " + ev.Refreshing
+	}
 	if elapsed >= time.Second {
 		line += "  " + col.Paint(tui.StyleMuted, shortDuration(elapsed))
 	}
@@ -284,7 +305,7 @@ func progressHeadline(ev engine.ProgressEvent, col tui.Painter, elapsed time.Dur
 // The mark carries the state and the color reinforces it, rather than the color carrying it alone.
 // The same output goes to terminals with no color, and to people who cannot distinguish the ones
 // it uses.
-func progressStepLine(st engine.ProgressStep, col tui.Painter) string {
+func progressStepLine(st engine.ProgressStep, col tui.Painter, now time.Time) string {
 	mark, style := "·", tui.StyleMuted // planned, not started
 	switch {
 	case st.Failed > 0 && st.Done == st.Total:
@@ -308,7 +329,7 @@ func progressStepLine(st engine.ProgressStep, col tui.Painter) string {
 	// "0s" on its way past, and a figure that appears and disappears draws the eye to the steps
 	// that need it least.
 	if since := st.RunningSince; !since.IsZero() {
-		if elapsed := time.Since(since); elapsed >= slowEnoughToTime {
+		if elapsed := now.Sub(since); elapsed >= slowEnoughToTime {
 			detail += "  " + shortDuration(elapsed)
 		}
 	}

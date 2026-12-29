@@ -22,6 +22,20 @@ func TestMain(m *testing.M) {
 	findLocalGoVulnDB = func(time.Time, time.Duration) (feeds.LocalGoVulnDB, error) {
 		return feeds.LocalGoVulnDB{}, feeds.ErrNoLocalGoVulnDB
 	}
+	// Nor the developer's own govulncheck: the Go it was built with would decide which test modules
+	// a scan refuses. A test that is about that names a build Go itself.
+	govulncheckBuildGo = func() string { return "" }
+	// Nor fetch the Go vulnerability database: a test about the refresh supplies its own fetch.
+	fetchGoVulnDB = func(context.Context) error { return errors.New("no test fetches the Go vulnerability database") }
+	// Nor the developer's own Trivy: its version is kept for the process, so one test asking would
+	// set the flags every later test builds, and the outcome would depend on what is on PATH and on
+	// the order tests ran in. A test about a version sets its own.
+	sharedTrivyVersion = &trivyVersionProbe{run: func(context.Context, []string) ([]byte, error) {
+		return nil, errors.New("no test reads the machine's Trivy")
+	}}
+	// Nor a tool directory the developer's shell exported: a test that isolates Draugr's directory
+	// by setting HOME reads the temporary home it set. A test about DRAUGR_HOME sets it itself.
+	_ = os.Unsetenv("DRAUGR_HOME")
 	os.Exit(m.Run())
 }
 
@@ -64,6 +78,9 @@ func goModule(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.21\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(goMain), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -76,7 +93,7 @@ func dbArg(argv []string) string {
 
 func TestGovulncheckReadsACheckedLocalCopy(t *testing.T) {
 	useGoVulnDB(t, localCopy)
-	for _, argv := range govulncheckArgs(goModule(t), plugin.Config{}) {
+	for _, argv := range govulncheckArgs(goModule(t), nil, plugin.Config{}) {
 		if got := dbArg(argv); got != "file:///cache/govulndb" {
 			t.Errorf("argv = %v, want -db file:///cache/govulndb", argv)
 		}
@@ -100,7 +117,7 @@ func TestGovulncheckReadsTheLocalCopyOffline(t *testing.T) {
 	if err := govulncheckPreflight(context.Background()); err != nil {
 		t.Fatalf("offline with a usable copy: %v", err)
 	}
-	if got := dbArg(govulncheckArgs(goModule(t), plugin.Config{})[0]); got == "" {
+	if got := dbArg(govulncheckArgs(goModule(t), nil, plugin.Config{})[0]); got == "" {
 		t.Error("offline with a usable copy, and govulncheck was not pointed at it")
 	}
 }
@@ -109,7 +126,7 @@ func TestGovulncheckReadsTheLocalCopyOffline(t *testing.T) {
 // that fails its checks must never reach -db, online or off.
 func TestGovulncheckNeverReadsARefusedCopy(t *testing.T) {
 	useGoVulnDB(t, refusedCopy)
-	for _, argv := range govulncheckArgs(goModule(t), plugin.Config{}) {
+	for _, argv := range govulncheckArgs(goModule(t), nil, plugin.Config{}) {
 		if got := dbArg(argv); got != "" {
 			t.Errorf("a refused copy was passed to govulncheck: %v", argv)
 		}
@@ -149,7 +166,7 @@ func TestGovulncheckRefusesToRunOfflineWithoutAUsableCopy(t *testing.T) {
 
 func TestGovulncheckWithNoCopyUsesTheDefaultDatabase(t *testing.T) {
 	useGoVulnDB(t, noCopy)
-	if got := dbArg(govulncheckArgs(goModule(t), plugin.Config{})[0]); got != "" {
+	if got := dbArg(govulncheckArgs(goModule(t), nil, plugin.Config{})[0]); got != "" {
 		t.Errorf("-db %q with no local copy", got)
 	}
 	if got := resolveGovulnDB().describe(); got != "vuln.go.dev" {
@@ -243,5 +260,108 @@ func TestGovulncheckCacheVersionReadsTheLocalCopy(t *testing.T) {
 	}
 	if p := localGovulncheckVersion("file:///elsewhere"); p == localVersionProbes[url] || dbArg(p.argv) != "file:///elsewhere" {
 		t.Errorf("a second database shared the first one's probe: %v", p.argv)
+	}
+}
+
+// useFetch makes fetch the refresh's download for one test.
+func useFetch(t *testing.T, fetch func(context.Context) error) {
+	t.Helper()
+	orig := fetchGoVulnDB
+	fetchGoVulnDB = fetch
+	t.Cleanup(func() { fetchGoVulnDB = orig })
+}
+
+var errStaleCopy = errors.New("local Go vulnerability database fetched 2026-09-20 08:00 UTC, older than 24h")
+
+// A stale local copy is fetched again before the jobs start, so govulncheck reads it on this machine
+// rather than sending the module's dependencies to vuln.go.dev.
+func TestGovulncheckRefreshesAStaleCopyBeforeTheRun(t *testing.T) {
+	refreshed := false
+	useGoVulnDB(t, func(now time.Time, maxAge time.Duration) (feeds.LocalGoVulnDB, error) {
+		if !refreshed {
+			return feeds.LocalGoVulnDB{}, errStaleCopy
+		}
+		return localCopy(now, maxAge)
+	})
+	useFetch(t, func(context.Context) error { refreshed = true; return nil })
+
+	if err := NewGovulncheck().(plugin.Prewarmer).Prewarm(context.Background()); err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if !refreshed {
+		t.Fatal("a stale copy was not fetched again")
+	}
+	if got := dbArg(govulncheckArgs(goModule(t), nil, plugin.Config{})[0]); got != "file:///cache/govulndb" {
+		t.Errorf("-db %q after the refresh, want the local copy", got)
+	}
+	if got := resolveGovulnDB().describe(); !strings.HasPrefix(got, "local copy") {
+		t.Errorf("describe = %q, want the local copy", got)
+	}
+}
+
+// A refresh that fails leaves the stale copy unread: the run falls back to vuln.go.dev, the
+// report says why, and the data refresh is recorded as failed.
+func TestGovulncheckNamesAFailedRefresh(t *testing.T) {
+	useGoVulnDB(t, func(time.Time, time.Duration) (feeds.LocalGoVulnDB, error) {
+		return feeds.LocalGoVulnDB{}, errStaleCopy
+	})
+	useFetch(t, func(context.Context) error { return errors.New("unexpected status 503 Service Unavailable") })
+
+	err := NewGovulncheck().(plugin.Prewarmer).Prewarm(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("Prewarm err = %v, want the failed fetch", err)
+	}
+	if got := dbArg(govulncheckArgs(goModule(t), nil, plugin.Config{})[0]); got != "" {
+		t.Errorf("-db %q, want no local copy after a failed refresh", got)
+	}
+	if err := govulncheckPreflight(context.Background()); err != nil {
+		t.Errorf("online, a failed refresh should fall back to vuln.go.dev: %v", err)
+	}
+	want := "vuln.go.dev (" + errStaleCopy.Error() + "; refreshing it failed: unexpected status 503 Service Unavailable)"
+	if got := resolveGovulnDB().describe(); got != want {
+		t.Errorf("describe = %q\nwant       %q", got, want)
+	}
+}
+
+// Nothing is fetched for a copy that is current, for a machine that never fetched one, or offline.
+func TestGovulncheckRefreshFetchesOnlyAStaleCopyOnline(t *testing.T) {
+	for name, tc := range map[string]struct {
+		find    func(time.Time, time.Duration) (feeds.LocalGoVulnDB, error)
+		offline bool
+	}{
+		"current copy":       {find: localCopy},
+		"no copy":            {find: noCopy},
+		"stale copy offline": {find: refusedCopy, offline: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.offline {
+				offline(t)
+			}
+			useGoVulnDB(t, tc.find)
+			useFetch(t, func(context.Context) error {
+				t.Error("fetched the Go vulnerability database")
+				return nil
+			})
+			if err := refreshGovulnDB(context.Background()); err != nil {
+				t.Errorf("refresh: %v", err)
+			}
+		})
+	}
+}
+
+// Offline with no usable local copy, govulncheck cannot run, and the cache version asks nothing:
+// govulncheck's own -version without -db would ask vuln.go.dev for the database's date.
+func TestGovulncheckCacheVersionAsksNothingWhenItCannotRun(t *testing.T) {
+	offline(t)
+	useGoVulnDB(t, noCopy)
+	orig := sharedGovulncheckVersion
+	t.Cleanup(func() { sharedGovulncheckVersion = orig })
+	asked := false
+	sharedGovulncheckVersion = &toolVersionProbe{
+		argv: []string{"govulncheck", "-version"}, extract: govulncheckVersion,
+		run: func(context.Context, []string) ([]byte, error) { asked = true; return nil, nil },
+	}
+	if got := govulncheckCacheVersion(context.Background()); got != "" || asked {
+		t.Errorf("cache version = %q, probe ran = %v; want none and no probe", got, asked)
 	}
 }

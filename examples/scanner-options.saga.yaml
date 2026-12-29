@@ -16,14 +16,18 @@ release:
   version: "1.0"
 
 config:
-  # kube-bench runs a Job in your cluster and deletes it, and the Mend connectors create a project
-  # in your Mend account. Both declare that, and Draugr refuses to run a scanner whose effects are
-  # not listed here.
+  # kube-bench runs a Job in your cluster and deletes it, the Mend connectors create a project in
+  # your Mend account, and nuclei with intrusive: true can write to the endpoint. Each declares
+  # that, and Draugr refuses to run a scanner whose effects are not listed here.
   allowEffects: [mutate, privilege]
 
   controls:
     images:
       enabled: true
+      cpeMatches: suppress                           # report (default) | suppress: whether a
+                                                     # finding Grype matched only by CPE, on an
+                                                     # Alpine apk package, counts. suppress also
+                                                     # sets aside real flaws Alpine has not assessed
       trivy:
         pkgTypes: [library]                          # os | library. Both by default. Narrow it to
                                                      # library when a platform team owns the base
@@ -40,24 +44,44 @@ config:
 
     sca:
       enabled: true
+      devDependencies: report                        # suppress (default) | report: whether a
+                                                     # finding in a development dependency counts
+      providedDependencies: report                   # suppress (default) | report: whether a
+                                                     # finding in a pom.xml dependency in provided
+                                                     # or system scope counts
+      cpeMatches: report                             # suppress (default) | report: whether a
+                                                     # finding Grype matched only by CPE, on a
+                                                     # package type such as dart-pub or pod, counts
+      ownPackages: report                            # suppress (default) | report: whether a
+                                                     # finding about the project's own package,
+                                                     # such as a Cargo workspace member, counts
+      nonShippingPaths: report                       # report (default) | suppress: whether a
+                                                     # finding in a dependency file under tests/
+                                                     # or examples/ counts
       trivyFs:
         filePatterns:                                # more files for an analyzer to read, each
           - "pip:requirements-.*\\.txt"              # analyzer:regex. pip reads only
                                                      # requirements.txt by default
-        includeDevDeps: true                         # development dependencies too (npm, Yarn,
-                                                     # Gradle)
         detectionPriority: comprehensive             # precise (default) | comprehensive, which
                                                      # reads >=1.2 as its minimum version
         pkgTypes: [library]                          # os | library, as for the image: skip the
                                                      # OS layer
         dbRepository:                                # the vulnerability database, from a mirror
           - registry.internal/trivy-db:2
+        # resolveMaven: true                         # fetch each dependency's pom from Maven
+                                                     # Central, which sends its coordinates there.
+                                                     # Off, a pom.xml with poms Trivy could not
+                                                     # read is listed under unread-files
       grypeFs:
         enabled: true                                # opt-in. Both scanners run over the same
         byCve: true                                  # tree, and a flaw both find counts once
       retirejs:
         enabled: true                                # opt-in, and the only option it takes:
                                                      # fingerprints JavaScript no lockfile names
+      osvScanner:
+        enabled: true                                # opt-in, and the only option it takes:
+                                                     # PyPA, RustSec, Go and Erlang advisories,
+                                                     # always offline
       # mendSca:
       #   enabled: true
       #   productToken: 1a2b3c4d                     # which Mend product this reports into.
@@ -81,6 +105,8 @@ config:
       deny: ["AGPL-3.0-only", "SSPL-1.0"]            # SPDX ids that fail the gate. The control's
       warn: ["MPL-2.0"]                              # lists, read by every scanner serving it; a
                                                      # component may add to them and not remove
+      devDependencies: suppress                      # suppress (default) | report: whether license
+                                                     # findings in development dependencies count
       trivyLicense:
         full: true                                   # read LICENSE files and source headers as
                                                      # well as package metadata. Markedly slower
@@ -127,9 +153,17 @@ config:
 
     sast:
       enabled: true
+      nonShippingPaths: report                       # report (default) | suppress: whether a
+                                                     # finding under docs/, examples/, tests/ or
+                                                     # testdata/ counts. Counted, it is labeled and
+                                                     # listed after the shipped code's
       semgrep:
         config: p/owasp-top-ten                      # a registry ruleset, or a path or URL to a
                                                      # rules file. p/default when omitted
+        writeAccessInputs: report                    # lower (default) | report: whether a GitHub
+                                                     # Actions shell injection whose step inserts
+                                                     # only values people with write access set,
+                                                     # such as a dispatch input, is ranked P4
       gosec:
         enabled: true
         tags: [integration]                          # Go build tags to compile with. Code behind a
@@ -142,23 +176,32 @@ config:
 
     iac:
       enabled: true
+      nonShippingPaths: suppress                     # report (default) | suppress: set aside the
+                                                     # findings in example manifests and test
+                                                     # fixtures, with the reason recorded
       # trivyConfig:
       #   checks: [policies/rego]                    # Rego files or directories of them, relative
       #                                              # to where Draugr runs, added to Trivy's own
       #                                              # checks. Commented out: the path must exist
       #   namespaces: [user]                         # top-level package names to evaluate. Unset,
       #                                              # derived from the checks' package lines
+      kics:
+        enabled: true                                # opt-in, and the only option it takes: KICS
+                                                     # beside Trivy, from its image with Docker and
+                                                     # no network; a setting both flag counts once
 
     secrets:
       enabled: true
+      detectSecretsBaselines: report                 # suppress (default) | report: report
+                                                     # counts the hashes in a .secrets.baseline
       gitleaks:
         history: true                                # the commit history as well as the tree. A
                                                      # secret committed and later removed is still
                                                      # in every clone. Needs a full clone, so it is
                                                      # slower on a large repository
-        # config: .draugr/gitleaks.toml              # a rules file shared across repositories. A
-        #                                            # .gitleaks.toml in the scanned repository is
-        #                                            # read without this
+        # config: .draugr/gitleaks.toml              # a rules file shared across repositories. It
+        #                                            # replaces a .gitleaks.toml in the scanned
+        #                                            # repository, which is read without this
 
     headers:
       enabled: true
@@ -173,7 +216,7 @@ config:
                                                      # renewal is automated, so the gate fires when
                                                      # renewal has failed rather than on schedule
 
-    infrastructure:
+    kubernetes:
       enabled: true
       draugrK8sPolicies:
         enabled: true                                # reads the cluster and changes nothing, which
@@ -184,14 +227,10 @@ config:
       # control plane can see, which is the node checks.
       # kubeBenchJob runs it as a Job on a node, which is the only way to read a node's own files,
       # and that is why it needs `mutate` and `privilege` above.
+      # The benchmark and the context are the cluster's, under clusters: below.
       # kubeBench:
       #   enabled: true
-      #   benchmark: cis-1.9                         # or eks-1.5.0. Omit and kube-bench detects
-      #                                              # the cluster's version
-      #   version: "1.29"                            # selects the benchmark instead, ignored when
-      #                                              # benchmark is set
       #   targets: "master,node"                     # defaults to the node checks
-      #   context: prod-eu                           # kubeconfig context, defaults to the current
       #   configDir: /opt/kube-bench/cfg             # where the benchmark definitions live, for a
       #                                              # binary whose cfg/ sits beside it
       # kubeBenchJob:
@@ -205,14 +244,36 @@ config:
       #                                              # comma-separated key=value, to benchmark one
       #                                              # node pool
       #   timeout: 5m                                # how long to wait for the Job
-      #   benchmark: cis-1.9
       #   targets: "master,node"
-      #   context: prod-eu
+
+    # cloud:
+    #   enabled: true
+    #   prowler:
+    #     compliance: cis_4.0_gcp                    # a Prowler framework; its _gcp, _aws or _azure
+    #                                                # suffix picks the accounts it applies to.
+    #                                                # Defaults: cis_5.0_gcp, cis_7.0_aws,
+    #                                                # cis_6.0_azure. List them with
+    #                                                # prowler gcp|aws|azure --list-compliance
 
     # dast:
     #   enabled: true                                # sends real requests to a live endpoint, so
     #   nuclei:                                      # point it at staging and nothing else
-    #     enabled: true                              # native options: it takes only this
+    #     enabled: true
+    #     rateLimit: 50                              # requests per second, 150 by default
+    #     concurrency: 10                            # templates run at once, 25 by default
+    #     timeout: 30s                               # per response, 10s by default, in whole
+    #                                                # seconds
+    #     retries: 2                                 # resends of a failed request, 1 by default
+    #     excludeTags: [wordpress]                   # added to headers and intrusive, which are
+    #                                                # always skipped
+    #     tags: [cve, exposure]                      # run only templates carrying one of these
+    #     templates: [.draugr/nuclei]                # your own templates instead of the community
+    #                                                # set, relative to where Draugr runs
+    #     interactsh: false                          # skip the templates that need a callback to
+    #                                                # Nuclei's public oast.* servers
+    #     intrusive: true                            # also run the templates tagged intrusive,
+    #                                                # some of which write to the endpoint. Needs
+    #                                                # mutate in allowEffects
 
     # threats:
     #   enabled: true
@@ -226,6 +287,14 @@ config:
     #                                                # to what your key actually permits: exceeding
     #                                                # VirusTotal's limit risks a permanent ban
 
+clusters:
+  prod-eu:                                           # the name components refer to
+    context: prod-eu-admin                           # kubeconfig context, defaults to the current
+    benchmark: eks-1.5.0                             # what kube-bench audits against. Omit and it
+                                                     # detects the cluster's version
+    # version: "1.29"                                # selects the benchmark instead, ignored when
+                                                     # benchmark is set
+
 components:
   - name: payments-api
     exposure: public
@@ -237,6 +306,5 @@ components:
     hosts:
       - name: api
         url: https://api.example.com
-    infrastructure:
-      - kind: kubernetes
-        ref: prod-eu
+    kubernetes:
+      - cluster: prod-eu

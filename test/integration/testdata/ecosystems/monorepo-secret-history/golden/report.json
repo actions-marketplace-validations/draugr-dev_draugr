@@ -1,4 +1,43 @@
 {
+  "actions": [
+    {
+      "clears": 2,
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "services/api/old.env",
+          "repository": "./monorepo-secret-history"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "services/web/old.env",
+          "repository": "./monorepo-secret-history"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "services/api/old.env:1",
+        "services/web/old.env:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "web": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -24,6 +63,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -60,7 +104,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "web"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-secret-history"
+    }
+  ],
   "verdict": "fail"
 }

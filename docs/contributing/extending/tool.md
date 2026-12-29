@@ -19,12 +19,12 @@ verified, and that redistribution is not implied.
 | Proprietary, license-gated, or requires an account | **Do not.** Add it to `externalTools` |
 | Copyleft in a way that makes serving the bytes a distribution | Name the upstream URL; never mirror or cache it |
 
-For the last two, add an entry to `externalTools` in `internal/cli/doctor.go`:
+For the last two, add an entry to `externalTools` in `internal/needs/needs.go`:
 
 ```go
 var externalTools = map[string]string{
-	"mend": "proprietary; install the Mend CLI from Mend's documentation (Draugr does not " +
-		"distribute it). See internal/scanners/mend-sca.md",
+	"mend": "proprietary; install the Mend CLI from Mend's documentation, which `draugr tools " +
+		"install` does not fetch. See internal/scanners/mend-sca.md",
 }
 ```
 
@@ -123,6 +123,13 @@ against whatever `PATH` the scan runs with. Draugr writes a shim naming the inte
 **absolute path**, so a pipeline that provisions a tool and then runs with a trimmed `PATH` still
 works. Otherwise the control reports an error about the runtime instead of about the code.
 
+Nor may it depend on the environment of the job that installed it. On a runner whose home persists
+between jobs, the install and the scan can be different jobs, and an interpreter one job put on
+`PATH`, such as a CI tool cache's Python built against a shared libpython, can start only with that
+job's `LD_LIBRARY_PATH`. So `findPython` takes an interpreter only when it reports the same release
+with the loader variables removed, and an install that finds a tool already current runs its
+version probe without them before leaving it alone.
+
 State the runtime requirement in the docs, too. A prerequisite that is only discoverable when the
 install fails is one the reader meets while debugging rather than while installing.
 
@@ -131,7 +138,7 @@ install fails is one the reader meets while debugging rather than while installi
 - **`Installable()`** must include the tool, or `tools install` will not offer it and `doctor` will
   tell the reader to find it themselves.
 - **`Provisionable()`** (`internal/tools/attest.go`) must recognize it.
-- **`internal/cli/tools.go`**, the install-plan row and the `tools list` source column.
+- **`internal/cli/tools.go`**, the install-plan row and the `tools list` `Install with` column.
 - **The catalog is keyed by binary**, not by scanner. Two scanners sharing a tool share its entry.
 - **`docs/getting-started/install.md`** lists the tools a reader may install themselves. A tool
   absent from it reads as one Draugr cannot provision.

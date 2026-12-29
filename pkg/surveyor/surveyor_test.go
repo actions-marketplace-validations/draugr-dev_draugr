@@ -3,8 +3,10 @@ package surveyor
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
 )
@@ -71,14 +73,14 @@ func TestRunCollectsErrors(t *testing.T) {
 
 func TestMergeFragmentsUnionsSurface(t *testing.T) {
 	a := saga.Fragment{Components: []saga.Component{{
-		Name:           "svc",
-		Repositories:   []saga.Repository{{URL: "u", Revision: "1"}},
-		Infrastructure: []saga.Infrastructure{{Kind: "kubernetes", Ref: "prod"}},
+		Name:         "svc",
+		Repositories: []saga.Repository{{URL: "u", Revision: "1"}},
+		Kubernetes:   []saga.ClusterRef{{Cluster: "prod"}},
 	}}}
 	b := saga.Fragment{Components: []saga.Component{{
-		Name:           "svc",
-		Repositories:   []saga.Repository{{URL: "u", Revision: "1"}}, // dup
-		Infrastructure: []saga.Infrastructure{{Kind: "kubernetes", Ref: "dev"}},
+		Name:         "svc",
+		Repositories: []saga.Repository{{URL: "u", Revision: "1"}}, // dup
+		Kubernetes:   []saga.ClusterRef{{Cluster: "dev"}},
 	}}}
 	merged := MergeFragments(a, b)
 	if len(merged.Components) != 1 {
@@ -88,8 +90,8 @@ func TestMergeFragmentsUnionsSurface(t *testing.T) {
 	if len(c.Repositories) != 1 {
 		t.Errorf("repos should dedup to 1, got %d", len(c.Repositories))
 	}
-	if len(c.Infrastructure) != 2 {
-		t.Errorf("infra should union to 2, got %d", len(c.Infrastructure))
+	if len(c.Kubernetes) != 2 {
+		t.Errorf("infra should union to 2, got %d", len(c.Kubernetes))
 	}
 }
 
@@ -152,4 +154,57 @@ func TestMergeFragmentsKeepsTheReasonBelongingToTheExposureItKept(t *testing.T) 
 	if got := merged.ExposureReasons["app"]; got != "an Ingress routes into it" {
 		t.Errorf("reason = %q, want the one belonging to the exposure that was kept", got)
 	}
+}
+
+// Two surveys merge their clusters by name, and the first definition and the first reason for a
+// proposal win, the same rule the components follow: a value already proposed is the one that
+// stays, so its reason has to stay with it.
+func TestMergeFragmentsKeepsTheFirstClusterAndReason(t *testing.T) {
+	a := saga.Fragment{
+		Clusters:        map[string]saga.Cluster{"prod": {Context: "prod-admin"}},
+		ExposureReasons: map[string]string{"svc": "an Ingress routes into it"},
+		SignerReasons:   map[string]string{"acme-ci": "read from ghcr.io/acme/api:1.0"},
+	}
+	b := saga.Fragment{
+		Clusters:        map[string]saga.Cluster{"prod": {Context: "other"}, "dev": {Context: "dev"}},
+		ExposureReasons: map[string]string{"svc": "a LoadBalancer Service", "web": "an Ingress"},
+		SignerReasons:   map[string]string{"acme-ci": "read elsewhere", "chainguard": "read from cgr.dev"},
+	}
+	m := MergeFragments(a, b)
+	if m.Clusters["prod"].Context != "prod-admin" || m.Clusters["dev"].Context != "dev" {
+		t.Errorf("clusters = %+v, want prod from the first survey and dev added", m.Clusters)
+	}
+	if m.ExposureReasons["svc"] != "an Ingress routes into it" || m.ExposureReasons["web"] != "an Ingress" {
+		t.Errorf("exposure reasons = %v", m.ExposureReasons)
+	}
+	if m.SignerReasons["acme-ci"] != "read from ghcr.io/acme/api:1.0" || m.SignerReasons["chainguard"] == "" {
+		t.Errorf("signer reasons = %v", m.SignerReasons)
+	}
+}
+
+// Offline, no surveyor runs: each asks a code host, a cluster or a registry what exists. The
+// refusal names them and says where to run the survey instead.
+func TestRunRefusesOffline(t *testing.T) {
+	netpolicy.SetOffline(true)
+	t.Cleanup(func() { netpolicy.SetOffline(false) })
+	asked := false
+	r := NewRegistry()
+	r.Register(countingSurveyor{name: "github-org-repos", asked: &asked})
+	_, err := r.Run(context.Background(), []Request{{Surveyor: "github-org-repos"}})
+	var refused *netpolicy.RefusedError
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "Surveyors asked: github-org-repos.") ||
+		!strings.Contains(err.Error(), "Run `draugr survey` on a machine with a network") || asked {
+		t.Errorf("err = %v, surveyor asked = %v", err, asked)
+	}
+}
+
+type countingSurveyor struct {
+	name  string
+	asked *bool
+}
+
+func (c countingSurveyor) Info() plugin.SurveyorInfo { return plugin.SurveyorInfo{Name: c.name} }
+func (c countingSurveyor) Survey(context.Context, plugin.SurveyScope) (saga.Fragment, error) {
+	*c.asked = true
+	return saga.Fragment{}, nil
 }

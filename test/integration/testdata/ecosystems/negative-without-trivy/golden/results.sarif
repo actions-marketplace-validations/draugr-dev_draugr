@@ -5,6 +5,50 @@
       "automationDetails": {
         "id": "negative-without-trivy/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": false,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "scan-error"
+              },
+              "level": "error",
+              "message": {
+                "text": "sca: run trivy-fs: exec: \"trivy\": executable file not found in $PATH. Run `draugr tools install trivy`"
+              },
+              "properties": {
+                "controls": [
+                  "sca"
+                ],
+                "kind": "scan-error"
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "draugr/provenance": [
+          {
+            "component": "negative-without-trivy",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./negative-without-trivy\"]",
+              "repositoryScopes": "[{\"url\":\"./negative-without-trivy\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          }
+        ]
+      },
       "results": [],
       "tool": {
         "driver": {

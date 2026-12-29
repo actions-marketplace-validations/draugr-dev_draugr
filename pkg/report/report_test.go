@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/sbom"
+	"github.com/draugr-dev/draugr/pkg/skald"
 	"github.com/draugr-dev/draugr/pkg/tui"
 )
 
@@ -145,7 +147,7 @@ func TestMarkdownRender(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := b.String()
-	for _, want := range []string{"## Draugr · ❌ FAIL", "| Priority |", "| Scanner |", "### Controls", "### Fix first", "`CVE-1`"} {
+	for _, want := range []string{"## Draugr · ❌ FAIL", "| Priority |", "### Controls", "### Fix first", "- **P1** Fix CVE-1 · 1 finding · alpine:1"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("markdown output missing %q\n%s", want, s)
 		}
@@ -280,10 +282,11 @@ func TestSarifReporter(t *testing.T) {
 }
 
 func TestConsoleTruncatesUnprioritized(t *testing.T) {
-	// 15 unprioritized findings → no priority line, and the "…and N more" tail.
+	// 15 unprioritized findings → no priority line, and the "…and N more" tail. A rule each, so no
+	// two share a row.
 	results := make([]sarif.Result, 0, 15)
 	for i := 0; i < 15; i++ {
-		results = append(results, sarif.Result{RuleID: "R", Level: sarif.LevelWarning, Tool: "t"})
+		results = append(results, sarif.Result{RuleID: fmt.Sprintf("R%d", i), Level: sarif.LevelWarning, Tool: "t"})
 	}
 	d := Data{
 		Release: saga.Release{},
@@ -298,15 +301,16 @@ func TestConsoleTruncatesUnprioritized(t *testing.T) {
 	if strings.Contains(s, "Priorities:") {
 		t.Error("unprioritized run should not print a priorities line")
 	}
-	if !strings.Contains(s, "and 5 findings not listed") {
+	if !strings.Contains(s, "… and 5 more findings, not listed.") {
 		t.Errorf("expected truncation of 15 → 10 shown + 5 more:\n%s", s)
 	}
 }
 
 func TestConsoleTopN(t *testing.T) {
+	// A rule each, so no two share a row and --top counts findings.
 	results := make([]sarif.Result, 0, 15)
 	for i := 0; i < 15; i++ {
-		results = append(results, sarif.Result{RuleID: "R", Level: sarif.LevelWarning, Tool: "t"})
+		results = append(results, sarif.Result{RuleID: fmt.Sprintf("R%d", i), Level: sarif.LevelWarning, Tool: "t"})
 	}
 	base := Data{
 		Release: saga.Release{},
@@ -324,7 +328,7 @@ func TestConsoleTopN(t *testing.T) {
 	}
 
 	// TopN 5 → 5 shown, "and 10 more".
-	if s := render(5); !strings.Contains(s, "and 10 findings not listed") {
+	if s := render(5); !strings.Contains(s, "… and 10 more findings, not listed.") {
 		t.Errorf("--top 5 of 15 should show 10 more:\n%s", s)
 	}
 	// TopN -1 (all) → no truncation tail.
@@ -487,58 +491,51 @@ func TestConsoleLinksTheScannerPublishedHelpURI(t *testing.T) {
 	}
 }
 
-// A long namespaced rule id must not push the columns after it off the screen.
-func TestShortRuleID(t *testing.T) {
-	short := "CVE-2021-36159"
-	if got := shortRuleID(short); got != short {
-		t.Errorf("shortRuleID(%q) = %q, want it untouched", short, got)
-	}
+// An id a reader copies from --view compact or --view actions goes into config.exclude, which
+// matches it exactly. Each view prints a long Semgrep id so that, pasted there, it matches the
+// finding it came from.
+func TestCompactAndActionsPrintRuleIDsConfigExcludeMatches(t *testing.T) {
 	long := "yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag"
-	got := shortRuleID(long)
-	if len([]rune(got)) > ruleIDWidth {
-		t.Errorf("len(%q) = %d, want at most %d", got, len([]rune(got)), ruleIDWidth)
+	result := func(uri string, line int) sarif.Result {
+		return sarif.Result{RuleID: long, Level: sarif.LevelError, Priority: "P2", Tool: "semgrep",
+			Location: sarif.Location{URI: uri, StartLine: line}}
 	}
-	// The tail is the specific half. That's what has to survive.
-	if !strings.HasSuffix(got, "github-actions-mutable-action-tag") {
-		t.Errorf("got %q, want the tail of the id kept", got)
-	}
-	if !strings.HasPrefix(got, "…") {
-		t.Errorf("got %q, want it marked as shortened", got)
-	}
-	// The whole point: cut on a separator, not mid-word. "…ction-tag.github-…" reads as
-	// corruption; a whole segment reads as truncation.
-	if got != "…github-actions-mutable-action-tag" {
-		t.Errorf("got %q, want the cut on a dot boundary", got)
+	for _, view := range []View{ViewCompact, ViewActions} {
+		// Two files, so the action names its rule rather than giving it a line of its own.
+		d := Data{View: view, Run: engine.Result{Controls: map[string]plugin.ControlResult{
+			"sast": {Report: sarif.Report{Results: []sarif.Result{
+				result(".github/workflows/ci.yml", 12), result(".github/workflows/release.yml", 30)}}},
+		}}}
+		out := renderConsole(t, d)
+		var printed []string
+		for _, field := range strings.Fields(out) {
+			if strings.Contains(field, "mutable-action-tag") {
+				printed = append(printed, field)
+			}
+		}
+		if len(printed) == 0 {
+			t.Fatalf("%s: the rule is not named:\n%s", view, out)
+		}
+		for _, id := range printed {
+			if !(saga.ExcludeRule{Rules: []string{id}}).Matches(".github/workflows/ci.yml", long) {
+				t.Errorf("%s prints %q, which config.exclude does not match to %q:\n%s", view, id, long, out)
+			}
+		}
 	}
 }
 
-func TestShortRuleIDFallsBackWhenNoSeparatorFits(t *testing.T) {
-	// A single long unsegmented id has no dot to cut on. Trimming by width is then the only
-	// option, and is still better than pushing every later column off the screen.
+// An action whose detail is only its rule id, with no room for it, leaves the id off rather than
+// printing part of it.
+func TestFitDetailLeavesOffAnIDItCannotPrintWhole(t *testing.T) {
 	long := strings.Repeat("x", 80)
-	got := shortRuleID(long)
-	if len([]rune(got)) != ruleIDWidth {
-		t.Errorf("len(%q) = %d, want exactly %d", got, len([]rune(got)), ruleIDWidth)
-	}
-	if !strings.HasPrefix(got, "…") {
-		t.Errorf("got %q, want it marked as shortened", got)
+	a := action{upstream: true, findings: []finding{{ruleID: long}, {ruleID: long}}}
+	if got := fitDetail(tui.Plain(), a, 20, 1); got != "" {
+		t.Errorf("fitDetail = %q, want nothing rather than part of the id", got)
 	}
 }
 
-func TestShortRuleIDKeepsAWholeSegmentEvenWhenTwoWouldNotFit(t *testing.T) {
-	// The dot search runs inside the visible tail, so a boundary just past the cut is used rather
-	// than one before it. Otherwise the result would exceed the column.
-	got := shortRuleID("a.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccc")
-	if len([]rune(got)) > ruleIDWidth {
-		t.Errorf("len(%q) = %d, want at most %d", got, len([]rune(got)), ruleIDWidth)
-	}
-	if strings.Contains(strings.TrimPrefix(got, "…"), "b") {
-		t.Errorf("got %q, want a clean segment boundary", got)
-	}
-}
-
-// Shortening is for the table only: the machine formats keep the id whole, because that's what
-// you feed back to the scanner or search upstream with.
+// The machine formats keep the id whole, because that's what you feed back to the scanner or search
+// upstream with, and so does the finding's block, because it is what config.exclude matches.
 func TestLongRuleIDStaysWholeInJSON(t *testing.T) {
 	long := "yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag"
 	d := Data{Run: engine.Result{Controls: map[string]plugin.ControlResult{
@@ -548,8 +545,8 @@ func TestLongRuleIDStaysWholeInJSON(t *testing.T) {
 	if err := (consoleReporter{}).Render(&console, d); err != nil {
 		t.Fatalf("console: %v", err)
 	}
-	if strings.Contains(console.String(), long) {
-		t.Errorf("console should shorten the id:\n%s", console.String())
+	if !strings.Contains(console.String(), "      "+long+"\n") {
+		t.Errorf("the finding's block should name the id whole, on a line of its own where it does not fit beside the band:\n%s", console.String())
 	}
 	if err := (sarifReporter{}).Render(&machine, d); err != nil {
 		t.Fatalf("sarif: %v", err)
@@ -673,17 +670,17 @@ func TestConsoleAttachesAFailureToItsOwnControl(t *testing.T) {
 	d := Data{
 		Run: engine.Result{
 			Controls: map[string]plugin.ControlResult{
-				"infrastructure": {Report: sarif.Report{
+				"kubernetes": {Report: sarif.Report{
 					Results: []sarif.Result{{RuleID: "R", Level: sarif.LevelWarning, Message: "m"}},
 				}},
 				"secrets": {Report: sarif.Report{
 					Results: []sarif.Result{{RuleID: "S", Level: sarif.LevelError, Message: "m"}},
 				}},
 			},
-			ScanErrors: map[string][]string{"infrastructure": {"kube-bench-job always audits the whole cluster"}},
+			ScanErrors: map[string][]string{"kubernetes": {"kube-bench-job always audits the whole cluster"}},
 		},
 		Verdict: norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
-			{Control: "infrastructure", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
+			{Control: "kubernetes", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
 			{Control: "secrets", Verdict: norn.Fail, Counts: sarif.Counts{Error: 1}},
 		}},
 	}
@@ -692,7 +689,7 @@ func TestConsoleAttachesAFailureToItsOwnControl(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	out := buf.String()
-	infra := strings.Index(out, "infrastructure")
+	infra := strings.Index(out, "kubernetes")
 	msg := strings.Index(out, "kube-bench-job")
 	secrets := strings.Index(out, "secrets")
 	if infra < 0 || msg < 0 || secrets < 0 {
@@ -845,7 +842,10 @@ func acceptedSection(html string) string {
 	if i < 0 {
 		return "(no Accepted section at all)"
 	}
-	end := strings.Index(html[i:], "</section>")
+	end := strings.Index(html[i:], `<details class="fold" open><summary id=`)
+	if end < 0 {
+		end = strings.Index(html[i:], "<footer")
+	}
 	if end < 0 {
 		end = len(html) - i
 	}
@@ -976,7 +976,7 @@ func TestProvenanceLines(t *testing.T) {
 	t.Parallel()
 
 	d := Data{Run: engine.Result{Controls: map[string]plugin.ControlResult{
-		"infrastructure": {Report: sarif.Report{Provenance: []sarif.Provenance{
+		"kubernetes": {Report: sarif.Report{Provenance: []sarif.Provenance{
 			{Tool: "kube-bench-job", Version: "0.15.6", Fields: []sarif.Field{{Key: "benchmark", Value: "gke-1.9.0"}}},
 			{Tool: "draugr-k8s-policies", Fields: []sarif.Field{{Key: "coverage", Value: "20 of 34"}}},
 		}}},
@@ -993,7 +993,7 @@ func TestProvenanceLines(t *testing.T) {
 		t.Fatalf("want an entry per scanner account with something measured, got %d: %+v", len(got), got)
 	}
 	// Control order is deterministic, or two runs of the same scan render differently.
-	if got[0].Control != "infrastructure" || got[1].Control != "infrastructure" {
+	if got[0].Control != "kubernetes" || got[1].Control != "kubernetes" {
 		t.Errorf("controls should be ordered, got %q then %q", got[0].Control, got[1].Control)
 	}
 	if got[0].Label() != "kube-bench-job 0.15.6" {
@@ -1099,9 +1099,9 @@ func TestMarkdownRendersTheComponentTable(t *testing.T) {
 	got := b.String()
 	for _, want := range []string{
 		"### Components",
-		"| payments | - | **FAIL** | 3 | 2 | 1 | 0 | sca, secrets |",
-		"| internal-tool | - | pass | 0 | 0 | 0 | 0 | - |",
-		"2 findings not tied to a component",
+		"| payments | public (assumed) | critical (assumed) | **FAIL** | 3 | 3 | 1 | 0 | sca, secrets |",
+		"| internal-tool | public (assumed) | critical (assumed) | pass | 0 | 0 | 0 | 0 | - |",
+		"3 findings not tied to a component",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
@@ -1109,53 +1109,76 @@ func TestMarkdownRendersTheComponentTable(t *testing.T) {
 	}
 }
 
-// suppressedBy builds a report whose findings were set aside, some with a name against them.
-func suppressedBy(names ...string) Data {
+// suppressedAt builds a report whose findings were set aside by exclusions written at the given
+// places, each `file:line`, or a bare file, or empty for a suppression that names neither.
+func suppressedAt(places ...string) Data {
 	var results []sarif.Result
-	for i, n := range names {
+	for i, p := range places {
+		source, line := p, 0
+		if file, n, ok := strings.Cut(p, ":"); ok {
+			source = file
+			line, _ = strconv.Atoi(n)
+		}
 		results = append(results, sarif.Result{
 			RuleID: fmt.Sprintf("CVE-%d", i), Level: sarif.LevelError,
-			Suppression: &sarif.Suppression{Kind: "external", Justification: "accepted", AcceptedBy: n},
+			Suppression: &sarif.Suppression{Kind: "external", Justification: "accepted",
+				Source: source, Line: line},
 		})
 	}
 	return Data{
 		Run: engine.Result{
-			Suppressed: len(names),
+			Suppressed: len(places),
 			Controls:   map[string]plugin.ControlResult{"sca": {Report: sarif.Report{Results: results}}},
 		},
 	}
 }
 
-func TestDecisionsNameWhoAcceptedWhatAndWhy(t *testing.T) {
-	// The name is the point of recording it. A count of unattributed says *that* there is a gap; it
-	// does not say who to ask about the rest, nor what any of them thought was acceptable, which is
-	// the question an auditor arrives with. The line above it counts; this answers.
-	if got, want := suppressionLine(suppressedBy("a.reviewer", ""), false),
+func TestDecisionsAreOnePerExclusion(t *testing.T) {
+	if got, want := suppressionLine(suppressedAt("draugr.saga.yaml:12", ""), false),
 		"config.exclude: 2 findings suppressed"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
-	got := decisions(suppressedBy("a.reviewer", "a.reviewer", "b.owner", ""))
+	// The same reason written at two lines is two decisions, each with its own history.
+	got := decisions(suppressedAt("draugr.saga.yaml:12", "draugr.saga.yaml:12", "team.saga-fragment.yaml:4", ""))
 	if len(got) != 3 {
-		t.Fatalf("got %d decisions, want one per acceptance: %+v", len(got), got)
+		t.Fatalf("got %d decisions, want one per exclusion: %+v", len(got), got)
 	}
-	if got[0].by != "a.reviewer" || got[0].n != 2 {
+	if got[0].where != "draugr.saga.yaml:12" || got[0].n != 2 || len(got[0].rules) != 2 {
 		t.Errorf("the largest decision should lead: %+v", got[0])
-	}
-	var unsigned bool
-	for _, dec := range got {
-		if dec.by == "unattributed" && dec.n == 1 {
-			unsigned = true
-		}
-	}
-	if !unsigned {
-		t.Errorf("a suppression nobody signed is the one worth naming, and it is missing: %+v", got)
 	}
 }
 
-func TestDecisionsWithNobodyNamed(t *testing.T) {
-	got := decisions(suppressedBy("", ""))
-	if len(got) != 1 || got[0].by != "unattributed" || got[0].n != 2 {
-		t.Errorf("got %+v, want one unattributed decision covering both", got)
+// A suppression read from a report that recorded no line still groups, by its reason and date.
+func TestDecisionsWithNoLineRecorded(t *testing.T) {
+	got := decisions(suppressedAt("", ""))
+	if len(got) != 1 || got[0].where != "" || got[0].n != 2 {
+		t.Errorf("got %+v, want one decision covering both", got)
+	}
+	if got := decisions(suppressedAt("draugr.saga.yaml")); got[0].where != "draugr.saga.yaml" {
+		t.Errorf("a file with no line should still be named: %+v", got[0])
+	}
+}
+
+// Each decision takes git's record of its line from the report's descriptor block, and only the
+// record for that file and line.
+func TestDecisionsCarryTheirLinesGitHistory(t *testing.T) {
+	d := suppressedAt("draugr.saga.yaml:12", "draugr.saga.yaml:18", "other.saga-fragment.yaml:12")
+	reliable := &saga.LineHistory{Commit: "4f2a9c1e0b3d5f7a", Author: "Ada Lovelace", Date: "2026-09-14T10:00:00Z"}
+	shallow := &saga.LineHistory{Unavailable: "the line is older than the shallow clone's history; fetch full history"}
+	d.Descriptor = &skald.DescriptorRef{Exclusions: []skald.Exclusion{
+		{Source: "draugr.saga.yaml", Line: 12, GitHistory: reliable},
+		{Source: "draugr.saga.yaml", Line: 18, GitHistory: shallow},
+		{Source: "unrelated.saga-fragment.yaml", Line: 12, GitHistory: reliable},
+	}}
+	got := map[string]*saga.LineHistory{}
+	for _, dec := range decisions(d) {
+		got[dec.where] = dec.history
+	}
+	if got["draugr.saga.yaml:12"] != reliable || got["draugr.saga.yaml:18"] != shallow {
+		t.Errorf("histories = %+v", got)
+	}
+	if got["other.saga-fragment.yaml:12"] != nil {
+		t.Errorf("a line in another file took this one's history: %+v", got["other.saga-fragment.yaml:12"])
 	}
 }
 
@@ -1168,21 +1191,30 @@ func TestSuppressionLineIsAbsentWithNothingSuppressed(t *testing.T) {
 func TestDecisionsOrderStably(t *testing.T) {
 	// Map iteration would reorder this between runs, and a report offered as evidence should
 	// not differ from itself.
-	first := decisions(suppressedBy("z.last", "a.first"))
+	first := decisions(suppressedAt("z.saga.yaml:1", "a.saga.yaml:9"))
 	for range 5 {
-		got := decisions(suppressedBy("z.last", "a.first"))
+		got := decisions(suppressedAt("z.saga.yaml:1", "a.saga.yaml:9"))
 		if len(got) != len(first) {
 			t.Fatalf("unstable length: %d then %d", len(first), len(got))
 		}
 		for i := range got {
-			if got[i].by != first[i].by {
+			if got[i].where != first[i].where {
 				t.Fatalf("unstable order:\n%+v\n%+v", first, got)
 			}
 		}
 	}
-	// Equal counts fall back to the name, so two readings of one report agree.
-	if first[0].by != "a.first" {
+	// Equal counts fall back to where each is written, so two readings of one report agree.
+	if first[0].where != "a.saga.yaml:9" {
 		t.Errorf("expected alphabetical on a tie: %+v", first)
+	}
+	// Then to the reason and the date, for suppressions that name no place.
+	d := suppressedAt("", "", "")
+	results := d.Run.Controls["sca"].Report.Results
+	results[0].Suppression.Justification, results[1].Suppression.Justification = "b", "a"
+	results[2].Suppression.Justification, results[2].Suppression.Expires = "a", "2027-01-01"
+	got := decisions(d)
+	if len(got) != 3 || got[0].reason != "a" || got[0].expires != "" || got[1].expires != "2027-01-01" || got[2].reason != "b" {
+		t.Errorf("tie order = %+v", got)
 	}
 }
 
@@ -1539,15 +1571,16 @@ func TestRepositoryRowsReadAsAClauseNotAnAlarm(t *testing.T) {
 	if len(got) != 1 || got[0][0] != "github.com/acme/api" {
 		t.Errorf("got %q", got)
 	}
+	// Uncommitted files the scan left out are a caveat, said once, under CAVEATS.
 	got = repositoryRows([]RepositoryProvenance{
 		{URL: "https://github.com/acme/api", Revision: "abc123def456", Uncommitted: 7}})
-	if len(got) != 1 || got[0][1] != "commit abc123de · 7 uncommitted files not included" {
+	if len(got) != 1 || got[0][1] != "commit abc123de" {
 		t.Errorf("got %q", got)
 	}
 	// One file is one file. A report that says "1 uncommitted files" was written by a program.
 	got = repositoryRows([]RepositoryProvenance{
-		{URL: "https://github.com/acme/api", Revision: "abc123def456", Uncommitted: 1}})
-	if !strings.Contains(got[0][1], "1 uncommitted file ") {
+		{URL: "https://github.com/acme/api", Revision: "abc123def456", Uncommitted: 1, WorkingTree: true}})
+	if !strings.Contains(got[0][1], "1 uncommitted file,") {
 		t.Errorf("got %q", got)
 	}
 	if len(repositoryRows(nil)) != 0 {
@@ -1583,14 +1616,15 @@ func TestRepositoryRowSaysWhenTheTreeIsNotReproducible(t *testing.T) {
 	committed := repositoryRows([]RepositoryProvenance{{
 		URL: "https://github.com/acme/api", Revision: "abc123def456", Uncommitted: 2,
 	}})
-	if committed[0][1] != "commit abc123de · 2 uncommitted files not included" {
+	// What a committed scan left out is a caveat, said once, under CAVEATS.
+	if committed[0][1] != "commit abc123de" {
 		t.Errorf("got %q", committed)
 	}
-	// A checkout with no remote carries both clauses: why it has no name, and what is not in it.
+	// A checkout with no remote says why it has no name.
 	local := repositoryRows([]RepositoryProvenance{{
 		URL: ".", Revision: "abc123def456", Uncommitted: 2,
 	}})
-	if local[0][1] != "commit abc123de · no git remote · 2 uncommitted files not included" {
+	if local[0][1] != "commit abc123de · no git remote" {
 		t.Errorf("got %q", local)
 	}
 }
@@ -1604,15 +1638,16 @@ func scopedData() Data {
 }
 
 func TestConsoleQualifiesAScopedVerdict(t *testing.T) {
-	// A reader who takes one line from this report takes the verdict line, so a PASS covering a
-	// third of the release must not be readable on its own.
+	// A PASS covering a third of the release must not be readable on its own, so the line under the
+	// verdict says what it covered, and the verdict line stays the verdict.
 	var b bytes.Buffer
 	if err := (consoleReporter{}).Render(&b, scopedData()); err != nil {
 		t.Fatal(err)
 	}
-	head, _, _ := strings.Cut(b.String(), "\n")
-	if !strings.Contains(head, "1 of 3 components") {
-		t.Errorf("the verdict line should say what it covered:\n%s", head)
+	head, rest, _ := strings.Cut(b.String(), "\n")
+	if strings.Contains(head, "components") ||
+		!strings.HasPrefix(strings.TrimLeft(rest, "\n"), " Scoped to 1 of 3 components.") {
+		t.Errorf("the line under the verdict should say what it covered, and only there:\n%s", b.String())
 	}
 }
 
@@ -1717,19 +1752,19 @@ func TestConsoleNamesAScannerThatCouldNotAnswer(t *testing.T) {
 	d := Data{
 		Run: engine.Result{
 			Controls: map[string]plugin.ControlResult{
-				"infrastructure": {Report: sarif.Report{
+				"kubernetes": {Report: sarif.Report{
 					Results: []sarif.Result{{RuleID: "R", Level: sarif.LevelWarning, Message: "m"}},
 				}},
 			},
 			Skipped: []engine.SkippedJob{{
-				Control:   "infrastructure",
+				Control:   "kubernetes",
 				Scanner:   "kube-bench-job",
 				Component: "team-a",
 				Reason:    "audits the whole cluster and cannot be narrowed to namespace team-a",
 			}},
 		},
 		Verdict: norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
-			{Control: "infrastructure", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
+			{Control: "kubernetes", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
 		}},
 	}
 	var buf bytes.Buffer
@@ -1739,7 +1774,7 @@ func TestConsoleNamesAScannerThatCouldNotAnswer(t *testing.T) {
 	out := buf.String()
 	// The scanner, the component it did not answer for, and why, an entry naming only the scanner
 	// leaves a reader unable to tell whether it mattered.
-	for _, want := range []string{"NOT MEASURED", "kube-bench-job", "team-a", "cannot be narrowed"} {
+	for _, want := range []string{"CAVEATS", "\n  not-measured · team-a\n    kube-bench-job  audits the whole cluster and cannot be narrowed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
@@ -1756,7 +1791,7 @@ func TestConsoleSaysNothingWhenEveryScannerCouldAnswer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	if strings.Contains(buf.String(), "Not measured") {
+	if strings.Contains(buf.String(), "CAVEATS") {
 		t.Errorf("a complete run must not carry an empty caveat:\n%s", buf.String())
 	}
 }
@@ -1767,24 +1802,25 @@ func TestMarkdownNamesAScannerThatCouldNotAnswer(t *testing.T) {
 	d := Data{
 		Run: engine.Result{
 			Controls: map[string]plugin.ControlResult{
-				"infrastructure": {Report: sarif.Report{
+				"kubernetes": {Report: sarif.Report{
 					Results: []sarif.Result{{RuleID: "R", Level: sarif.LevelWarning, Message: "m"}},
 				}},
 			},
 			Skipped: []engine.SkippedJob{{
-				Control: "infrastructure", Scanner: "kube-bench-job", Component: "team-a",
+				Control: "kubernetes", Scanner: "kube-bench-job", Component: "team-a",
 				Reason: "audits the whole cluster and cannot be narrowed to namespace team-a",
 			}},
 		},
 		Verdict: norn.Result{Verdict: norn.Fail, Controls: []norn.ControlOutcome{
-			{Control: "infrastructure", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
+			{Control: "kubernetes", Verdict: norn.Fail, Counts: sarif.Counts{Warning: 1}},
 		}},
 	}
 	var buf bytes.Buffer
 	if err := (markdownReporter{}).Render(&buf, d); err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	for _, want := range []string{"Not measured", "kube-bench-job", "team-a", "cannot be narrowed"} {
+	for _, want := range []string{"### Caveats", "**team-a**",
+		"- `not-measured` · `kube-bench-job` · audits the whole cluster and cannot be narrowed to namespace team-a"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("missing %q:\n%s", want, buf.String())
 		}
@@ -1916,7 +1952,7 @@ func TestTheFixSaysWhereTheProblemLives(t *testing.T) {
 		control, rule, want string
 	}{
 		{"sast", "python.lang.security.audit.eval", "change the code"},
-		{"iac", "DS-0002", "change the code"},
+		{"iac", "DS-0002", "change the infrastructure"},
 		{"dast", "exposed-panel", "change the code"},
 		// Removed from the tip, a credential is still in history and still valid.
 		{"secrets", "aws-access-token", "rotate the credential"},
@@ -1924,19 +1960,19 @@ func TestTheFixSaysWhereTheProblemLives(t *testing.T) {
 		{"headers", "headers/csp-blocks-inline-handler", "move it into a file, or allow it by hash"},
 		{"headers", "headers/csp-blocks-script-origin", "allow the origin, or stop loading from it"},
 		{"tls", "weak-cipher", "change the server's configuration"},
-		{"infrastructure", "cis/5.1.1", "change the cluster's configuration"},
+		{"kubernetes", "cis/5.1.1", "change the cluster's configuration"},
 		{"threats", "urlhaus-listed", "stop contacting the host"},
 		// Three rules on one control, three different next steps.
-		{"provenance", "provenance-unexpected-identity", "find out what signed it before running it"},
-		{"provenance", "provenance-unsigned", "sign it in the build that publishes it"},
-		{"provenance", "provenance-not-covered", "declare a signer, or accept it unsigned"},
+		{"provenance", "provenance-unexpected-identity", "find out what signed the image before running it"},
+		{"provenance", "provenance-unsigned", "sign the image in the build that publishes it, or ask its publisher to"},
+		{"provenance", "provenance-not-covered", "declare a signer that covers the image, or accept it uncovered"},
 		{"provenance", "a-rule-added-later", "check the signature"},
 	} {
 		got := fixPhrase(finding{control: c.control, ruleID: c.rule})
 		if got != c.want {
 			t.Errorf("%s %s: fix %q, want %q", c.control, c.rule, got, c.want)
 		}
-		if c.control != "sast" && c.control != "iac" && c.control != "dast" && got == "change the code" {
+		if c.control != "sast" && c.control != "dast" && got == "change the code" {
 			t.Errorf("%s has no code to change, and was told to change it", c.control)
 		}
 	}
@@ -2020,5 +2056,43 @@ func TestTheExclusionBreakdownStopsNamingFilesAndCountsThem(t *testing.T) {
 	}
 	if !strings.Contains(line, fmt.Sprintf("across %d files", mostSourcesNamed+1)) {
 		t.Errorf("past the cap the line should count the files:\n  %s", line)
+	}
+}
+
+// Every path that writes the JSON document carries the fix list, grouped as the console groups it.
+func TestTheJSONReportCarriesTheFixList(t *testing.T) {
+	d := Data{Run: engine.Result{Controls: map[string]plugin.ControlResult{
+		"sca": {Report: sarif.Report{Results: []sarif.Result{
+			{RuleID: "CVE-1", Priority: "P1", Component: "web", Location: sarif.Location{URI: "package-lock.json"},
+				Package: &sarif.Package{Name: "jquery", Version: "1.8.3", FixedVersion: "3.5.0", Ecosystem: "npm"}},
+			{RuleID: "CVE-2", Priority: "P2", Component: "web", Location: sarif.Location{URI: "package-lock.json"},
+				Package: &sarif.Package{Name: "jquery", Version: "1.8.3", FixedVersion: "3.5.0", Ecosystem: "npm"}},
+		}}},
+	}}}
+	acts := d.JSONProvenance().Actions
+	if len(acts) != 1 || acts[0].Control != "sca" || acts[0].Clears != 2 {
+		t.Errorf("the document should carry one upgrade clearing both findings: %+v", acts)
+	}
+	if got := (Data{}).JSONProvenance().Actions; len(got) != 0 {
+		t.Errorf("a run with no findings has nothing to do: %+v", got)
+	}
+}
+
+// Every path that writes the JSON document records the build, not only the -o artifact: the
+// reporter behind --format json and every publisher builds through JSONProvenance.
+func TestTheJSONReportSaysWhichDraugrProducedIt(t *testing.T) {
+	d := Data{Version: "0.143.0", Commit: "19b01f2"}
+	if b := d.JSONProvenance().Build; b == nil || b.Version != "0.143.0" || b.Commit != "19b01f2" {
+		t.Errorf("provenance build = %+v", b)
+	}
+	if b := (Data{}).JSONProvenance().Build; b != nil {
+		t.Errorf("a caller that stamped nothing got a build: %+v", b)
+	}
+	a, err := Build(saga.ReportConfig{Format: "json"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(a.Bytes), `"draugr": {`) || !strings.Contains(string(a.Bytes), `"version": "0.143.0"`) {
+		t.Errorf("rendered report carries no draugr block:\n%.400s", a.Bytes)
 	}
 }

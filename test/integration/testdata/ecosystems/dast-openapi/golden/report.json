@@ -1,4 +1,33 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "dast-openapi",
+      "control": "dast",
+      "findings": "<cleared>",
+      "id": "3b0bfbca65119cb9",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "path": "http://127.0.0.1:18080/items?q=all-sealed"
+        }
+      ],
+      "priority": "P2",
+      "ruleIds": [
+        "sealed-debug-exposure"
+      ],
+      "severity": "medium",
+      "summary": "Sealed fixture debug field in an API response: The response carries the debug marker the sealed fixture plants",
+      "title": "Fix sealed-debug-exposure",
+      "where": [
+        "http://127.0.0.1:18080/items?q=all-sealed"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "dast-openapi": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -17,16 +46,56 @@
     "effective": "<cleared>",
     "sources": [
       {
-        "digest": "sha256:baa036d30100f8a48d0a5b62ab2c24d3a706a530fd57fab699b07984d1938b2c",
+        "digest": "sha256:69acf5ac2f8e1289747b31fee097fd0b956a47af29fb5f4e3a60600b998ef7b9",
         "path": "draugr.saga.yaml",
         "root": true
       }
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [
+      "mutate"
+    ],
+    "declared": [
+      "mutate"
+    ],
+    "used": [
+      {
+        "detail": "sends injection payloads into every parameter of the spec's operations, a GET that changes state included",
+        "kind": "mutate"
+      },
+      {
+        "detail": "sends probe traffic to the endpoint, which is lawful only against systems you own or have written permission to test",
+        "kind": "network"
+      }
+    ]
+  },
   "gate": {
     "failOnPriority": "P1"
   },
+  "notChecked": [
+    {
+      "component": "dast-openapi",
+      "controls": [
+        "headers",
+        "tls"
+      ],
+      "reason": "controls off: headers, tls",
+      "what": "hosts"
+    },
+    {
+      "component": "dast-openapi",
+      "controls": [
+        "iac",
+        "sast",
+        "sca",
+        "secrets"
+      ],
+      "reason": "controls off: iac, sast, sca, secrets",
+      "what": "repositories"
+    }
+  ],
   "priorities": {
     "p1": 0,
     "p2": 1,
@@ -37,6 +106,13 @@
   "release": {
     "version": "1.0"
   },
+  "scannerData": [
+    {
+      "data": "template set",
+      "downloaded": "<cleared>",
+      "tool": "nuclei"
+    }
+  ],
   "scanners": [
     {
       "name": "nuclei"
@@ -53,7 +129,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "dast-openapi"
+      ],
+      "kind": "host",
+      "status": "reached",
+      "target": "http://127.0.0.1:18080"
+    }
+  ],
   "verdict": "pass"
 }

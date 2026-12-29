@@ -1,4 +1,41 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "jvm-maven-repository",
+      "control": "sca",
+      "ecosystem": "pom",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "2.15.0"
+      ],
+      "from": "2.14.1",
+      "id": "ffea84a65c92a6fd",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "path": "pom.xml",
+          "repository": "./jvm-maven-repository"
+        }
+      ],
+      "package": "org.apache.logging.log4j:log4j-core",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44228"
+      ],
+      "severity": "high",
+      "target": "2.15.0",
+      "title": "Upgrade org.apache.logging.log4j:log4j-core 2.14.1",
+      "versioning": "maven",
+      "where": [
+        "pom.xml"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "jvm-maven-repository": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -27,13 +64,23 @@
     "effective": "<cleared>",
     "sources": [
       {
-        "digest": "sha256:175d1b19d50c7ea1391463b608c5bb2ac8f22fbf3b51e1805cb92e8c555cab1c",
+        "digest": "sha256:6342d1793d3737d3eabd7d51542cd0e34b4bb3747f30db65f64a54fbcb909d07",
         "path": "draugr.saga.yaml",
         "root": true
       }
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": [
+      {
+        "detail": "sends the group, artifact and version of each dependency a pom.xml declares, and of theirs, to Maven Central and the repositories the pom names",
+        "kind": "disclosure"
+      }
+    ]
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -53,6 +100,15 @@
       "url": "./jvm-maven-repository"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "trivy-fs",
@@ -67,10 +123,30 @@
     },
     "cacheHits": 0,
     "concurrency": "<cleared>",
+    "dataRefresh": [
+      {
+        "data": [
+          "vulnerability database"
+        ],
+        "ms": "<cleared>",
+        "scanner": "trivy-fs"
+      }
+    ],
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "jvm-maven-repository"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./jvm-maven-repository"
+    }
+  ],
   "verdict": "fail"
 }

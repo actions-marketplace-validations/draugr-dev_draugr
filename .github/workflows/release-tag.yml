@@ -48,6 +48,9 @@ jobs:
   tag:
     name: Tag a promoted release
     runs-on: ubuntu-latest
+    # The release App's key is a secret of the `release` environment, which admits only main and
+    # v* tags, so no other branch's copy of a workflow can mint a token with it.
+    environment: release
     permissions:
       contents: write # create and push the tag
     steps:
@@ -61,10 +64,14 @@ jobs:
       # releases the way a PAT does.
       - name: Mint an installation token
         id: app
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Requested by name, so the token holds what this job uses and nothing else the App is
+          # granted. Contents checks out the history and pushes the tag. The job opens no pull
+          # request and writes no workflow file.
+          permission-contents: write
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

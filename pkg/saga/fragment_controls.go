@@ -124,14 +124,36 @@ func mergeFragmentControls(cfg *Config, frag map[string]ControllerSettings, sour
 			if source == "" {
 				continue
 			}
-			if cfg.ControlSources == nil {
-				cfg.ControlSources = map[string][]string{}
-			}
-			key := name + "." + opt
-			if !slices.Contains(cfg.ControlSources[key], source) {
-				cfg.ControlSources[key] = append(cfg.ControlSources[key], source)
-			}
+			cfg.attribute(name+"."+opt, source)
 		}
+	}
+}
+
+// attribute records that a control setting arrived from source, once.
+func (cfg *Config) attribute(setting, source string) {
+	if cfg.ControlSources == nil {
+		cfg.ControlSources = map[string][]string{}
+	}
+	if !slices.Contains(cfg.ControlSources[setting], source) {
+		cfg.ControlSources[setting] = append(cfg.ControlSources[setting], source)
+	}
+}
+
+// AddConfig records a configuration file whose control defaults reached the merged descriptor: a
+// source after the descriptor's own files, and the file behind each of settings in
+// Config.ControlSources, where a fragment's contributions are recorded.
+//
+// The merged digest is taken over those defaults, so the file is a source of the descriptor that
+// ran. src.Config says where it was found. A resolution with no descriptor file records nothing,
+// because there is no descriptor block for the file to join, and a file that supplied no setting
+// is not a source.
+func (r *Resolved) AddConfig(src Source, settings []string) {
+	if r == nil || r.Model == nil || len(r.Sources) == 0 || len(settings) == 0 {
+		return
+	}
+	r.Sources = append(r.Sources, src)
+	for _, s := range settings {
+		r.Model.Config.attribute(s, src.Path)
 	}
 }
 
@@ -202,4 +224,63 @@ func AppendFragmentControls(into *FragmentConfig, from map[string]ControllerSett
 			into.Controls[name][opt] = append(append([]any{}, existing...), added...)
 		}
 	}
+}
+
+// validateFragmentComponents refuses a component's own `controls:`, under either spelling.
+//
+// The same rule as `config.controls`, one level down: a component override can switch a scanner
+// off for that component, and that is a decision the descriptor makes where a reviewer sees it.
+// Refused rather than merged or dropped, because a block that loads and then does nothing is read
+// back by `validate --resolved` as a setting in force.
+func validateFragmentComponents(comps []Component) []error {
+	var errs []error
+	for i, c := range comps {
+		where := fmt.Sprintf("components[%d]", i)
+		if c.Name != "" {
+			where = fmt.Sprintf("component %q", c.Name)
+		}
+		if len(c.Controls) > 0 {
+			errs = append(errs, componentControlsRefused(where, "controls"))
+		}
+		if len(c.Controllers) > 0 {
+			errs = append(errs, componentControlsRefused(where, "controllers"))
+		}
+		errs = append(errs, fragmentConverters(where, c.Imports)...)
+	}
+	return errs
+}
+
+// withoutConverterImports are comps with the imports fragmentConverters refuses left out, so the
+// import's own checks do not ask a fragment for the converter it may not declare.
+func withoutConverterImports(comps []Component) []Component {
+	out := make([]Component, len(comps))
+	for i, c := range comps {
+		c.Imports = slices.DeleteFunc(slices.Clone(c.Imports), func(imp Import) bool {
+			return imp.Converter != nil || imp.ReadFormat() == ImportFormatConverter
+		})
+		out[i] = c
+	}
+	return out
+}
+
+// fragmentConverters refuses a converter declared in a fragment, and an import of a converter's
+// file, which needs one.
+//
+// A converter's properties are trusted because the reviewed descriptor grants them, and a fragment
+// may come from another team. Its labels can steer where a finding is routed, through labelBy and
+// the issue publishers, so declaring it is the descriptor's decision. Worded to fit the errors
+// block, without a colon inside the reason; LoadFragment names the fragment before it.
+func fragmentConverters(where string, imports []Import) []error {
+	var errs []error
+	for j, imp := range imports {
+		if imp.Converter != nil || imp.ReadFormat() == ImportFormatConverter {
+			errs = append(errs, fmt.Errorf("%s imports[%d] has a converter. Declare it in the descriptor", where, j))
+		}
+	}
+	return errs
+}
+
+func componentControlsRefused(where, key string) error {
+	return fmt.Errorf("%s sets `%s`, which a fragment may not carry; set them on the component in "+
+		"the descriptor that names the fragment, where a reviewer sees them", where, key)
 }

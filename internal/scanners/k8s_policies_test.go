@@ -2,6 +2,7 @@ package scanners
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -165,8 +167,11 @@ func TestSummarizeCaps(t *testing.T) {
 func TestK8sPoliciesReportsEveryCheck(t *testing.T) {
 	t.Parallel()
 
-	// A cluster that satisfies all three implemented checks.
+	// A cluster that satisfies every implemented check: one namespace, enforcing a Pod Security level
+	// and holding a NetworkPolicy.
 	client := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", Labels: map[string]string{podSecurityEnforceLabel: "restricted"}}},
+		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-all", Namespace: "team"}},
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "cluster-admin"}, RoleRef: rbacv1.RoleRef{Name: "cluster-admin"}},
 		&corev1.ServiceAccount{
 			ObjectMeta:                   metav1.ObjectMeta{Name: "default", Namespace: "team"},
@@ -198,6 +203,9 @@ func TestK8sPoliciesReportsEveryCheck(t *testing.T) {
 		if !strings.Contains(r.Message, "requires manual review") {
 			t.Errorf("%s should be a manual prompt on a compliant cluster, got %q", r.RuleID, r.Message)
 		}
+		if !r.Undecided {
+			t.Errorf("%s is a prompt for a person and should be marked undecided", r.RuleID)
+		}
 	}
 }
 
@@ -217,6 +225,9 @@ func TestK8sPoliciesDecidesWhatItCan(t *testing.T) {
 	found := map[string]string{}
 	for _, r := range rep.Results {
 		found[r.RuleID] = r.Message
+		if r.RuleID == "draugr/cis/5.1.1" && r.Undecided {
+			t.Error("5.1.1 was decided and should not be marked undecided")
+		}
 	}
 	if msg := found["draugr/cis/5.1.1"]; !strings.Contains(msg, "ci-admin") {
 		t.Errorf("5.1.1 should name the offending binding, got %q", msg)
@@ -265,7 +276,7 @@ func TestK8sPoliciesReportsAnUnreachableCluster(t *testing.T) {
 		info:   plugin.ScannerInfo{Name: draugrK8sPoliciesScannerName},
 		client: func(string) (kubernetes.Interface, error) { return nil, errors.New("no kubeconfig") },
 	}
-	_, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	_, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err == nil || !strings.Contains(err.Error(), draugrK8sPoliciesScannerName) {
 		t.Errorf("want an error naming the scanner, got %v", err)
 	}
@@ -277,7 +288,7 @@ func scanPolicies(t *testing.T, client kubernetes.Interface) (sarif.Report, erro
 		info:   plugin.ScannerInfo{Name: draugrK8sPoliciesScannerName},
 		client: func(string) (kubernetes.Interface, error) { return client, nil },
 	}
-	return s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes", Ref: "test"}, nil)
+	return s.Scan(context.Background(), plugin.KubernetesTarget{Cluster: "test", Context: "test"}, nil)
 }
 
 // The catalog is the coverage guarantee, so it has to be internally sound: no duplicate ids,
@@ -516,26 +527,33 @@ func TestScopedListingQueriesOnlyItsNamespaces(t *testing.T) {
 	}
 }
 
-// A scoped audit is usually run by a scoped credential, so a refused cluster-wide read must
-// leave that check undecided rather than abort a run whose namespaced half is perfectly good.
-// Unscoped, the same refusal means the cluster was not audited, and must fail.
-func TestClusterWideRefusalDependsOnScope(t *testing.T) {
+// A scoped audit never reads cluster-wide objects: the cluster-scoped checks belong to the
+// component declaring the whole cluster, and a namespace owner's credential usually cannot read
+// them anyway. Unscoped, a refused cluster-wide read means the cluster was not audited, and fails.
+func TestClusterWideReadsDependOnScope(t *testing.T) {
 	t.Parallel()
 
+	reads := 0
 	newClient := func() *fake.Clientset {
 		c := fake.NewSimpleClientset()
-		c.PrependReactor("list", "clusterrolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
-			return true, nil, errors.New("clusterrolebindings is forbidden")
-		})
+		for _, resource := range []string{"clusterrolebindings", "clusterroles"} {
+			c.PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				return true, nil, errors.New(resource + " is forbidden")
+			})
+		}
 		return c
 	}
 
 	scoped, err := evaluatePolicies(context.Background(), newClient(), []string{"team-a"})
 	if err != nil {
-		t.Fatalf("a scoped audit must survive being denied a cluster-wide read: %v", err)
+		t.Fatalf("a scoped audit failed: %v", err)
+	}
+	if reads != 0 {
+		t.Errorf("a scoped audit read cluster-wide objects %d times, want none", reads)
 	}
 	if _, decided := scoped["5.1.1"]; decided {
-		t.Error("5.1.1 should be undecided when its objects could not be read")
+		t.Error("5.1.1 is a cluster-scoped check and has no answer in a scoped audit")
 	}
 
 	if _, err := evaluatePolicies(context.Background(), newClient(), nil); err == nil {
@@ -548,11 +566,11 @@ func TestClusterWideRefusalDependsOnScope(t *testing.T) {
 func TestClusterScopeLabel(t *testing.T) {
 	t.Parallel()
 
-	if got := clusterScopeLabel("prod", nil); got != "kubernetes/prod" {
+	if got := clusterScopeLabel(plugin.KubernetesTarget{Cluster: "prod"}); got != "kubernetes/prod" {
 		t.Errorf("unscoped label = %q", got)
 	}
 	// Sorted, so the same scope written in a different order is the same identity.
-	got := clusterScopeLabel("prod", []string{"team-b", "team-a"})
+	got := clusterScopeLabel(plugin.KubernetesTarget{Cluster: "prod", Namespaces: []string{"team-b", "team-a"}})
 	if want := "kubernetes/prod[team-a,team-b]"; got != want {
 		t.Errorf("scoped label = %q, want %q", got, want)
 	}
@@ -564,7 +582,7 @@ func TestClusterScopeLabel(t *testing.T) {
 func TestScannersThatCannotScopeRefuse(t *testing.T) {
 	t.Parallel()
 
-	target := plugin.InfraTarget{Platform: "kubernetes", Ref: "prod", Namespaces: []string{"team-a"}}
+	target := plugin.KubernetesTarget{Cluster: "prod", Context: "prod", Namespaces: []string{"team-a"}}
 
 	kb := kubeBenchScanner{
 		info: plugin.ScannerInfo{Name: kubeBenchScannerName},
@@ -850,5 +868,135 @@ func TestAClusterWideScanSaysSo(t *testing.T) {
 				t.Errorf("scope provenance = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A namespaced run reports the namespaced checks only. The cluster-scoped ones, decided or left for
+// review, are the whole-cluster component's, so a shared cluster's answer is filed once, and the
+// coverage figure counts what the run could answer.
+func TestANamespacedRunReportsOnlyTheNamespacedChecks(t *testing.T) {
+	t.Parallel()
+	clusterScoped := map[string]bool{}
+	namespaced := 0
+	for _, c := range cisPolicies {
+		if c.ClusterScoped {
+			clusterScoped[draugrCISRulePrefix+c.ID] = true
+		} else {
+			namespaced++
+		}
+	}
+	if len(clusterScoped) == 0 || namespaced == 0 {
+		t.Fatal("the catalog marks no check as cluster-scoped, or every one")
+	}
+	decided := map[string]policyVerdict{"5.1.1": {Detail: "bound to cluster-admin: ci"}, "5.1.5": {Detail: "default used"}}
+
+	scoped := policiesReport(decided, "kubernetes/prod[team-a]", []string{"team-a"})
+	for _, r := range scoped.Results {
+		if clusterScoped[r.RuleID] {
+			t.Errorf("a namespaced run reported the cluster-scoped %s", r.RuleID)
+		}
+	}
+	if got, want := coverageOf(scoped), fmt.Sprintf("1 of %d checks decided", namespaced); got != want {
+		t.Errorf("scoped coverage = %q, want %q", got, want)
+	}
+
+	whole := policiesReport(decided, "kubernetes/prod", nil)
+	found := false
+	for _, r := range whole.Results {
+		found = found || r.RuleID == draugrCISRulePrefix+"5.1.1"
+	}
+	if !found {
+		t.Error("the whole-cluster run did not report 5.1.1")
+	}
+	if got, want := coverageOf(whole), fmt.Sprintf("2 of %d checks decided", len(cisPolicies)); got != want {
+		t.Errorf("whole coverage = %q, want %q", got, want)
+	}
+}
+
+func coverageOf(r sarif.Report) string {
+	for _, p := range r.Provenance {
+		for _, f := range p.Fields {
+			if f.Key == "coverage" {
+				return f.Value
+			}
+		}
+	}
+	return ""
+}
+
+// 5.6.3 reads pods as the API server returns them. The server defaults a pod's securityContext to
+// an empty object, so a pod that sets nothing arrives with `securityContext: {}`, and a check that
+// asks only whether the field is present passes every pod on a live cluster. A context with none
+// of its fields set has applied nothing, on the pod or on a container.
+func TestNoSecurityContextReadsPodsAsTheAPIReturnsThem(t *testing.T) {
+	t.Parallel()
+
+	decode := func(spec string) corev1.Pod {
+		t.Helper()
+		var p corev1.Pod
+		if err := json.Unmarshal([]byte(spec), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	pods := []corev1.Pod{
+		decode(`{"metadata":{"namespace":"shop","name":"bare"},
+			"spec":{"securityContext":{},"containers":[{"name":"app"}]}}`),
+		decode(`{"metadata":{"namespace":"shop","name":"empty-both"},
+			"spec":{"securityContext":{},"containers":[{"name":"app","securityContext":{}}]}}`),
+		decode(`{"metadata":{"namespace":"shop","name":"empty-groups"},
+			"spec":{"securityContext":{"supplementalGroups":[]},"containers":[{"name":"app"}]}}`),
+		decode(`{"metadata":{"namespace":"pay","name":"pod-level"},
+			"spec":{"securityContext":{"runAsNonRoot":true},"containers":[{"name":"app"}]}}`),
+		decode(`{"metadata":{"namespace":"pay","name":"container-level"},
+			"spec":{"securityContext":{},"containers":[{"name":"app","securityContext":{"readOnlyRootFilesystem":true}}]}}`),
+	}
+
+	v := evaluatePodSecurity(pods, nil)["5.6.3"]
+	if v.Compliant {
+		t.Fatal("5.6.3 passed pods whose securityContext sets nothing")
+	}
+	for _, name := range []string{"shop/bare/app", "shop/empty-both/app", "shop/empty-groups/app"} {
+		if !strings.Contains(v.Detail, name) {
+			t.Errorf("5.6.3 should name %s, got %q", name, v.Detail)
+		}
+	}
+	for _, name := range []string{"pod-level", "container-level"} {
+		if strings.Contains(v.Detail, name) {
+			t.Errorf("5.6.3 named %s, which sets a security context: %q", name, v.Detail)
+		}
+	}
+}
+
+// 5.2.7 reads a container that sets no securityContext, which is the most common case and runs as
+// root unless its pod says otherwise. Pods decoded as the API server returns them.
+func TestRunAsRootReadsAContainerWithNoSecurityContext(t *testing.T) {
+	t.Parallel()
+
+	decode := func(spec string) corev1.Pod {
+		t.Helper()
+		var p corev1.Pod
+		if err := json.Unmarshal([]byte(spec), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	pods := []corev1.Pod{
+		decode(`{"metadata":{"namespace":"shop","name":"no-context"},
+			"spec":{"securityContext":{},"containers":[{"name":"app"}]}}`),
+		decode(`{"metadata":{"namespace":"pay","name":"pod-says-non-root"},
+			"spec":{"securityContext":{"runAsNonRoot":true},"containers":[{"name":"app"}]}}`),
+		decode(`{"metadata":{"namespace":"pay","name":"pod-runs-as-1000"},
+			"spec":{"securityContext":{"runAsUser":1000},"containers":[{"name":"app"}]}}`),
+	}
+
+	v := evaluatePodSecurity(pods, nil)["5.2.7"]
+	if v.Compliant || !strings.Contains(v.Detail, "shop/no-context/app") {
+		t.Errorf("5.2.7 should name shop/no-context/app, which sets nothing and runs as root: %q", v.Detail)
+	}
+	for _, name := range []string{"pod-says-non-root", "pod-runs-as-1000"} {
+		if strings.Contains(v.Detail, name) {
+			t.Errorf("5.2.7 named %s, whose pod rules out root: %q", name, v.Detail)
+		}
 	}
 }

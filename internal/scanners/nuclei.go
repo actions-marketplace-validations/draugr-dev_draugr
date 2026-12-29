@@ -5,22 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/draugr-dev/draugr/internal/credential"
 	"github.com/draugr-dev/draugr/internal/tools"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
-
-// excludedNucleiTags are template tags Nuclei should skip so the native "headers" control owns
-// HTTP security-header findings, dast covers what headers doesn't (XSS, cookies, info disclosure,
-// exposures, outdated libraries, default creds). Only "headers" is excluded; never "http", which
-// would suppress almost every template.
-const excludedNucleiTags = "headers"
 
 // nucleiScanner runs ProjectDiscovery Nuclei against a running endpoint (a component's host) and
 // converts its JSONL output to SARIF. It serves the "dast" control. run is injectable for tests.
@@ -28,6 +29,16 @@ type nucleiScanner struct {
 	info      plugin.ScannerInfo
 	run       func(ctx context.Context, argv []string) ([]byte, error)
 	templates *nucleiTemplateWarmer
+	// reach checks the endpoint answers before Nuclei runs (see nucleiReach). Nil skips the check,
+	// for a test that fakes run against an address nothing listens on.
+	reach func(ctx context.Context, url, header string) error
+	// credential requests one operation with the scan's header and returns its status, so an
+	// authenticated scan learns whether its credential worked before it ran and still worked after
+	// (see credentialCheck). Nil makes no check, for a test that fakes run.
+	credential func(ctx context.Context, url, header string) (int, error)
+	// resolvConf is where the machine's DNS resolvers are read from, for -r. Empty passes no -r, for a
+	// test that does not care about the command line's resolvers.
+	resolvConf string
 }
 
 // NewNuclei returns a Scanner that runs Nuclei for the "dast" control. Nuclei is a single Go
@@ -43,21 +54,101 @@ func NewNuclei() plugin.Scanner {
 			Binary:       "nuclei",
 			Controls:     []string{"dast"},
 			TargetKinds:  []plugin.TargetKind{plugin.TargetHost},
-			ConfigSchema: json.RawMessage(noScannerOptions),
-			// Declared rather than gated. A dynamic scanner exists to send traffic, so asking per run for
-			// permission to do the thing the control is for would train people to agree without reading.
-			// Stating it is still worth doing: probing a host you do not own is unlawful in many
-			// jurisdictions, and until now nothing in the tool said so, only the scope and disclaimer,
-			// which nobody reads mid-scan.
+			ConfigSchema: json.RawMessage(nucleiConfigSchema),
+			// The network effect is declared rather than gated. A dynamic scanner exists to send
+			// traffic, so asking per run for permission to do the thing the control is for would train
+			// people to agree without reading. Stating it is still worth doing: probing a host you do
+			// not own is unlawful in many jurisdictions, and the scope and disclaimer are not read
+			// mid-scan.
+			//
+			// The mutate effect is gated, for a job whose block sets intrusive and for a job whose host
+			// declares spec. The intrusive templates can leave a user, a file or a changed setting
+			// behind on the endpoint. A spec scan fuzzes every parameter of the operations it keeps and
+			// requests each of them, and a GET with a side effect runs as readily as a read. Either is
+			// a decision somebody makes on purpose rather than a property of every dast run.
 			Effects: []plugin.Effect{{
 				Kind: plugin.EffectNetwork,
 				Detail: "sends probe traffic to the endpoint, which is lawful only against " +
 					"systems you own or have written permission to test",
+			}, {
+				Kind:   plugin.EffectMutate,
+				Option: nucleiIntrusiveKey,
+				Detail: "runs the templates tagged intrusive, some of which change the endpoint, " +
+					"such as creating a user or uploading a file with PUT",
+			}, {
+				Kind: plugin.EffectMutate,
+				Spec: true,
+				Detail: "sends injection payloads into every parameter of the spec's operations, a GET that " +
+					"changes state included",
+			}, {
+				Kind:    plugin.EffectDisclosure,
+				Option:  nucleiInteractshKey,
+				Default: true,
+				Online:  true,
+				Detail: "the templates that detect out-of-band callbacks have the endpoint contact " +
+					"ProjectDiscovery's public interactsh servers, which see where each callback came " +
+					"from and what it sent",
 			}},
 		},
-		run:       execArgv,
-		templates: sharedNucleiTemplates,
+		run:        execNuclei,
+		templates:  sharedNucleiTemplates,
+		reach:      nucleiReach,
+		credential: nucleiCredentialStatus,
+		resolvConf: nucleiResolvConf,
 	}
+}
+
+// nucleiReachTimeout bounds the check that the endpoint answers.
+const nucleiReachTimeout = 15 * time.Second
+
+// nucleiReach sends one GET to the endpoint, with the scan's header line where it has one, and
+// reports whether anything answered.
+//
+// Nuclei exits 0 and writes nothing when it cannot reach its target: a name with no DNS record, a
+// port nothing listens on, a handshake that fails. Its empty output is then the same bytes as a
+// scan of a live site that matched no template, and the control would pass on a site that does
+// not exist. So the endpoint is asked first, once, and a failure is the control's error.
+//
+// Any HTTP response counts, whatever its status: a 404 or a 500 is a server answering, and Nuclei
+// scans it. A redirect is not followed, because the endpoint answering is the question, and where
+// it points is Nuclei's to follow. A connection the server accepted counts as well, whatever fails
+// after it: Nuclei does not verify certificates and speaks older TLS than this client offers, so an
+// internal service with a self-signed certificate is one it scans, and a handshake failing here
+// says nothing about whether Nuclei reaches it.
+func nucleiReach(ctx context.Context, url, header string) error {
+	ctx, cancel := context.WithTimeout(ctx, nucleiReachTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	if name, value, ok := strings.Cut(header, ":"); ok {
+		req.Header.Set(strings.TrimSpace(name), strings.TrimSpace(value))
+	}
+	var connected atomic.Bool
+	var dialer net.Dialer
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err == nil {
+					connected.Store(true)
+				}
+				return conn, err
+			},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if connected.Load() {
+			return nil
+		}
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	return resp.Body.Close()
 }
 
 // Info describes the scanner.
@@ -68,10 +159,12 @@ func (s nucleiScanner) Info() plugin.ScannerInfo { return s.info }
 //
 // The templates are what decide the answer, and they are republished daily, so a cached "no
 // findings" against last week's set is a claim about a question nobody asked. The binary changes
-// rarely enough that keying on it instead would be close to keying on nothing.
+// rarely enough that keying on it instead would be close to keying on nothing. Draugr's own version
+// is in the key too, because Draugr decides which of those templates run and which resolvers they ask,
+// and a finding cached under a wider command line would outlive the change that narrowed it.
 func (s nucleiScanner) CacheVersion(ctx context.Context) string {
 	if v := sharedNucleiVersion.version(ctx); v != "" {
-		return "nuclei-templates@" + v
+		return draugrCacheVersion() + ";nuclei-templates@" + v
 	}
 	return ""
 }
@@ -80,6 +173,12 @@ func (s nucleiScanner) CacheVersion(ctx context.Context) string {
 // host scans don't each cold-start the download (implements plugin.Prewarmer). Best-effort: a
 // failure is non-fatal (a real problem resurfaces at scan time).
 func (s nucleiScanner) Prewarm(ctx context.Context) error { return s.templates.warm(ctx) }
+
+// DataState reports the template set's release and when it was downloaded (implements
+// plugin.DataStater).
+func (s nucleiScanner) DataState(ctx context.Context) []plugin.DataState {
+	return sharedNucleiData.templates(ctx)
+}
 
 // authHeader renders the header line an auth block asks for, resolving the credential from the
 // environment at the moment of the scan.
@@ -93,17 +192,28 @@ func (s nucleiScanner) Prewarm(ctx context.Context) error { return s.templates.w
 //
 // The value is read here and nowhere earlier on purpose: it must not reach the descriptor, a
 // cache key, a report, or a log. Everything upstream carries the variable's name instead.
+//
+// The endpoint and the variable are both written in the descriptor, so a change to it could send
+// any of the job's secrets to any host. The variable has to be one $DRAUGR_TOKEN_ENVS lists, which
+// the pipeline sets.
+//
+// Plain http is accepted, unlike for a publisher's token. The endpoint is a declared target, often
+// a service on the CI network with no certificate, and what TLS would protect against there is
+// somebody reading that network rather than somebody editing the descriptor.
 func authHeader(a *plugin.HostAuth) (string, error) {
 	if a == nil {
 		return "", nil
 	}
-	token := os.Getenv(a.TokenEnv)
+	name, token, err := credential.Token(a.TokenEnv, "")
+	if err != nil {
+		return "", fmt.Errorf("nuclei: auth.%w", err)
+	}
 	if token == "" {
 		// Loudly, because the alternative is the failure this feature exists to remove: a scan
 		// that quietly falls back to anonymous, probes the login page, and reports a pass about
 		// the application behind it.
 		return "", fmt.Errorf("nuclei: $%s is empty, so this scan would run unauthenticated and "+
-			"report on the login page rather than the application behind it", a.TokenEnv)
+			"report on the login page rather than the application behind it", name)
 	}
 	switch a.Kind {
 	case "bearer":
@@ -144,35 +254,41 @@ func writeHeaderFile(header string) (string, func(), error) {
 
 // nucleiArgv builds the command line for a host URL:
 //
-//		nuclei -u <url> -jsonl -silent -nc -duc -etags headers
+//		nuclei -u <url> -jsonl -or -ot -nc -duc -etags headers,intrusive [options]
 //
 //	  - -jsonl writes one finding per line to stdout (parsed by nucleiToResults);
-//	  - -silent -nc suppress the banner/progress and ANSI colors so stdout is clean JSONL;
+//	  - -or and -ot leave out of each line the request and response that matched, response body
+//	    included, and the encoded template. nucleiFinding reads neither, and with them the output
+//	    grows by a whole exchange and a template for every finding;
+//	  - -nc drops ANSI colors. The banner and the log go to stderr, so stdout is clean JSONL. -silent
+//	    is not passed: it hides the log line that says Nuclei stopped scanning the endpoint partway,
+//	    which execNuclei reads (nucleiSkips);
 //	  - -duc disables the update-check network call, keeping runs deterministic;
-//	  - -etags excludes header templates (see excludedNucleiTags).
-func nucleiArgv(url, headerFile string) []string {
-	return nucleiTargetArgv([]string{"-u", url}, headerFile)
+//	  - options are nucleiOptionArgs, which always begin with the -etags exclusions.
+func nucleiArgv(url, headerFile string, options []string) []string {
+	return nucleiTargetArgv([]string{"-u", url}, headerFile, options)
 }
 
-// nucleiSpecArgv scans the operations a rewritten OpenAPI document declares, rather than crawling.
+// nucleiSpecArgv fuzzes the operations a rewritten OpenAPI document declares, rather than the paths
+// Nuclei's templates name under one URL. Neither path follows a link.
+//
+// -dast is passed rather than left implied. Nuclei 3.11.1 turns it on for every input mode other
+// than list (internal/runner/runner.go), and then loads only the templates that fuzz a request, so
+// this run sends payloads and runs none of the default set. Named here, the command line says what
+// the run does, and a Nuclei that stopped implying it would not quietly turn the run into a few GETs.
 //
 // -sfv is not optional and not silent. Without it Nuclei refuses a specification whose required
 // parameters it cannot fill. Which is most of them, and scans nothing at all. With it, those
 // requests are skipped quietly, so Draugr counts them while rewriting the document and the run
 // reports how much of the API went unexercised.
-func nucleiSpecArgv(specPath, headerFile string) []string {
-	return nucleiTargetArgv([]string{"-l", specPath, "-im", "openapi", "-sfv"}, headerFile)
+func nucleiSpecArgv(specPath, headerFile string, options []string) []string {
+	return nucleiTargetArgv([]string{"-l", specPath, "-im", "openapi", "-sfv", "-dast"}, headerFile, options)
 }
 
-func nucleiTargetArgv(target []string, headerFile string) []string {
+func nucleiTargetArgv(target []string, headerFile string, options []string) []string {
 	argv := append([]string{"nuclei"}, target...)
-	argv = append(argv,
-		"-jsonl",
-		"-silent",
-		"-nc",
-		"-duc",
-		"-etags", excludedNucleiTags,
-	)
+	argv = append(argv, "-jsonl", "-or", "-ot", "-nc", "-duc")
+	argv = append(argv, options...)
 	// A path, never the header itself. -H accepts either, and only one of them keeps the
 	// credential out of the process list.
 	if headerFile != "" {
@@ -182,13 +298,19 @@ func nucleiTargetArgv(target []string, headerFile string) []string {
 }
 
 // Scan runs Nuclei against the host target and returns its findings as a SARIF report.
-func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.Config) (sarif.Report, error) {
+func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, cfg plugin.Config) (sarif.Report, error) {
 	host, ok := target.(plugin.HostTarget)
 	if !ok {
 		return sarif.Report{}, fmt.Errorf("nuclei: unsupported target %T (want host)", target)
 	}
 	if host.URL == "" {
 		return sarif.Report{}, errors.New("nuclei: host target has no url")
+	}
+	// Before anything else, so a block Nuclei would run differently from what it says stops the
+	// scan before a request is sent.
+	options, err := nucleiOptionArgs(cfg)
+	if err != nil {
+		return sarif.Report{}, err
 	}
 	// If the template set could not be obtained, say that rather than letting Nuclei report the
 	// symptom. Its own message, "no templates provided for scan". Reads like a mistake in the
@@ -202,6 +324,13 @@ func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.
 	if err != nil {
 		return sarif.Report{}, err
 	}
+	// After the credential is resolved, so a scan that cannot authenticate sends nothing at all, and
+	// with it, so a scan that can sends no anonymous request either.
+	if s.reach != nil {
+		if err := s.reach(ctx, host.URL, header); err != nil {
+			return sarif.Report{}, fmt.Errorf("nuclei: %s did not answer, so nothing was scanned: %w", host.URL, err)
+		}
+	}
 	var headerFile string
 	if header != "" {
 		path, cleanup, err := writeHeaderFile(header)
@@ -212,10 +341,36 @@ func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.
 		headerFile = path
 	}
 
-	argv := nucleiArgv(host.URL, headerFile)
+	// The scan tests the URL and nothing past it, unless the descriptor names its own templates.
+	var leftOut []string
+	if s.templates != nil && !nucleiNamesTemplates(cfg) {
+		leftOut, err = s.templates.reaching(ctx)
+		if err != nil {
+			return sarif.Report{}, fmt.Errorf("nuclei: could not read the template set to leave out what reaches "+
+				"past the URL, so nothing was scanned; `nuclei -update-templates` fetches it again: %w", err)
+		}
+		if len(leftOut) > 0 {
+			options = append(options, "-eid", strings.Join(leftOut, ","))
+		}
+	}
+	var resolverField *sarif.Field
+	if s.resolvConf != "" {
+		args, field, cleanup, err := nucleiResolverFile(ctx, s.resolvConf)
+		if err != nil {
+			return sarif.Report{}, err
+		}
+		defer cleanup()
+		options, resolverField = append(options, args...), field
+	}
+
+	// The default templates at the URL, and for a host with spec a second run that fuzzes the
+	// operations the document declares. The fuzzing run loads only templates that fuzz a request, so
+	// without the first the spec would narrow the scan it was declared to widen.
+	argvs := [][]string{nucleiArgv(host.URL, headerFile, options)}
 	var spec preparedSpec
+	var endpoint string
 	if host.Spec != nil {
-		endpoint, err := endpointForSpec(host.URL)
+		endpoint, err = endpointForSpec(host.URL)
 		if err != nil {
 			return sarif.Report{}, fmt.Errorf("nuclei: %w", err)
 		}
@@ -237,19 +392,117 @@ func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.
 				"and will be skipped", "endpoint", host.URL, "operations", spec.Unfillable,
 				"hint", "give those parameters an example or a default in the specification")
 		}
-		argv = nucleiSpecArgv(spec.Path, headerFile)
+		specHeaderFile := headerFile
+		if spec.JSON {
+			// The spec run alone asks for JSON: the default templates read the endpoint as a browser
+			// would, and an Accept on them would change what they are testing.
+			lines := specAccept
+			if header != "" {
+				lines = header + "\n" + specAccept
+			}
+			path, cleanup, err := writeHeaderFile(lines)
+			if err != nil {
+				return sarif.Report{}, fmt.Errorf("nuclei: prepare the spec run's headers: %w", err)
+			}
+			defer cleanup()
+			specHeaderFile = path
+		}
+		argvs = append(argvs, nucleiSpecArgv(spec.Path, specHeaderFile, options))
 	}
 
-	out, err := s.run(ctx, argv)
-	if err != nil {
-		return sarif.Report{}, fmt.Errorf("run nuclei: %w", err)
+	// An authenticated scan asks an operation that needs the credential whether it works, now and
+	// again once the scan ends. A credential refused now stops the scan before a probe is sent, as an
+	// empty one does; one that stops working during the scan leaves it partial.
+	check := s.checkCredential(ctx, host, spec, endpoint, header)
+	if check != nil && check.err == nil && rejected(check.before) {
+		return sarif.Report{}, check.rejectedError(host.URL)
 	}
-	report := sarif.Report{Tool: s.info.Name, Results: nucleiToResults(out)}
+
+	// A spec scan's two runs select templates differently, the first those that do not fuzz and the
+	// second those that do, and a set the descriptor narrowed, by naming templates or tags, can hold
+	// none for one of them. Nuclei then exits 1 with "no templates provided for scan". That run is
+	// recorded as having had nothing to run, and only a scan where neither run had any fails.
+	var results []sarif.Result
+	ran := make([]bool, len(argvs))
+	var dropped *nucleiSkip
+	for i, argv := range argvs {
+		out, err := s.run(ctx, argv)
+		// A run that dropped a host finished, and its output holds what it found before. Whether the
+		// scan is incomplete depends on which host it dropped.
+		if skipped, ok := errors.AsType[*nucleiSkipped](err); ok {
+			err = nil
+			if d := skipped.of(host.URL); d != nil && dropped == nil {
+				dropped = d
+			}
+		}
+		if err != nil {
+			if len(argvs) > 1 && nucleiHadNoTemplates(err) {
+				continue
+			}
+			return sarif.Report{}, fmt.Errorf("run nuclei: %w", err)
+		}
+		found, err := nucleiToResults(out)
+		if err != nil {
+			return sarif.Report{}, err
+		}
+		results = append(results, found...)
+		ran[i] = true
+	}
+	if !slices.Contains(ran, true) {
+		return sarif.Report{}, errors.New("nuclei: the templates this scan may use hold none that run at the " +
+			"endpoint and none that fuzz the spec's operations, so nothing was scanned")
+	}
+	if check != nil && check.worked() {
+		check.after, check.err = s.credential(ctx, endpoint+check.path, header)
+	}
+	report := sarif.Report{Tool: s.info.Name, Results: results}
 	// Recorded so a reader can tell which of two very different scans produced this. An
 	// authenticated run reaches the application; an anonymous one reaches the login page, and
 	// their findings are not comparable.
-	report.Provenance = append(report.Provenance, nucleiProvenance(host, spec))
+	prov := nucleiProvenance(host, spec, ran, check)
+	prov.Fields = append(prov.Fields, nucleiOptionFields(cfg)...)
+	if !nucleiNamesTemplates(cfg) {
+		prov.Fields = append(prov.Fields, nucleiLeftOut(leftOut))
+	}
+	if resolverField != nil {
+		prov.Fields = append(prov.Fields, *resolverField)
+	}
+	report.Provenance = append(report.Provenance, prov)
+	// Nuclei stopped testing the endpoint partway, or the credential stopped working, so the scan read
+	// part of what it was declared to. The findings stand, and the control is in error rather than
+	// reading as a complete scan.
+	var partial []error
+	if dropped != nil {
+		partial = append(partial, nucleiDropError(host.URL, *dropped))
+	}
+	if check != nil && check.lost() {
+		partial = append(partial, check.lostError(host.URL))
+	}
+	if len(partial) > 0 {
+		return report, &plugin.PartialScanError{Report: report, Err: errors.Join(partial...)}
+	}
 	return report, nil
+}
+
+// checkCredential makes the first half of an authenticated scan's credential check: the operation
+// it will request, and what that answered before the scan. Nil for an anonymous scan, and where the
+// scanner makes no check.
+func (s nucleiScanner) checkCredential(ctx context.Context, host plugin.HostTarget, spec preparedSpec,
+	endpoint, header string) *credentialCheck {
+	if header == "" || s.credential == nil {
+		return nil
+	}
+	c := credentialCheck{variable: host.Auth.TokenEnv}
+	switch {
+	case host.Spec == nil:
+		c.notMade = "the host declares no spec, so no operation is known to need the credential"
+	case spec.Secured == "":
+		c.notMade = "the spec marks no GET operation without path parameters as needing a credential"
+	default:
+		c.path = spec.Secured
+		c.before, c.err = s.credential(ctx, endpoint+c.path, header)
+	}
+	return &c
 }
 
 // nucleiProvenance says whether the scan authenticated, and as what, by naming the variable, never
@@ -258,10 +511,18 @@ func (s nucleiScanner) Scan(ctx context.Context, target plugin.Target, _ plugin.
 // The endpoint is the URL alone rather than the target's identity. The identity appends the spec
 // and auth markers so two jobs against one URL key apart, and the same facts are fields of their
 // own here, so the identity as a value would print each of them twice.
-func nucleiProvenance(host plugin.HostTarget, spec preparedSpec) sarif.Provenance {
+//
+// For a host with spec, ran says which of its two runs had templates to run, the default templates
+// at the endpoint and then the fuzzing of the spec's operations.
+//
+// For an authenticated scan, check says whether the credential still worked when the scan ended. One
+// that stopped working is recorded as such beside the type, since the scan was authenticated only
+// until then.
+func nucleiProvenance(host plugin.HostTarget, spec preparedSpec, ran []bool, check *credentialCheck) sarif.Provenance {
 	fields := []sarif.Field{{Key: "endpoint", Value: plugin.SourceURL(host.URL)}}
 	if host.Spec != nil {
 		fields = append(fields,
+			sarif.Field{Key: "runs", Value: nucleiRuns(ran)},
 			sarif.Field{Key: "spec", Value: host.Spec.Path},
 			sarif.Field{Key: "methods", Value: strings.Join(plugin.NormalizeMethods(host.Spec.Methods), ", ")},
 			sarif.Field{Key: "operations", Value: strconv.Itoa(spec.Kept)})
@@ -274,11 +535,36 @@ func nucleiProvenance(host plugin.HostTarget, spec preparedSpec) sarif.Provenanc
 		}
 	}
 	if host.Auth != nil {
+		kind := host.Auth.Kind
+		if check != nil && check.lost() {
+			kind += ", until the credential stopped working"
+		}
 		fields = append(fields,
-			sarif.Field{Key: "authenticated", Value: host.Auth.Kind},
+			sarif.Field{Key: "authenticated", Value: kind},
 			sarif.Field{Key: "credentialFrom", Value: "$" + host.Auth.TokenEnv})
+		if check != nil {
+			fields = append(fields, sarif.Field{Key: "credentialCheck", Value: check.field()})
+		}
 	}
 	return sarif.Provenance{Tool: "nuclei", Fields: fields}
+}
+
+// nucleiRuns says which of a spec scan's two runs had templates to run. Short, because the measured-against
+// line it sits in is cut at a fixed length, and the operations a scan left out come after it.
+func nucleiRuns(ran []bool) string {
+	switch {
+	case len(ran) == 2 && ran[0] && !ran[1]:
+		return "default templates only; no template fuzzes"
+	case len(ran) == 2 && !ran[0] && ran[1]:
+		return "fuzzing only; no template runs at the endpoint"
+	}
+	return "default templates, then fuzzing"
+}
+
+// nucleiHadNoTemplates reports whether err is Nuclei's exit over a run whose template selection
+// left nothing to run. toolexec puts the line Nuclei ended on, at FTL, after the exit status.
+func nucleiHadNoTemplates(err error) bool {
+	return strings.Contains(err.Error(), "no templates provided for scan")
 }
 
 // nucleiFinding is the subset of a Nuclei JSONL result line that Draugr consumes.
@@ -297,17 +583,21 @@ type nucleiFinding struct {
 }
 
 // nucleiToResults converts Nuclei's JSONL output (one finding per line) into SARIF results.
-// Blank and unparseable lines are skipped (best-effort: a corrupt line shouldn't drop the run).
-func nucleiToResults(out []byte) []sarif.Result {
+//
+// A line that does not parse is an error, not a line to skip. With `-jsonl` every line on stdout is
+// a finding, so one that cannot be read is a finding that would be dropped, and output
+// none of whose lines parse, from a changed flag or format, would otherwise read as an application
+// with nothing wrong.
+func nucleiToResults(out []byte) ([]sarif.Result, error) {
 	var results []sarif.Result
-	for _, line := range strings.Split(string(out), "\n") {
+	for n, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		var f nucleiFinding
 		if err := json.Unmarshal([]byte(line), &f); err != nil {
-			continue
+			return nil, fmt.Errorf("nuclei: line %d of its output is not a finding: %s", n+1, truncateLine(line, 120))
 		}
 		level, score, hasScore := nucleiSeverity(f.Info.Severity)
 		uri := f.MatchedAt
@@ -324,7 +614,7 @@ func nucleiToResults(out []byte) []sarif.Result {
 			HasScore: hasScore,
 		})
 	}
-	return results
+	return results, nil
 }
 
 // nucleiMessage builds a finding message from the template name and description, appending any
@@ -381,6 +671,8 @@ type nucleiTemplateWarmer struct {
 	once sync.Once
 	err  error
 	run  func(ctx context.Context, argv []string) ([]byte, error)
+	// reach holds the templates of the set that reach past the URL.
+	reach nucleiReachScan
 }
 
 // warm brings the template set up to date at most once, and checks that there is one.
@@ -462,3 +754,11 @@ func (w *nucleiTemplateWarmer) templatesErr() error { return w.err }
 // Combined output, not stdout: `nuclei -templates-version` prints its answer entirely to
 // stderr, so reading stdout alone reports no templates however many are installed.
 var sharedNucleiTemplates = &nucleiTemplateWarmer{run: execArgvCombined}
+
+// truncateLine keeps the first n runes of line, which is enough to recognize what printed it.
+func truncateLine(line string, n int) string {
+	if r := []rune(line); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return line
+}

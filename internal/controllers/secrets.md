@@ -26,8 +26,10 @@ config:
         history: true
 ```
 
-That adds a second pass over the commit history, and switches the clone to a full one, slower on a
-large repository, which is why it is opt-in. The clone and the pass are decided together on
+That adds a second pass over the commit history and switches the clone to a full one. The scan
+takes several times as long as a tree scan and, on a repository that commits large data many times,
+can need tens of GB of memory, which is why it is opt-in. [The Gitleaks page](../scanners/gitleaks.md#saga-options)
+has the details. The clone and the pass are decided together on
 purpose: `gitleaks git` over a shallow clone walks a single commit and reports clean, which reads
 exactly like a repository whose history is genuinely empty.
 
@@ -59,7 +61,8 @@ component's business, so they stay in the report marked suppressed rather than d
 
 Product tokens, project tokens, tenant and workspace ids are commonly 64 hex characters, which is
 also what an API key looks like. Gitleaks' `generic-api-key` rule reports them, and this control
-escalates every finding to `error`, so one of these in a committed descriptor fails the gate.
+holds every finding at a minimum severity of `high` and ranks it P1, so one of these in a
+committed descriptor fails the gate.
 
 **The answer is an exclusion, not relocation.** A Mend product token names which product a
 component reports into, may differ per component, and grants no access. That is configuration, and
@@ -74,20 +77,68 @@ config:
       reason: >-
         The Mend product token identifies a product and authenticates nothing; the user key is
         the credential and never appears in a descriptor. Reported because it is 64 hex characters.
-      acceptedBy: "platform-security"
 ```
 
 The finding stays in the report, marked with that reason. Which is the point: the question an
 auditor asks is not "did the scanner run", it is "who decided this was acceptable, and when".
+
+## Unread
+
+A file is **unread** when Gitleaks skipped it without reading it. A secret in it was not looked
+for, and the report lists it under **Caveats** as `unread-files`. Gitleaks judges by the name, not
+the content, and skips a file whose name contains an archive extension anywhere, such as
+`notes.zip.txt`. Draugr searches such a file at its own path when it is text, so what stays unread
+is a file that is not text, such as a real archive;
+[`gitleaks`](../scanners/gitleaks.md#skipped) has the rule. Here a component holds two
+repositories, and each names its own archive:
+
+```
+CAVEATS  do not fail the run · config.gate.failOnCaveats lists the kinds that do
+  unread-files · secrets · app
+    ./api:bundle.zip  archive extension, not read · add to ignore to accept it unread
+    ./web:bundle.zip  archive extension, not read · add to ignore to accept it unread
+```
+
+A repository of which Gitleaks read nothing, while it holds a file with content, is named at its
+root `.` with `no files read`.
+
+`.gitleaksignore` is named where entries that name a commit, as a history scan writes them, set
+nothing aside in the tree, with how many and why; the findings they were written for are reported.
+[`gitleaks`](../scanners/gitleaks.md#exclusions) says when such an entry applies to the tree. A
+shallow clone of a repository on this machine fetches the history first, so the entry can apply; a
+clone of a remote URL, or of a repository that is itself shallow, still has none to match it in.
+
+If the archive cannot hold a secret you answer for, add it to the repository's `ignore` and the
+caveat goes. To fail the run on a skipped file, set `config.gate.failOnCaveats: [unread-files]`, or pass
+`--fail-on-caveats unread-files` for one run.
+`report.json` carries every unread file under `dependencyFiles`, see the
+[report schema](../../docs/reference/report-schema.md).
 
 ## What it does
 
 Plans one scan per repository declared on a component (each is checked out and scanned for
 leaked credentials), then aggregates + deduplicates findings into a per-control result.
 
-**Every finding is escalated to `error` severity.** A leaked secret should fail the gate
-regardless of how the scanner rated it, so the controller normalizes severity rather than
-trusting the scanner's own level (Gitleaks, in fact, emits none).
+**Every finding is reported at the SARIF level `error`, and held at a minimum severity of
+`high`.** A leaked secret should fail the gate regardless of how the scanner rated it, as
+[prioritization](../../docs/concepts/prioritization.md) describes. The level is what GitHub code
+scanning reads as the alert's severity and what JUnit writes as the failure type, so a secret is an
+error in both. The gate reads the severity and the band, which the minimum severity and the
+control's context floor decide.
+
+The scanner's own answer is kept. Gitleaks writes no level, which SARIF reads as `warning`, so a
+Gitleaks finding reports `severity: medium`, `severityFloor: high` and a ranked severity of
+`high`, and its `draugr/rating` holds that `warning`. A finding a scanner scored keeps its score as
+its severity.
+
+A finding under `docs/`, `examples/` or `tests/`, or in a Go test file such as `token_test.go`, is
+labeled `docs`, `example` or `test` beside its location and listed after the credentials in shipped
+code, and its fix reads `rotate the credential if it is real`, because a test fixture's key is often
+a placeholder and no scanner here checks whether a key works. It is still counted at its priority
+and in the gate. A real credential committed in a test fixture sits in the history and opens
+whatever it opens, so `secrets` takes no
+[`nonShippingPaths`](../../docs/reference/saga-schema.md#non-shipping-paths) setting to set these
+aside.
 
 ## Links
 

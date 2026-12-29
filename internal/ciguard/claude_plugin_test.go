@@ -3,6 +3,7 @@ package ciguard
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/draugr-dev/draugr/internal/standin"
 )
 
 const (
@@ -21,9 +24,8 @@ const (
 	marketplaceFile = "../../.claude-plugin/marketplace.json"
 	pluginHook      = pluginDir + "/scripts/check-draugr.sh"
 
-	// installCommand is the install line the README documents. The hook prints it, so the two
-	// are checked against each other rather than trusted to agree.
-	installCommand = "curl -fsSL https://draugr.dev/install.sh | sh"
+	// installPage is where the plugin README and the hook send somebody without the binary.
+	installPage = "https://draugr.dev/docs/latest/getting-started/install/"
 )
 
 type pluginJSON struct {
@@ -210,11 +212,7 @@ func runHook(t *testing.T, dir string) string {
 	if runtime.GOOS == "windows" {
 		t.Skip("the hook is a POSIX shell script")
 	}
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Fatalf("sh is not on PATH: %v", err)
-	}
-	cmd := exec.Command(sh, pluginHook) // #nosec G204 -- a fixed script in this repository
+	cmd := exec.Command(pluginHook) // #nosec G204 -- a fixed script in this repository
 	cmd.Env = []string{"PATH=" + dir}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -229,12 +227,12 @@ func runHook(t *testing.T, dir string) string {
 	return string(out)
 }
 
-// TestTheHookNamesTheInstallCommandWhenDraugrIsMissing covers the case the hook exists for.
+// TestTheHookNamesTheInstallPageWhenDraugrIsMissing covers the case the hook exists for.
 //
 // Without the binary the plugin's server fails to start, and the only trace is a failed entry in
 // /mcp. The message has to reach the user, which for SessionStart means `systemMessage`: plain
 // stdout reaches Claude alone.
-func TestTheHookNamesTheInstallCommandWhenDraugrIsMissing(t *testing.T) {
+func TestTheHookNamesTheInstallPageWhenDraugrIsMissing(t *testing.T) {
 	t.Parallel()
 	out := runHook(t, t.TempDir())
 
@@ -255,17 +253,58 @@ func TestTheHookNamesTheInstallCommandWhenDraugrIsMissing(t *testing.T) {
 		"systemMessage":     got.SystemMessage,
 		"additionalContext": got.HookSpecificOutput.AdditionalContext,
 	} {
-		if !strings.Contains(text, installCommand) {
-			t.Errorf("%s does not carry the install command %q:\n%s", name, installCommand, text)
+		if !strings.Contains(text, installPage) {
+			t.Errorf("%s does not name the install page %q:\n%s", name, installPage, text)
 		}
 	}
 
-	readme, err := os.ReadFile("../../README.md")
+	readme, err := os.ReadFile(pluginDir + "/README.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(readme), installCommand) {
-		t.Errorf("the README no longer documents %q, and the hook still prints it", installCommand)
+	if !strings.Contains(string(readme), installPage) {
+		t.Errorf("the plugin README no longer links %q, and the hook still sends people there", installPage)
+	}
+}
+
+// heldByTheDirectory are the shapes Claude's plugin directory holds for review wherever they
+// appear in a plugin, the README and the evals included.
+var heldByTheDirectory = []struct {
+	pattern *regexp.Regexp
+	why     string
+}{
+	{
+		regexp.MustCompile(`\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b`),
+		"runs a downloaded script, which is fetched after review; link the install page instead",
+	},
+	{
+		regexp.MustCompile(`\$\{?PWD\b|\bpwd\s*\)`),
+		"reads the working directory, which the plugin directory treats as the installer's environment; " +
+			"derive the path from the file's own location instead",
+	},
+}
+
+// TestThePluginCarriesNothingTheDirectoryHolds keeps every file the plugin ships free of a shape
+// the plugin directory shows to users as an install-time risk.
+func TestThePluginCarriesNothingTheDirectoryHolds(t *testing.T) {
+	t.Parallel()
+	err := filepath.WalkDir(pluginDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		body, err := os.ReadFile(path) // #nosec G304,G122 -- a path this walk produced in the repository's plugin tree
+		if err != nil {
+			return err
+		}
+		for _, held := range heldByTheDirectory {
+			if m := held.pattern.Find(body); m != nil {
+				t.Errorf("%s %s (%q)", path, held.why, m)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -273,22 +312,26 @@ func TestTheHookNamesTheInstallCommandWhenDraugrIsMissing(t *testing.T) {
 func TestTheHookIsSilentWhenDraugrIsInstalled(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "draugr"), []byte("#!/bin/sh\n"), 0o700); err != nil { // #nosec G306 -- must be executable to be found
-		t.Fatal(err)
-	}
+	standin.Write(t, filepath.Join(dir, "draugr"), []byte("#!/bin/sh\n"), 0o700)
 	if out := runHook(t, dir); out != "" {
 		t.Errorf("hook printed output with draugr on PATH:\n%s", out)
 	}
 }
 
-// TestTheHookConfigRunsTheScript keeps hooks.json pointing at a script that exists.
+// TestTheHookConfigRunsTheScript keeps hooks.json pointing at a script that exists and runs.
+//
+// The command is the script's path alone, unquoted. Claude's plugin directory reads a command that
+// is a literal path under CLAUDE_PLUGIN_ROOT as that script and nothing else; with an interpreter
+// in front of it or quotes around it, the command is held for a person to review. The empty args
+// select exec form, which runs the path without a shell, so a space in it cannot split it.
 func TestTheHookConfigRunsTheScript(t *testing.T) {
 	t.Parallel()
 	var cfg struct {
 		Hooks map[string][]struct {
 			Hooks []struct {
-				Type    string `json:"type"`
-				Command string `json:"command"`
+				Type    string    `json:"type"`
+				Command string    `json:"command"`
+				Args    *[]string `json:"args"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
@@ -298,11 +341,15 @@ func TestTheHookConfigRunsTheScript(t *testing.T) {
 		t.Fatalf("hooks.json must declare one SessionStart hook, got %+v", groups)
 	}
 	h := groups[0].Hooks[0]
-	want := `sh "${CLAUDE_PLUGIN_ROOT}/scripts/check-draugr.sh"`
-	if h.Type != "command" || h.Command != want {
-		t.Errorf("SessionStart hook is %s %q, want command %q", h.Type, h.Command, want)
+	want := `${CLAUDE_PLUGIN_ROOT}/scripts/check-draugr.sh`
+	if h.Type != "command" || h.Command != want || h.Args == nil || len(*h.Args) != 0 {
+		t.Errorf("SessionStart hook is %s %q %v, want command %q with empty args", h.Type, h.Command, h.Args, want)
 	}
-	if _, err := os.Stat(pluginHook); err != nil {
-		t.Errorf("the hook script is missing: %v", err)
+	info, err := os.Stat(pluginHook)
+	if err != nil {
+		t.Fatalf("the hook script is missing: %v", err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Errorf("the hook script is not executable (%v), and Claude Code runs it by its path", info.Mode())
 	}
 }

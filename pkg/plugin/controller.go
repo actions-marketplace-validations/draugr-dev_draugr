@@ -49,6 +49,10 @@ type ControllerInfo struct {
 	// Declared the same way a scanner declares its options, so `draugr validate`, the published
 	// JSON Schema and an editor's completion all read one source and cannot disagree.
 	OptionSchema json.RawMessage
+	// VerifiesCertificates says the control verifies the certificate of every endpoint it plans a
+	// job for and reports a failure as a finding. The engine then marks the other jobs on the same
+	// endpoint in the same component with HostTarget.CertificateReported.
+	VerifiesCertificates bool
 }
 
 // Validator is an optional interface a Controller may implement to check a descriptor for
@@ -80,6 +84,86 @@ type Validator interface {
 // the marks that matter.
 type Explainer interface {
 	Explain(model saga.Model) []string
+}
+
+// Warner is an optional interface a Controller may implement to name what a valid descriptor says
+// in a way that is going away: a deprecated setting still read, and the setting that replaces it.
+//
+// Each line is complete on its own, says what is read in its place, and names the key to write.
+// Called by `draugr validate`, which prints each under the file it is about, and before a scan,
+// which writes each to stderr so a machine format on stdout stays one document.
+type Warner interface {
+	Warnings(model saga.Model) []string
+}
+
+// DevDependencyPolicy is an optional interface a Controller may implement to decide whether the
+// findings in development dependencies count, per component.
+//
+// The engine asks it once per component that has such a finding, after every scanner's copy of a
+// package has taken the development mark, and sets aside the findings of a component whose answer
+// is false. Source names the setting that decided, which the suppression records.
+type DevDependencyPolicy interface {
+	ReportsDevDependencies(model saga.Model, component string) (report bool, source string)
+}
+
+// ProvidedDependencyPolicy is an optional interface a Controller may implement to decide whether
+// the findings in dependencies the runtime provides count, per component.
+//
+// Asked as DevDependencyPolicy is, for the findings whose package carries the provided mark.
+// Source names the setting that decided, which the suppression records.
+type ProvidedDependencyPolicy interface {
+	ReportsProvidedDependencies(model saga.Model, component string) (report bool, source string)
+}
+
+// CPEMatchPolicy is an optional interface a Controller may implement to decide whether the findings
+// a scanner matched only through a CPE count, per component.
+//
+// Asked as DevDependencyPolicy is, for the findings whose package carries the CPE match mark.
+// Source names the setting that decided, which the suppression records.
+type CPEMatchPolicy interface {
+	ReportsCPEMatches(model saga.Model, component string) (report bool, source string)
+}
+
+// OwnPackagePolicy is an optional interface a Controller may implement to decide whether the
+// findings about the project's own package count, per component.
+//
+// Asked as DevDependencyPolicy is, for the findings whose package carries the own mark. Source
+// names the setting that decided, which the suppression records.
+type OwnPackagePolicy interface {
+	ReportsOwnPackages(model saga.Model, component string) (report bool, source string)
+}
+
+// DetectSecretsBaselinePolicy is an optional interface a Controller may implement to decide whether
+// the findings on the hashes a detect-secrets baseline records count, per component.
+//
+// Asked as DevDependencyPolicy is, for the findings carrying the detect-secrets baseline mark.
+// Source names the setting that decided, which the suppression records.
+type DetectSecretsBaselinePolicy interface {
+	ReportsDetectSecretsBaselines(model saga.Model, component string) (report bool, source string)
+}
+
+// NonShippingPolicy is an optional interface a Controller may implement to have its findings marked
+// where their file sits under documentation, examples or tests, and to decide per component whether
+// those findings count.
+//
+// Implementing it opts a control in to the mark and to a setting that can set the marked findings
+// aside. A control whose findings must count wherever they are, such as a credential committed
+// beside a test, implements NonShippingMarker instead, or neither. Asked as DevDependencyPolicy is,
+// for the findings carrying the mark. Source names the setting that decided, which the suppression
+// records.
+type NonShippingPolicy interface {
+	ReportsNonShipping(model saga.Model, component string) (report bool, source string)
+}
+
+// NonShippingMarker is an optional interface a Controller may implement to have its findings marked
+// where their file sits under documentation, examples or tests, with no setting to set them aside.
+//
+// A marked finding is labeled with the kind of directory and listed after the findings in shipped
+// code, and it still counts at its priority and in the gate. It is for a control whose findings
+// matter wherever they sit but read differently there: a credential in a test fixture is more often
+// a placeholder than a key, and when it is a key it sits in the history like any other.
+type NonShippingMarker interface {
+	MarksNonShipping()
 }
 
 // ScanJob is a unit of scan work produced by a controller's Plan.

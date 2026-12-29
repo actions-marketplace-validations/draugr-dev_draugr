@@ -1,4 +1,7 @@
 {
+  "componentLabels": {
+    "negative-without-trivy-db": {}
+  },
   "controls": [
     {
       "errors": 0,
@@ -26,6 +29,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -33,6 +41,21 @@
   "release": {
     "version": "1.0"
   },
+  "scanners": [
+    {
+      "failed": [
+        {
+          "component": "negative-without-trivy-db",
+          "control": "sca",
+          "detail": "run trivy-fs: exit status 1: run error: init error: DB error: database error: --skip-db-update cannot be specified on the first run",
+          "kind": "repository",
+          "target": "./negative-without-trivy-db"
+        }
+      ],
+      "name": "trivy-fs",
+      "version": "<cleared>"
+    }
+  ],
   "stats": {
     "cache": {
       "enabled": false,
@@ -43,7 +66,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 0
   },
+  "targets": [
+    {
+      "components": [
+        "negative-without-trivy-db"
+      ],
+      "detail": "run trivy-fs: exit status 1: run error: init error: DB error: database error: --skip-db-update cannot be specified on the first run",
+      "kind": "repository",
+      "status": "failed",
+      "target": "./negative-without-trivy-db"
+    }
+  ],
   "verdict": "fail"
 }

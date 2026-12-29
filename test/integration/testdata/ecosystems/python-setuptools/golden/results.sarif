@@ -15,6 +15,25 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "python-setuptools",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./python-setuptools\"]",
+              "repositoryScopes": "[{\"url\":\"./python-setuptools\"}]",
+              "settings": "{\"sca\":{\"grypeFs\":\"26b3426b2593763c\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./python-setuptools",
               "revision": "<cleared>"
@@ -58,8 +77,10 @@
           "properties": {
             "component": "python-setuptools",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -67,6 +88,7 @@
             },
             "priority": "P1",
             "repository": "./python-setuptools",
+            "scanner": "grype-fs",
             "security-severity": "7",
             "tool": "grype"
           },

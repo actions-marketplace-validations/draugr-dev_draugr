@@ -2,28 +2,34 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/internal/detect"
+	"github.com/draugr-dev/draugr/internal/detect/chosen"
+	"github.com/draugr-dev/draugr/internal/english"
+	"github.com/draugr-dev/draugr/internal/enrich"
+	"github.com/draugr-dev/draugr/internal/exploitdata"
 	"github.com/draugr-dev/draugr/internal/git"
+	"github.com/draugr-dev/draugr/internal/needs"
+	"github.com/draugr-dev/draugr/internal/registry"
 	"github.com/draugr-dev/draugr/internal/scanpolicy"
 	"github.com/draugr-dev/draugr/internal/surfaces"
 	"github.com/draugr-dev/draugr/internal/tools"
-	"github.com/draugr-dev/draugr/internal/version"
 	"github.com/draugr-dev/draugr/pkg/diff"
 	"github.com/draugr-dev/draugr/pkg/engine"
-	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/prioritization"
 	"github.com/draugr-dev/draugr/pkg/report"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
+	"github.com/draugr-dev/draugr/pkg/skald"
 	"github.com/draugr-dev/draugr/pkg/surveyor"
 )
 
@@ -39,7 +45,7 @@ type Control struct {
 	Scope           string   `json:"scope" jsonschema:"whether the control runs per component or once for the project"`
 	Purpose         string   `json:"purpose" jsonschema:"what the control checks for"`
 	DefaultScanners []string `json:"defaultScanners" jsonschema:"scanners that run when the control is enabled"`
-	OptInScanners   []string `json:"optInScanners,omitempty" jsonschema:"additional scanners, each enabled explicitly under controllers.<control>.<scanner>.enabled"`
+	OptInScanners   []string `json:"optInScanners,omitempty" jsonschema:"additional scanners, each enabled explicitly under config.controls.<control>.<scanner>.enabled"`
 	// ScannerOptions is what each of this control's scanners accepts in its Saga block, keyed by
 	// scanner name. An entry present but empty means that scanner accepts no options; anything
 	// else written under its block is rejected before the scan runs.
@@ -77,7 +83,7 @@ func ListControls(reg *engine.Registry) ControlsOutput {
 	}
 	out := ControlsOutput{
 		Hint: "Enable a control under config.controls.<name> in the Saga, or per component. " +
-			"An opt-in scanner additionally needs controllers.<control>.<scanner>.enabled: true. " +
+			"An opt-in scanner additionally needs config.controls.<control>.<scanner>.enabled: true. " +
 			"A scanner accepts only the options listed in scannerOptions, anything else is " +
 			"rejected when the descriptor is validated, so do not invent keys.",
 	}
@@ -121,34 +127,6 @@ func scannerOptionsFor(all map[string][]plugin.Option, sets ...[]string) map[str
 	return out
 }
 
-// --- get_saga_schema ---
-
-// SchemaOutput carries the descriptor's JSON Schema.
-//
-// Schema is a decoded object rather than raw bytes so a client receives the schema itself: MCP
-// validates a tool's output against the schema derived from this type, and a []byte field
-// derives as an array, which the schema document then fails to be.
-type SchemaOutput struct {
-	Schema  map[string]any `json:"schema" jsonschema:"the JSON Schema for a Saga descriptor"`
-	Version string         `json:"draugrVersion" jsonschema:"the Draugr build this schema came from"`
-	Hint    string         `json:"hint"`
-}
-
-// GetSchema returns the schema embedded in this binary. The one that will actually be enforced, as
-// opposed to whatever is published on the web for some other version.
-func GetSchema() (SchemaOutput, error) {
-	var doc map[string]any
-	if err := json.Unmarshal(saga.SchemaJSON, &doc); err != nil {
-		return SchemaOutput{}, fmt.Errorf("decode embedded schema: %w", err)
-	}
-	return SchemaOutput{
-		Schema:  doc,
-		Version: version.Version,
-		Hint: "Unknown keys are rejected, so field names must match exactly. " +
-			"Validate any descriptor you write with validate_saga before relying on it.",
-	}, nil
-}
-
 // --- validate_saga ---
 
 // ValidateInput accepts a descriptor either by path or inline.
@@ -166,6 +144,10 @@ type ValidateOutput struct {
 	// agent checks that a descriptor says what it intended rather than merely parsing.
 	Components []string `json:"components,omitempty"`
 	Controls   []string `json:"controls,omitempty"`
+	// Detect is the descriptor's config.detect, under which a scan also turns on what the
+	// repositories' files call for. Controls lists only what the descriptor writes, so without it a
+	// descriptor `draugr init` wrote reads as one that checks nothing.
+	Detect bool `json:"detect,omitempty" jsonschema:"true when the descriptor sets config.detect: a scan also turns on the controls its repositories' files call for, which controls does not list"`
 }
 
 // ValidateSagaTool validates a descriptor from a path or inline content.
@@ -190,7 +172,7 @@ func ValidateSagaTool(_ context.Context, _ *mcp.CallToolRequest, in ValidateInpu
 		return nil, ValidateOutput{Valid: false, Error: err.Error()}, nil
 	}
 
-	out := ValidateOutput{Valid: true}
+	out := ValidateOutput{Valid: true, Detect: model.Config.Detect}
 	enabled := map[string]bool{}
 	for i := range model.Components {
 		out.Components = append(out.Components, model.Components[i].Name)
@@ -214,7 +196,7 @@ func ValidateSagaTool(_ context.Context, _ *mcp.CallToolRequest, in ValidateInpu
 
 // SummarizeInput points at a report already on disk.
 type SummarizeInput struct {
-	Path string `json:"path" jsonschema:"path to a results.sarif or report.json produced by draugr scan"`
+	Path string `json:"path" jsonschema:"path to the results.sarif draugr scan wrote; report.json beside it holds the verdict and the fix list, and names each finding only by its fingerprint"`
 	// MinPriority narrows the list the way --min-priority does on the CLI.
 	MinPriority string `json:"minPriority,omitempty" jsonschema:"only return findings at this priority or above: p1, p2, p3 or p4"`
 	// Limit caps how many findings come back. Context is the scarce resource here.
@@ -223,14 +205,19 @@ type SummarizeInput struct {
 
 // Finding is one prioritized result, flattened to what a reader needs to act.
 type Finding struct {
-	Priority string  `json:"priority,omitempty" jsonschema:"P1 (act now) through P4 (lowest)"`
-	Severity string  `json:"severity" jsonschema:"critical, high, medium or low"`
-	Score    float64 `json:"score,omitempty" jsonschema:"CVSS-style numeric severity, when the scanner gave one"`
-	RuleID   string  `json:"ruleId"`
-	Scanner  string  `json:"scanner,omitempty"`
-	Location string  `json:"location,omitempty" jsonschema:"file:line, image reference, or endpoint"`
-	Message  string  `json:"message"`
-	HelpURI  string  `json:"helpUri,omitempty" jsonschema:"where the rule is documented, for background beyond the remediation below"`
+	Priority string `json:"priority,omitempty" jsonschema:"P1 (act now) through P4 (lowest)"`
+	// Severity and RankedSeverity are two different answers, and both are returned because each
+	// explains the other. RankedSeverity is what the report prints and what a severity gate judges;
+	// Severity is the input to that ranking, kept so a reader can see what moved it. A client that
+	// read Severity before RankedSeverity existed keeps reading the same value.
+	Severity       string  `json:"severity" jsonschema:"the scanner's own rating (critical, high, medium or low), before the control's minimum severity or any signal moved it; a severity gate reads rankedSeverity, not this"`
+	RankedSeverity string  `json:"rankedSeverity" jsonschema:"the severity this finding was ranked at (critical, high, medium or low), after the control's minimum severity and every signal; the one the report prints and a severity gate such as --fail-on high or failOnNew judges"`
+	Score          float64 `json:"score,omitempty" jsonschema:"CVSS-style numeric severity, when the scanner gave one"`
+	RuleID         string  `json:"ruleId"`
+	Scanner        string  `json:"scanner,omitempty"`
+	Location       string  `json:"location,omitempty" jsonschema:"file:line, image reference, or endpoint"`
+	Message        string  `json:"message"`
+	HelpURI        string  `json:"helpUri,omitempty" jsonschema:"where the rule is documented, for background beyond the remediation below"`
 
 	// What follows is what turns a report into work. Without it an assistant can say a finding is
 	// critical and cannot say what to do about it, so it either guesses a fix or sends the reader to
@@ -256,14 +243,16 @@ type Finding struct {
 
 	// The evidence behind the rank, as fields rather than a sentence, so an assistant asked "why is
 	// this P1" or "can we even reach it" answers from what Draugr decided rather than guessing.
-	Reachability *Reachability `json:"reachability,omitempty" jsonschema:"whether this project's code reaches the vulnerable code, when a reachability analyzer ran"`
-	Escalation   *Escalation   `json:"escalation,omitempty" jsonschema:"the exploitability signal that raised this finding's severity, when one did"`
-	AlsoFoundBy  []string      `json:"alsoFoundBy,omitempty" jsonschema:"other scanners that reported the same flaw; counted once, under this finding"`
+	SeverityFloor string        `json:"severityFloor,omitempty" jsonschema:"the minimum severity this finding's control holds its findings at, present only where it raised the scanner's rating"`
+	Reachability  *Reachability `json:"reachability,omitempty" jsonschema:"whether this project's code reaches the vulnerable code, when a reachability analyzer ran"`
+	Shipped       *Shipped      `json:"shipped,omitempty" jsonschema:"the version of this finding's package that each Go binary built from its go.mod installs, when the component declares images"`
+	Escalation    *Escalation   `json:"escalation,omitempty" jsonschema:"the exploitability signal that raised this finding's severity, when one did"`
+	AlsoFoundBy   []string      `json:"alsoFoundBy,omitempty" jsonschema:"other scanners that reported the same flaw; counted once, under this finding"`
 }
 
 // Reachability is a reachability analyzer's verdict on one dependency finding.
 type Reachability struct {
-	State    string   `json:"state" jsonschema:"reachable, unreachable, or unknown (the analyzer ran and could not tell)"`
+	State    string   `json:"state" jsonschema:"reachable, unreachable, or unknown (the analyzer ran and could not tell); not-built means the module is in none of the packages the analyzed build compiled, evidence that does not change the ranking"`
 	Analyzer string   `json:"analyzer" jsonschema:"the tool that decided"`
 	Method   string   `json:"method,omitempty" jsonschema:"how it decided, for example symbol-level call graph"`
 	RankedAs string   `json:"rankedAs,omitempty" jsonschema:"the severity the finding was ranked at after reachability was applied, when it moved"`
@@ -271,45 +260,69 @@ type Reachability struct {
 	Path     []string `json:"path,omitempty" jsonschema:"one call path from this project's code to a vulnerable function, outermost first"`
 }
 
+// Shipped is what the binaries built from a finding's dependency file install of its package.
+type Shipped struct {
+	State    string          `json:"state" jsonschema:"installed (a binary built from the file installs this version), not-installed (none does, so the finding is ranked one level lower), or unknown (an image the component declares was not read, so nothing moved)"`
+	Binaries []ShippedBinary `json:"binaries" jsonschema:"the binaries built from the dependency file"`
+	Unread   []string        `json:"unread,omitempty" jsonschema:"the images not read, when state is unknown"`
+	RankedAs string          `json:"rankedAs,omitempty" jsonschema:"the severity the finding was ranked at, when not-installed moved it"`
+}
+
+// ShippedBinary is one binary built from a dependency file.
+type ShippedBinary struct {
+	Image   string `json:"image" jsonschema:"the image the binary is in"`
+	Path    string `json:"path" jsonschema:"where the binary is in the image"`
+	Version string `json:"version,omitempty" jsonschema:"the version of the package it installs, absent where it installs none"`
+}
+
 // Escalation is an exploitability signal that raised a finding's severity.
 type Escalation struct {
-	From   string `json:"from" jsonschema:"the severity the scanner reported"`
-	To     string `json:"to" jsonschema:"the severity the finding was ranked at"`
+	From   string `json:"from" jsonschema:"the severity before this signal raised it: the scanner's rating, held at severityFloor where that is present"`
+	To     string `json:"to" jsonschema:"the severity this signal raised it to"`
 	Signal string `json:"signal" jsonschema:"kev (observed exploitation) or epss (predicted probability of exploitation)"`
 	Detail string `json:"detail"`
 	AsOf   string `json:"asOf,omitempty" jsonschema:"the day the dataset was obtained, YYYY-MM-DD"`
+	CVE    string `json:"cve,omitempty" jsonschema:"the CVE the dataset matched, present where the finding's rule id names none"`
 }
 
 // Accepted is a finding a recorded decision took out of the ranking, with the decision.
 //
 // Returned beside the findings rather than among them: an accepted risk handed back as work is
 // one an assistant proposes to fix against the owner's decision. Returned at all because a count
-// on its own cannot answer who decided, why, or until when, and those are the questions.
+// on its own cannot answer why, until when, or where the decision is written, and those are the
+// questions. The git history of a descriptor rule's line records who wrote it, and report.json
+// carries that history in descriptor.exclusions, where results.sarif does not.
+//
+// A value report.json's suppressed note also carries goes under the key it has there, so a client
+// reading this beside report.json or results.sarif finds one value under one key.
 type Accepted struct {
 	RuleID           string `json:"ruleId"`
-	Severity         string `json:"severity"`
+	Severity         string `json:"severity" jsonschema:"the scanner's own rating, before the control's minimum severity or any signal moved it"`
+	RankedSeverity   string `json:"rankedSeverity" jsonschema:"the severity this finding was ranked at, after the control's minimum severity and every signal; the one the report prints. A suppressed finding fails no gate"`
 	Location         string `json:"location,omitempty"`
 	Component        string `json:"component,omitempty"`
 	Package          string `json:"package,omitempty"`
 	Version          string `json:"version,omitempty"`
 	Justification    string `json:"justification" jsonschema:"the reason recorded with the decision"`
-	AcceptedBy       string `json:"acceptedBy,omitempty" jsonschema:"who accepted it; empty means the decision is unattributed"`
 	Expires          string `json:"expires,omitempty" jsonschema:"YYYY-MM-DD the acceptance lapses; empty means it does not"`
 	Origin           string `json:"origin,omitempty" jsonschema:"saga (a rule in the descriptor), vex (a supplier's statement this project accepted), tool or scanner (an annotation in the source)"`
 	Author           string `json:"author,omitempty" jsonschema:"who made an imported VEX statement"`
 	Asserted         string `json:"asserted,omitempty" jsonschema:"when an imported VEX statement was made"`
 	Source           string `json:"source,omitempty" jsonschema:"the descriptor, fragment or VEX document the decision was written in"`
+	Line             int    `json:"line,omitempty" jsonschema:"for a rule in the descriptor, the line in source it starts at; report.json carries that line's git history in descriptor.exclusions[].gitHistory"`
 	VEXStatus        string `json:"vexStatus,omitempty" jsonschema:"not_affected, affected or fixed; empty reads as affected"`
 	VEXJustification string `json:"vexJustification,omitempty" jsonschema:"why the product is not affected, from VEX's fixed vocabulary"`
 }
 
 // Feed is an exploitability dataset the scan had loaded.
 type Feed struct {
-	Signal    string  `json:"signal" jsonschema:"kev or epss"`
+	Signal    string  `json:"signal" jsonschema:"kev, epss, dependency-health, or govulndb (the Go vulnerability database, read to find the CVE of a finding named only by a Go or GitHub advisory id)"`
 	AsOf      string  `json:"asOf,omitempty" jsonschema:"the day the copy was obtained, YYYY-MM-DD; empty for a file supplied by hand"`
 	Stale     bool    `json:"stale,omitempty" jsonschema:"the copy was older than the scan's maxAge when it was read"`
 	Entries   int     `json:"entries,omitempty"`
 	Threshold float64 `json:"threshold,omitempty" jsonschema:"the EPSS probability at or above which a finding was raised"`
+	Failed    string  `json:"failed,omitempty" jsonschema:"why a lookup made during the scan did not answer in full; entries then counts what it did answer. Its signals were not checked for the rest"`
+	Asked     int     `json:"asked,omitempty" jsonschema:"how many packages a lookup that failed was asked about; entries of asked answered"`
 }
 
 // SummarizeOutput is the ranked answer to "what should I fix?".
@@ -319,13 +332,13 @@ type SummarizeOutput struct {
 	// made cannot tell an accepted risk from one nobody has looked at.
 	Suppressed int        `json:"suppressed,omitempty" jsonschema:"findings a recorded decision took out of the ranking; not part of total"`
 	Returned   int        `json:"returned"`
-	Counts     Counts     `json:"counts"`
+	Counts     Counts     `json:"counts" jsonschema:"every finding total counts, by rankedSeverity, before any priority filter"`
 	Findings   []Finding  `json:"findings"`
-	Accepted   []Accepted `json:"accepted,omitempty" jsonschema:"the suppressed findings with who decided and why, most severe first, capped at limit; report each as a decision, never as work to fix"`
+	Accepted   []Accepted `json:"accepted,omitempty" jsonschema:"the suppressed findings with why, until when and where each decision is written, most severe first, capped at limit; report each as a decision, never as work to fix"`
 	// Feeds is empty when no exploitability data was loaded, which is the answer to "was this
 	// checked against KEV" and not an omission.
 	Feeds []Feed `json:"feeds,omitempty" jsonschema:"exploitability datasets the scan consulted; absent means no finding was checked against KEV or EPSS"`
-	Next  string `json:"next" jsonschema:"what to do with this result"`
+	Next  string `json:"next" jsonschema:"the first thing to do: of the first actions at or above minPriority in fix_list's lists for this report, the one with the highest priority, the earlier list on a tie; the action's title is quoted"`
 	Note  string `json:"note,omitempty"`
 }
 
@@ -347,7 +360,7 @@ func SummarizeReportTool(_ context.Context, _ *mcp.CallToolRequest, in Summarize
 	if in.Path == "" {
 		return nil, SummarizeOutput{}, fmt.Errorf("path is required")
 	}
-	data, err := os.ReadFile(in.Path) //nolint:gosec // an operator-chosen path, same as the CLI takes
+	data, err := os.ReadFile(in.Path)
 	if err != nil {
 		return nil, SummarizeOutput{}, fmt.Errorf("read report: %w", err)
 	}
@@ -355,11 +368,18 @@ func SummarizeReportTool(_ context.Context, _ *mcp.CallToolRequest, in Summarize
 	if err != nil {
 		return nil, SummarizeOutput{}, fmt.Errorf("%s: %w", in.Path, err)
 	}
-	return nil, summarize(rep, in.MinPriority, in.Limit), nil
+	return nil, summarize(rep, actionsOf(rep), in.MinPriority, in.Limit), nil
 }
 
-// summarize ranks, filters and truncates a report.
-func summarize(rep sarif.Report, minPriority string, limit int) SummarizeOutput {
+// actionsOf is the fix list for a results.sarif read from disk. One entry under any name: each
+// result carries the control it came from, which the grouping keys on.
+func actionsOf(rep sarif.Report) []report.Action {
+	return report.ActionsFor(map[string]sarif.Report{"": rep})
+}
+
+// summarize ranks, filters and truncates a report, and names the first of actions, the report's fix
+// list, as the thing to do next.
+func summarize(rep sarif.Report, actions []report.Action, minPriority string, limit int) SummarizeOutput {
 	if limit <= 0 {
 		limit = defaultLimit
 	}
@@ -382,8 +402,10 @@ func summarize(rep sarif.Report, minPriority string, limit int) SummarizeOutput 
 			accepted = append(accepted, acceptedFrom(res))
 			continue
 		}
-		sev := res.Severity("")
-		switch sev {
+		// Counted by the severity the finding was ranked at, as the report's bands count it and the
+		// gate judges it. Counted by the scanner's rating, a floored secret would sit under medium in
+		// the same answer whose verdict failed on it at high.
+		switch res.RankedSeverity() {
 		case sarif.SeverityCritical:
 			out.Counts.Critical++
 		case sarif.SeverityHigh:
@@ -417,58 +439,132 @@ func summarize(rep sarif.Report, minPriority string, limit int) SummarizeOutput 
 	out.Accepted = accepted
 	for _, c := range rep.Consulted {
 		out.Feeds = append(out.Feeds, Feed{
-			Signal: c.Signal, AsOf: c.AsOf, Stale: c.Stale, Entries: c.Entries, Threshold: c.Threshold,
+			Signal: c.Signal, AsOf: c.AsOf, Stale: c.Stale, Entries: c.Entries, Threshold: c.Threshold, Failed: c.Failed, Asked: c.Asked,
 		})
 	}
-	out.Next = nextStep(out, minPriority)
+	out.Next = nextStep(out, actions, minPriority)
 	return out
 }
 
-// nextStep names what to do with a summary, from the summary alone.
+// nextStep names what to do first: the action fix_list leads with for the same report.
+//
+// From the fix list rather than from the findings in the summary. The summary orders findings by
+// priority, severity and score, which knows nothing of exploitation evidence or of whether a fix
+// exists, so its first finding can be a flaw with no fix while fix_list leads with an upgrade
+// clearing one on KEV. An assistant handed both is handed two answers, and one ranking is the only
+// way not to. The action's own title also says what kind of work it is: a change to code, a
+// credential to rotate, a dependency to move.
 //
 // Deterministic: the same report gives the same instruction, so an assistant's advice can be traced
 // to a result rather than to its own reading of one.
-func nextStep(out SummarizeOutput, minPriority string) string {
-	if len(out.Findings) == 0 {
-		if out.Total > 0 {
-			return fmt.Sprintf("Nothing at or above %s. Lower minPriority to see the %d below it.",
-				strings.ToUpper(minPriority), out.Total)
-		}
+func nextStep(out SummarizeOutput, actions []report.Action, minPriority string) string {
+	if out.Total == 0 {
 		return "Nothing to fix in the controls that ran."
 	}
-	f := out.Findings[0]
-	where := f.RuleID
-	if f.Location != "" {
-		where += " in " + f.Location
+	if a, ok := firstAction(actions, minPriority); ok {
+		return startWith(a)
 	}
-	var do string
-	switch sarif.Remediation(f.Action) {
-	case sarif.RemediationUpgrade:
-		if f.Package != "" && f.FixedVersion != "" {
-			do = fmt.Sprintf("upgrade %s to %s", f.Package, f.FixedVersion)
-		} else {
-			do = "apply the remediation"
+	// Findings at or above the floor and no action for any of them: every one is on a surface
+	// somebody else operates, which the fix list leaves out.
+	if out.Returned > 0 {
+		within := ""
+		if minPriority != "" {
+			within = " at or above " + strings.ToUpper(minPriority)
 		}
-	case sarif.RemediationUpstream:
-		do = "move to a supported operating system release, which fixes every finding in that layer"
-	case sarif.RemediationExternal:
-		do = "report it to whoever operates the surface; nothing in this project changes it"
-	case sarif.RemediationNone:
-		do = "no fix is published; remove the dependency or record an acceptance with an expiry"
-	default:
-		do = "apply the remediation"
+		return fmt.Sprintf("Every finding%s is on a surface somebody else operates. Report them to "+
+			"whoever operates it; nothing in this project changes them.", within)
 	}
-	return fmt.Sprintf("Start with %s: %s. Then scan again to confirm it is gone.", where, do)
+	return fmt.Sprintf("Nothing at or above %s. Lower minPriority to see the %d below it.",
+		strings.ToUpper(minPriority), out.Total)
+}
+
+// firstAction is the action fix_list leads with for minPriority.
+//
+// fix_list returns one list per kind of work, and each list's head is its first action at or above
+// minPriority. The heads are compared by band, because priority is the one key that means the same
+// in every list: a P1 credential comes before a P3 upgrade whichever list is returned first.
+// Between heads in one band the earlier list in skald.WorkOrder leads, which is the order fix_list
+// returns them in. The keys below the band do not compare across lists, which is why there are
+// lists.
+func firstAction(actions []report.Action, minPriority string) (report.Action, bool) {
+	var first report.Action
+	found := false
+	for _, list := range report.ListsOf(actions) {
+		for _, a := range list.Actions {
+			if !atOrAbove(a.Priority, minPriority) {
+				continue
+			}
+			if !found || bandRank(a.Priority) > bandRank(first.Priority) {
+				first, found = a, true
+			}
+			break
+		}
+	}
+	return first, found
+}
+
+// bandRank orders priorities, an unprioritized action below every band.
+func bandRank(p string) int { return prioritization.Priority(strings.ToUpper(p)).Rank() }
+
+// startWith is the instruction to take one action: its title and target as fix_list states them,
+// where it applies, and how many findings it clears.
+//
+// The title is quoted because it is the action's own wording, which an assistant can find in
+// fix_list, and because some titles carry a comma of their own.
+func startWith(a report.Action) string {
+	title := a.Title
+	if a.Target != "" {
+		title += " → " + a.Target
+	}
+	s := `Start with "` + title + `"`
+	if where := placesOf(a); where != "" {
+		s += " in " + where
+	}
+	s += ", which clears " + english.Count(a.Clears, "finding")
+	// The reason it leads, where KEV or EPSS raised one of its findings. Without it the count is
+	// the only fact in the sentence, and an assistant repeats it as the reason, which it is not:
+	// exploitation ranks above how many findings an action clears.
+	if e := a.Exploitation; e != nil && e.RuleID != "" && e.Detail != "" {
+		verb := " is " // "on KEV"
+		if e.Signal == "epss" {
+			verb = " has " // "EPSS 0.87"
+		}
+		s += " and leads because " + e.RuleID + verb + e.Detail
+	}
+	s += ". "
+	switch a.Kind {
+	case skald.KindWait, skald.KindDecide:
+		// Replacing, accepting and waiting are all answers here, and only one of them clears anything.
+		return s + "Record an acceptance with an expiry for any finding kept, then scan again."
+	default:
+		return s + "Then scan again to confirm " + english.Choose(a.Clears, "it is", "they are") + " gone."
+	}
+}
+
+// placesOf names where an action applies, as the console's row does: the first two places, then
+// how many more. Empty for something somebody else publishes, which the title already names.
+func placesOf(a report.Action) string {
+	if a.Upstream {
+		return ""
+	}
+	const named = 2
+	n := min(named, len(a.Where), len(a.Locations))
+	names := slices.Clone(a.Where[:n])
+	if rest := len(a.Locations) - n; rest > 0 {
+		names = append(names, fmt.Sprintf("%d more", rest))
+	}
+	return english.And(names)
 }
 
 // acceptedFrom converts a suppressed result and the decision behind it.
 func acceptedFrom(res sarif.Result) Accepted {
 	s := res.Suppression
 	a := Accepted{
-		RuleID: res.RuleID, Severity: string(res.Severity("")), Location: locationOf(res),
-		Component: res.Component, Justification: s.Justification, AcceptedBy: s.AcceptedBy,
+		RuleID: res.RuleID, Severity: string(res.Severity("")), RankedSeverity: string(res.RankedSeverity()),
+		Location:  locationOf(res),
+		Component: res.Component, Justification: s.Justification,
 		Expires: s.Expires, Origin: s.Origin, Author: s.Author, Asserted: s.Asserted, Source: s.Source,
-		VEXStatus: s.VEXStatus, VEXJustification: s.VEXJustification,
+		Line: s.Line, VEXStatus: s.VEXStatus, VEXJustification: s.VEXJustification,
 	}
 	if p := res.Package; p != nil {
 		a.Package, a.Version = p.Name, p.Version
@@ -476,13 +572,12 @@ func acceptedFrom(res sarif.Result) Accepted {
 	return a
 }
 
-// sortAccepted puts the most severe first, then orders by rule and location so two runs over one
-// report list the decisions in the same order.
+// sortAccepted puts the most severe first, by the severity the report prints for each, then orders by
+// rule and location so two runs over one report list the decisions in the same order.
 func sortAccepted(as []Accepted) {
-	sev := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}
 	sort.SliceStable(as, func(i, j int) bool {
 		a, b := as[i], as[j]
-		if sa, sb := sev[a.Severity], sev[b.Severity]; sa != sb {
+		if sa, sb := sarif.Severity(a.RankedSeverity).Rank(), sarif.Severity(b.RankedSeverity).Rank(); sa != sb {
 			return sa > sb
 		}
 		if a.RuleID != b.RuleID {
@@ -501,16 +596,6 @@ func locationOf(res sarif.Result) string {
 	return loc
 }
 
-// gatePriority reads the descriptor's priority gate, which has no flag to override it here.
-func gatePriority(g *saga.GateConfig) string {
-	// Either spelling, through the one accessor that knows both. Reading the older field alone
-	// reported no gate for a descriptor that had written the band in `failOn`.
-	if kind, value := g.Resolved(); kind == saga.GatePriority {
-		return value
-	}
-	return ""
-}
-
 // findingFrom converts a result into the shape this server returns.
 //
 // One conversion for every tool here, so a finding an assistant reads from a diff carries the
@@ -519,19 +604,21 @@ func gatePriority(g *saga.GateConfig) string {
 func findingFrom(rep sarif.Report, res sarif.Result) Finding {
 	loc := locationOf(res)
 	f := Finding{
-		Priority:    res.Priority,
-		Severity:    string(res.Severity("")),
-		Score:       res.Score,
-		RuleID:      res.RuleID,
-		Scanner:     res.Tool,
-		Location:    loc,
-		Message:     res.Message,
-		HelpURI:     rep.HelpURI(res.RuleID),
-		Remediation: remediationText(rep, res),
-		Action:      string(res.Remediation()),
-		Component:   res.Component,
-		Image:       res.Image,
-		OSEndOfLife: res.OSEndOfLife,
+		Priority:       res.Priority,
+		Severity:       string(res.Severity("")),
+		RankedSeverity: string(res.RankedSeverity()),
+		SeverityFloor:  string(res.SeverityFloor),
+		Score:          res.Score,
+		RuleID:         res.RuleID,
+		Scanner:        res.Tool,
+		Location:       loc,
+		Message:        res.Message,
+		HelpURI:        rep.HelpURI(res.RuleID),
+		Remediation:    remediationText(rep, res),
+		Action:         string(res.Remediation()),
+		Component:      res.Component,
+		Image:          res.Image,
+		OSEndOfLife:    res.OSEndOfLife,
 	}
 	if p := res.Package; p != nil {
 		f.Package, f.Version = p.Name, p.Version
@@ -548,9 +635,15 @@ func findingFrom(rep sarif.Report, res sarif.Result) Finding {
 			}
 		}
 	}
+	if s := res.Shipped; s != nil {
+		f.Shipped = &Shipped{State: string(s.State), Unread: s.Unread, RankedAs: string(s.RankedAs)}
+		for _, b := range s.Binaries {
+			f.Shipped.Binaries = append(f.Shipped.Binaries, ShippedBinary(b))
+		}
+	}
 	if e := res.Escalation; e != nil {
 		f.Escalation = &Escalation{
-			From: string(e.From), To: string(e.To), Signal: e.Signal, Detail: e.Detail, AsOf: e.AsOf,
+			From: string(e.From), To: string(e.To), Signal: e.Signal, Detail: e.Detail, AsOf: e.AsOf, CVE: e.CVE,
 		}
 	}
 	if c := res.Correlation; c != nil {
@@ -606,16 +699,17 @@ func atOrAbove(got, want string) bool {
 		prioritization.Priority(strings.ToUpper(want)).Rank()
 }
 
-// sortFindings puts the most urgent first: priority, then severity, then score.
+// sortFindings puts the most urgent first: priority, then ranked severity, then score. Ranked
+// severity is what the report orders a band by, so a floored secret sorts beside the highs it was
+// ranked with rather than among the mediums its scanner put it with.
 func sortFindings(fs []Finding) {
 	rank := map[string]int{"P1": 4, "P2": 3, "P3": 2, "P4": 1}
-	sev := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}
 	sort.SliceStable(fs, func(i, j int) bool {
 		a, b := fs[i], fs[j]
 		if ra, rb := rank[strings.ToUpper(a.Priority)], rank[strings.ToUpper(b.Priority)]; ra != rb {
 			return ra > rb
 		}
-		if sa, sb := sev[a.Severity], sev[b.Severity]; sa != sb {
+		if sa, sb := sarif.Severity(a.RankedSeverity).Rank(), sarif.Severity(b.RankedSeverity).Rank(); sa != sb {
 			return sa > sb
 		}
 		return a.Score > b.Score
@@ -640,12 +734,21 @@ type ScanInput struct {
 // controls that ran and the surfaces nothing looked at makes the floor visible as a floor.
 type ScanOutput struct {
 	Verdict string `json:"verdict" jsonschema:"pass or fail, by the same policy the CI gate applies"`
+	// FailedCaveats are why a verdict with no finding over the gate fails: what the scan did not
+	// cover, of a kind the descriptor asks to fail the run on.
+	FailedCaveats []report.FailedCaveat `json:"failedCaveats,omitempty" jsonschema:"gaps in the scan that the descriptor's config.gate.failOnCaveats says must fail the run; any entry makes the verdict fail even when no finding is over the gate, so report them as the reason; kind is the caveat kind, what the surface, scanner or files, and detail why"`
 	// Controls that actually ran, so the caller can see the scope rather than infer it.
 	Controls []string `json:"controls" jsonschema:"the controls this scan ran; nothing outside them was examined"`
 	// Uncovered names surfaces the descriptor declares that no enabled control looked at.
 	Uncovered []string `json:"uncovered,omitempty" jsonschema:"surfaces this descriptor declares that no enabled control examined"`
-	// Unread names the dependency files in scope that no scanner took packages from.
-	Unread []UnreadFile `json:"unread,omitempty" jsonschema:"dependency files no scanner took packages from; the packages they declare were not checked"`
+	// Unread names the dependency files in scope that no scanner took packages from, the
+	// Terraform files calling a module no scanner loaded, the files the secrets scan skipped, and
+	// the source files Semgrep skipped or did not finish.
+	Unread []UnreadFile `json:"unread,omitempty" jsonschema:"dependency files no scanner took packages from, Terraform files calling a module no scanner loaded, Helm charts Trivy could not render, files the secrets scanner skipped, and source files Semgrep skipped or did not finish; what they declare or hold was not checked"`
+	// NotChecked names the files that called for a scanner config.detect turned on and this
+	// machine cannot run. The scan turned that scanner off rather than failing a control the
+	// descriptor never named, so the verdict says nothing about these files.
+	NotChecked []NotCheckedFiles `json:"notChecked,omitempty" jsonschema:"files whose scanner config.detect turned on and this machine cannot run, so the scan turned it off and did not check them; the verdict says nothing about them, and installing what reason names checks them on the next scan"`
 	// Unexamined is the same sentence for everything no control covers at all.
 	Unexamined string `json:"unexamined" jsonschema:"what a Draugr scan does not examine, whatever the verdict"`
 	// Delivered names where the descriptor's publishers put the report, so a caller can point
@@ -654,13 +757,32 @@ type ScanOutput struct {
 	SummarizeOutput
 }
 
-// UnreadFile is a dependency file no scanner serving a control took packages from.
+// UnreadFile is a dependency file no scanner serving a control took packages from, a file calling
+// a Terraform module no scanner loaded, a file the secrets scan skipped, a .gitleaksignore whose
+// entries naming a commit set nothing aside, or a source file Semgrep skipped or did not finish.
 type UnreadFile struct {
 	Component  string   `json:"component"`
 	Repository string   `json:"repository,omitempty"`
 	Path       string   `json:"path"`
-	Reason     string   `json:"reason" jsonschema:"no lockfile, no pinned versions, or no packages read"`
+	Reason     string   `json:"reason" jsonschema:"no lockfile, no pinned versions, a count of requirements not pinned or not read with their names where few, for a pom.xml a count of dependency versions not resolved or transitive dependencies not resolved, no packages read, 'not parsed:' and the parser's error, modules not loaded, 'archive extension, not read' with what to do, no files read, 'over 1 MB, not scanned' with what to do, for a .gitleaksignore a count of entries naming a commit that set nothing aside with why, or a count of rules that timed out with their ids"`
 	Controls   []string `json:"controls" jsonschema:"the controls whose scanners did not read it"`
+}
+
+// NotCheckedFiles are the files in one component that called for a scanner this machine cannot
+// run, the not-checked caveat `draugr scan` reports for them.
+type NotCheckedFiles struct {
+	Component string   `json:"component"`
+	Paths     []string `json:"paths"`
+	Reason    string   `json:"reason" jsonschema:"what this machine lacks, such as 'gosec needs Go', with the command that installs it where draugr tools install can"`
+}
+
+// notCheckedFiles is each caveat as the scan returns it.
+func notCheckedFiles(unexamined []report.Unexamined) []NotCheckedFiles {
+	var out []NotCheckedFiles
+	for _, u := range unexamined {
+		out = append(out, NotCheckedFiles{Component: u.Component, Paths: u.Paths, Reason: u.Why})
+	}
+	return out
 }
 
 // unreadFiles lists each unread file once per component, with every control that missed it.
@@ -690,9 +812,13 @@ const unexaminedNote = "This verdict covers the controls above and nothing else.
 	"the question was whether this is safe to ship rather than whether it passes the gate, read " +
 	"the code as well."
 
+// lookPath finds a binary as the scan's scanners will, to tell which scanner config.detect chose
+// cannot run here. A var so a test can stand for a machine without a tool.
+var lookPath = exec.LookPath
+
 // scanTool builds the scan handler over reg. It's a closure rather than a bare function because
 // the registry is the one thing a scan can't derive from its arguments.
-func scanTool(reg *engine.Registry, mode ScanMode) mcp.ToolHandlerFor[ScanInput, ScanOutput] {
+func scanTool(reg *engine.Registry, mode ScanMode, cfg ConfigLoader) mcp.ToolHandlerFor[ScanInput, ScanOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in ScanInput) (*mcp.CallToolResult, ScanOutput, error) {
 		if in.Path == "" {
 			return nil, ScanOutput{}, fmt.Errorf("path is required")
@@ -703,6 +829,34 @@ func scanTool(reg *engine.Registry, mode ScanMode) mcp.ToolHandlerFor[ScanInput,
 		model, err := saga.LoadFile(in.Path)
 		if err != nil {
 			return nil, ScanOutput{}, fmt.Errorf("load %s: %w", in.Path, err)
+		}
+		// The controls config.detect turns on, as `draugr scan` turns them on, before the consent
+		// below describes what will run.
+		detected, err := detect.Apply(model)
+		if err != nil {
+			return nil, ScanOutput{}, fmt.Errorf("load %s: %w", in.Path, err)
+		}
+		// The configuration merged in before the plan, so the consent below describes the scan that
+		// will run: a controller default can enable a control, or a scanner with an effect, that the
+		// descriptor alone does not.
+		settings, err := cfg.apply(ctx, model)
+		if err != nil {
+			return nil, ScanOutput{}, err
+		}
+		// A scanner detect chose that this machine cannot run is turned off and its files named, by
+		// the function `draugr scan` calls, so the same tree passes with the same caveat from either
+		// side rather than failing a control nobody named here. After the configuration is merged, as
+		// `draugr scan` orders it, so it judges the scanners that would run, and before the plan, so
+		// the consent does not describe a scanner that will not run. Every control is in scope: MCP
+		// has no --controls.
+		_, notChecked := chosen.TurnOffUnrunnable(reg, detected, model,
+			func(string) bool { return true }, lookPath)
+		// The job count and the tool limits as `draugr scan` takes them from the same files. MCP has
+		// no flags, so scan.* decides each one it sets.
+		var limits scanpolicy.Limits
+		limits.Configure(settings, nil)
+		if err := limits.Check(nil); err != nil {
+			return nil, ScanOutput{}, err
 		}
 		plan, err := planScan(reg, model)
 		if err != nil {
@@ -721,16 +875,29 @@ func scanTool(reg *engine.Registry, mode ScanMode) mcp.ToolHandlerFor[ScanInput,
 				return ask, ScanOutput{}, nil
 			}
 		}
+		// The descriptor's enrichments, loaded by the function `draugr scan` calls, so the same
+		// findings rank the same from either side. Feeds from the cache only: a fetch reaches the
+		// network and writes to ~/.draugr/feeds, which is more than the consent above describes,
+		// and a feed that is missing fails the call rather than ranking without it. Dependency
+		// health does reach the network, and the consent names it.
+		exploitSettings := exploitdata.FromDescriptor(model.Config.Exploitability, exploitdata.DefaultThreshold)
+		exploitSettings.CacheOnly = true
+		enrichment, err := enrich.Load(ctx, exploitSettings, model.Config.DependencyHealth, os.Stderr)
+		if err != nil {
+			return nil, ScanOutput{}, fmt.Errorf("load exploitability data: %w", err)
+		}
+		feedProv := enrichment.Feeds
 		// Shared for this run, as the CLI does, an assistant asking for a scan should not pay for five
 		// clones of one repository either.
 		pool := git.NewPool()
 		defer pool.Close()
-		ctx = git.WithPool(ctx, pool)
-		run, runErr := engine.New(reg,
-			engine.WithPrioritization(scanpolicy.DefaultPrioritizer(nil)),
+		ctx = limits.Context(git.WithPool(ctx, pool))
+		run, runErr := engine.New(reg, slices.Concat(enrichment.Options, []engine.Option{
 			engine.WithRevisionResolver(git.ResolveRevision),
 			engine.WithTreeResolver(git.ResolveTree),
-		).Run(ctx, *model)
+			engine.WithModuleResolver(git.ModuleRoots),
+			engine.WithRegistryCredentials(registry.HasCredential),
+		}, limits.Options())...).Run(ctx, *model)
 		if runErr != nil {
 			// Say so rather than swallowing it: a partial scan that reads as complete is worse
 			// than an error, because the agent will report "no findings" with confidence.
@@ -743,13 +910,8 @@ func scanTool(reg *engine.Registry, mode ScanMode) mcp.ToolHandlerFor[ScanInput,
 		// The descriptor's gate, not a fixed default. A Saga that gates licenses at critical or
 		// fails on P1 says so for a reason, and an agent reporting a verdict under a policy the
 		// project did not choose disagrees with the project's own CI about its own descriptor.
-		perControl, perControlBand := scanpolicy.GateThresholds(model.Config.Gate)
-		verdict := norn.Policy{
-			FailOn:         sarif.SeverityHigh,
-			PerControl:     perControl,
-			FailOnPriority: gatePriority(model.Config.Gate),
-			PerControlBand: perControlBand,
-		}.Evaluate(reports)
+		failOn, band := scanpolicy.DescriptorGate(model.Config.Gate)
+		verdict := scanpolicy.Policy(failOn, band, model.Config.Gate).Evaluate(reports)
 
 		controls := make([]string, 0, len(run.Controls))
 		for name := range run.Controls {
@@ -765,16 +927,25 @@ func scanTool(reg *engine.Registry, mode ScanMode) mcp.ToolHandlerFor[ScanInput,
 		// asking for the opposite. Honoring the controls, the exclusions and the gate from a
 		// descriptor while dropping two of its blocks is also the silent no-op this project
 		// refuses everywhere else.
-		delivered, publishErr := deliver(ctx, model, run, verdict, in.MinPriority)
+		data := reportData(ctx, model, run, verdict, in.MinPriority, feedProv, notChecked)
+		// A caveat of a kind the descriptor's gate lists fails the run, as it fails `draugr scan`, before
+		// the reports are delivered, so a delivered report and this answer give one verdict.
+		failedCaveats := failOnCaveats(&data)
+		delivered, publishErr := deliver(ctx, model, data)
 
+		// The run names what the prioritizer consulted; the per-control reports do not carry it.
+		merged := sarif.Merge(collect(reports)...)
+		merged.Consulted = run.Consulted
 		out := ScanOutput{
-			Verdict:         string(verdict.Verdict),
+			Verdict:         string(data.Verdict.Verdict),
+			FailedCaveats:   failedCaveats,
 			Controls:        controls,
 			Uncovered:       surfaces.Uncovered(model),
 			Unread:          unreadFiles(run.Inputs),
+			NotChecked:      notCheckedFiles(notChecked),
 			Unexamined:      unexaminedNote,
 			Delivered:       delivered,
-			SummarizeOutput: summarize(sarif.Merge(collect(reports)...), in.MinPriority, in.Limit),
+			SummarizeOutput: summarize(merged, report.ActionsFor(reports), in.MinPriority, in.Limit),
 		}
 		// A delivery failure is returned rather than folded into the verdict: the findings are
 		// real either way, and a caller told "fail" without being told the upload never happened
@@ -889,7 +1060,7 @@ func refusal(mode ScanMode, p scanPlan, path string) string {
 
 // CheckToolsInput optionally narrows the check to what one descriptor actually needs.
 type CheckToolsInput struct {
-	Path string `json:"path,omitempty" jsonschema:"path to a Saga descriptor; without it, every tool Draugr knows about is checked"`
+	Path string `json:"path,omitempty" jsonschema:"path to the Saga descriptor about to be scanned; without it, every tool Draugr knows about is checked, including ones this project never runs"`
 }
 
 // ToolStatus is one external tool Draugr would execute.
@@ -899,7 +1070,7 @@ type ToolStatus struct {
 	Version   string `json:"version,omitempty"`
 	Path      string `json:"path,omitempty"`
 	Category  string `json:"category,omitempty" jsonschema:"scanner (backs a control) or utility (supporting, e.g. git)"`
-	Optional  bool   `json:"optional,omitempty" jsonschema:"absence of an optional tool is not a problem"`
+	Optional  bool   `json:"optional,omitempty" jsonschema:"absence of an optional tool fails no control; for a scanner config.detect turned on, the scan names the files it would have read as not checked"`
 	// Install is the command a person would run. Draugr will not run it for you.
 	Install string `json:"install,omitempty"`
 }
@@ -914,26 +1085,46 @@ type CheckToolsOutput struct {
 	Note   string `json:"note"`
 }
 
-// CheckToolsTool reports which external scanners are present.
+// checkToolsTool builds the check_tools handler, which reports which external scanners are present.
 //
 // This exists because of what Draugr does when one is missing: the control can't run, and a scan
 // that can't run is not a pass. An assistant that hits that needs to say what's wrong and what
 // fixes it. Which is a question about the machine, and answering it is free.
 //
+// Given a descriptor, the tools required are the ones `draugr doctor` requires for it, from the
+// same function and over the same configuration, so the two cannot disagree about whether a machine
+// is ready. A tool counted here and not there stops an assistant before a scan that would have run.
+//
 // It deliberately stops there. Draugr will not install anything on a user's behalf over MCP:
 // that's a write to their machine, and their client already has a permission model for running
 // commands which is stronger than anything this server could offer. Report the command; let the
 // person approve it where they already approve such things.
-func CheckToolsTool(ctx context.Context, _ *mcp.CallToolRequest, in CheckToolsInput) (*mcp.CallToolResult, CheckToolsOutput, error) {
-	required := tools.All()
-	if in.Path != "" {
-		model, err := saga.LoadFile(in.Path)
-		if err != nil {
-			return nil, CheckToolsOutput{}, fmt.Errorf("load %s: %w", in.Path, err)
+func checkToolsTool(reg *engine.Registry, cfg ConfigLoader) mcp.ToolHandlerFor[CheckToolsInput, CheckToolsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in CheckToolsInput) (*mcp.CallToolResult, CheckToolsOutput, error) {
+		required := tools.All()
+		if in.Path != "" {
+			model, err := saga.LoadFile(in.Path)
+			if err != nil {
+				return nil, CheckToolsOutput{}, fmt.Errorf("load %s: %w", in.Path, err)
+			}
+			detected, err := detect.Apply(model)
+			if err != nil {
+				return nil, CheckToolsOutput{}, fmt.Errorf("load %s: %w", in.Path, err)
+			}
+			if _, err := cfg.apply(ctx, model); err != nil {
+				return nil, CheckToolsOutput{}, err
+			}
+			// A tool only a scanner detect chose needs is optional, as doctor marks it: the scan
+			// turns that scanner off and names its files rather than failing, so its absence does not
+			// stop a scan from running.
+			required = chosen.OptionalTools(reg, detected, model, needs.Tools(reg, model))
 		}
-		required = requiredFor(model)
+		return nil, checkTools(ctx, required), nil
 	}
+}
 
+// checkTools detects each of required and says what is missing and the command that installs it.
+func checkTools(ctx context.Context, required []tools.Tool) CheckToolsOutput {
 	out := CheckToolsOutput{Ready: true}
 	for _, t := range required {
 		st := tools.Detect(ctx, t, nil, nil)
@@ -960,39 +1151,6 @@ func CheckToolsTool(ctx context.Context, _ *mcp.CallToolRequest, in CheckToolsIn
 			"the remedy command, or ask the user to."
 	default:
 		out.Note = "Everything required is present."
-	}
-	return nil, out, nil
-}
-
-// requiredFor returns the tools the controls enabled anywhere in the model would execute. It
-// mirrors `draugr doctor`: no point reporting kube-bench missing when nothing asks for it.
-func requiredFor(model *saga.Model) []tools.Tool {
-	enabled := func(control string) bool {
-		if model.Config.ControllerEnabled(control) {
-			return true
-		}
-		for i := range model.Components {
-			if model.Components[i].ControllerEnabled(control, model.Config) {
-				return true
-			}
-		}
-		return false
-	}
-	need := map[string]bool{}
-	for _, s := range builtins.Registry().Scanners() {
-		info := s.Info()
-		for _, c := range info.Controls {
-			if enabled(c) && info.Binary != "" {
-				need[info.Binary] = true
-			}
-		}
-	}
-	var out []tools.Tool
-	for _, t := range tools.All() {
-		// git is needed by any repository-scoped control, and utilities are cheap to report.
-		if need[t.Binary] || t.Category == tools.CategoryUtility {
-			out = append(out, t)
-		}
 	}
 	return out
 }
@@ -1023,7 +1181,7 @@ func ExplainRuleTool(_ context.Context, _ *mcp.CallToolRequest, in ExplainInput)
 	if in.RuleID == "" || in.Path == "" {
 		return nil, ExplainOutput{}, fmt.Errorf("ruleId and path are both required")
 	}
-	data, err := os.ReadFile(in.Path) //nolint:gosec // an operator-chosen path, same as the CLI takes
+	data, err := os.ReadFile(in.Path)
 	if err != nil {
 		return nil, ExplainOutput{}, fmt.Errorf("read report: %w", err)
 	}
@@ -1065,7 +1223,7 @@ func matchRule(rep sarif.Report, query string) (string, sarif.Rule, error) {
 	}
 	var matched []string
 	for id := range rep.Rules {
-		if strings.HasSuffix(id, "/"+query) || strings.EqualFold(id, query) {
+		if strings.HasSuffix(id, "/"+query) || strings.EqualFold(id, query) || report.NamesRule(id, query) {
 			matched = append(matched, id)
 		}
 	}
@@ -1106,15 +1264,49 @@ func locationsOf(rep sarif.Report, id string) []string {
 
 // FixListInput asks what to do about a report.
 type FixListInput struct {
-	Path  string `json:"path" jsonschema:"path to a results.sarif produced by draugr scan"`
-	Limit int    `json:"limit,omitempty" jsonschema:"maximum actions to return; defaults to 20"`
+	Path string `json:"path" jsonschema:"path to a results.sarif produced by draugr scan"`
+	// Limit is per list, as the console's --top is: a cut across the lists would spend its rows on
+	// whichever kind of work comes first and leave the others with none.
+	//
+	// No cap by default. The console's three rows per list are for a screen; an assistant has no
+	// screen, and it reads a short list as the whole of what matters. Actions inside one band often
+	// tie on every key, so a cut falls at an arbitrary place among them. The actions are returned
+	// without their findings, so every list whole is small next to what a summary of the findings
+	// costs.
+	Limit int `json:"limit,omitempty" jsonschema:"maximum actions per list, except the image list, which is never cut; every action when omitted"`
+	// Kind narrows the answer to one list, the way the console shows a list per kind of work. Asked
+	// what a developer should change first, the code list answers it.
+	Kind string `json:"kind,omitempty" jsonschema:"only the list for one kind of work: image (update an image the descriptor says somebody else builds), bump (upgrade a dependency), code (change the application's code or its server's configuration), infrastructure (change infrastructure code or a live setting), credential (remove and rotate a committed secret), wait (for somebody else's release) or decide (accept or replace, e.g. a license). Omit for every list"`
 }
 
-// FixListOutput is the work a report implies, rather than the findings in it.
+// FixListOutput is the work a report implies, rather than the findings in it, as the lists the
+// console's "What to do" prints: one per kind of work.
+//
+// The counts mean what the console's headings mean: Clears is what the actions returned clear, each
+// finding counted once, and the totals say what the limit left out.
 type FixListOutput struct {
-	Actions []report.Action `json:"actions" jsonschema:"things to do, most urgent first; each says how many findings it clears"`
-	Clears  int             `json:"clears" jsonschema:"findings these actions resolve between them"`
-	Note    string          `json:"note,omitempty"`
+	Lists  []FixList `json:"lists" jsonschema:"one list per kind of work, ordered image, bump, code, infrastructure, credential, wait, decide; a kind with no action has no list"`
+	Clears int       `json:"clears" jsonschema:"findings the returned actions clear between them, each counted once"`
+	// TotalActions and TotalClears are every list whole, so a reply can say how much the actions
+	// returned leave.
+	TotalActions int    `json:"totalActions" jsonschema:"actions in every list, including any a limit left out"`
+	TotalClears  int    `json:"totalClears" jsonschema:"findings the actions in every list clear between them, each counted once"`
+	Note         string `json:"note,omitempty"`
+}
+
+// FixList is one kind of work's actions, the way the console prints one of its lists.
+//
+// Lists rather than one sequence because the ranking cannot weigh one kind of work against another
+// inside a band. Its keys there are exploitation evidence, then severity, then count, and only a
+// published CVE carries exploitation evidence, so a single sequence puts every exploited dependency
+// above every flaw in the project's own code, and the two are different people's work.
+type FixList struct {
+	Kind skald.ActionKind `json:"kind" jsonschema:"image, bump, code, infrastructure, credential, wait or decide"`
+	Name string           `json:"name" jsonschema:"the list's name as the console prints it"`
+	// Actions are the list's actions, or its first Limit when one is set.
+	Actions      []report.Action `json:"actions" jsonschema:"things to do, most urgent first: by priority, then exploitation, then severity, then how many findings each clears"`
+	TotalActions int             `json:"totalActions" jsonschema:"actions in this list, including any a limit left out"`
+	TotalClears  int             `json:"totalClears" jsonschema:"findings this list's actions clear between them, each counted once"`
 }
 
 // FixListTool answers "what should I do" with actions rather than findings.
@@ -1122,12 +1314,14 @@ type FixListOutput struct {
 // One remediation usually clears many findings: eight vulnerabilities in one library are one
 // upgrade, and every package inside an image somebody else publishes is one newer image. An
 // assistant handed the findings has to work that out for itself, and will do it differently each
-// time, so this uses the same grouping the terminal prints, and the two cannot disagree.
+// time, so this is report.ActionsFor, the grouping the terminal prints and report.json records,
+// split by report.ListsOf into the console's lists. Each result in results.sarif names the control
+// that found it, which the grouping keys on.
 func FixListTool(_ context.Context, _ *mcp.CallToolRequest, in FixListInput) (*mcp.CallToolResult, FixListOutput, error) {
 	if in.Path == "" {
 		return nil, FixListOutput{}, fmt.Errorf("path is required")
 	}
-	data, err := os.ReadFile(in.Path) //nolint:gosec // an operator-chosen path, same as the CLI takes
+	data, err := os.ReadFile(in.Path)
 	if err != nil {
 		return nil, FixListOutput{}, fmt.Errorf("read report: %w", err)
 	}
@@ -1136,23 +1330,43 @@ func FixListTool(_ context.Context, _ *mcp.CallToolRequest, in FixListInput) (*m
 		return nil, FixListOutput{}, fmt.Errorf("%s: %w", in.Path, err)
 	}
 
-	limit := in.Limit
-	if limit <= 0 {
-		limit = defaultLimit
+	actions := actionsOf(rep)
+	if in.Kind != "" {
+		kind := skald.ActionKind(in.Kind)
+		if kind.ListName() == "" {
+			return nil, FixListOutput{}, fmt.Errorf("kind %q is not one of %s", in.Kind, kindNames())
+		}
+		actions = slices.DeleteFunc(actions, func(a skald.Action) bool { return a.Kind != kind })
 	}
-	// A merged report has already lost which control each finding came from, so the grouping falls
-	// back to the rule id. See ActionsFor.
-	actions := report.ActionsFor(map[string]sarif.Report{"": rep})
-	out := FixListOutput{}
-	for _, a := range actions {
-		out.Clears += a.Clears
+	out := FixListOutput{TotalActions: len(actions), TotalClears: report.Cleared(actions), Lists: []FixList{}}
+	var shown []report.Action
+	cut := false
+	for _, l := range report.ListsOf(actions) {
+		list := FixList{Kind: l.Kind, Name: l.Kind.ListName(), TotalActions: len(l.Actions),
+			TotalClears: report.Cleared(l.Actions), Actions: l.Actions}
+		// The images somebody else builds are never cut, as the console never cuts them: each is a
+		// whole image, and the list exists so the largest reductions are not left out.
+		if in.Limit > 0 && len(list.Actions) > in.Limit && l.Kind != skald.KindImage {
+			list.Actions, cut = list.Actions[:in.Limit], true
+		}
+		// Without their findings. The most urgent actions of a real project carry hundreds of them,
+		// many times the size of the list itself, and an assistant asking what to do is answered by
+		// the counts. report.json names them by fingerprint, and results.sarif holds each one.
+		for i := range list.Actions {
+			shown = append(shown, list.Actions[i])
+			list.Actions[i].Fingerprints = nil
+		}
+		out.Lists = append(out.Lists, list)
 	}
-	if len(actions) > limit {
+	out.Clears = report.Cleared(shown)
+	switch {
+	case cut && in.Kind != "":
 		out.Note = fmt.Sprintf(
-			"showing the %d most urgent of %d actions; raise limit to see more", limit, len(actions))
-		actions = actions[:limit]
+			"showing the %d most urgent of %d actions; omit limit to see every one", in.Limit, len(actions))
+	case cut:
+		out.Note = fmt.Sprintf("showing up to %s from each list, most urgent first; a list's "+
+			"totalActions counts the rest; omit limit to see every one", english.Count(in.Limit, "action"))
 	}
-	out.Actions = actions
 	return nil, out, nil
 }
 
@@ -1162,7 +1376,7 @@ type DiffInput struct {
 	HeadPath string `json:"headPath" jsonschema:"path to the results.sarif from the revision being proposed"`
 	// FailOnNew mirrors the flag CI uses, so an assistant can ask the question the pipeline
 	// will ask rather than a different one.
-	FailOnNew string `json:"failOnNew,omitempty" jsonschema:"report whether a new finding at or above this would fail a gate, in either vocabulary: a priority band (P1-P4), which folds in the component's declared exposure and criticality, or a severity (critical, high, medium, low)"`
+	FailOnNew string `json:"failOnNew,omitempty" jsonschema:"report whether a new finding at or above this would fail a gate, in either vocabulary: a priority band (P1-P4), which folds in the component's declared exposure and criticality, or a severity (critical, high, medium, low), compared with each new finding's rankedSeverity"`
 	Limit     int    `json:"limit,omitempty" jsonschema:"maximum new findings to return; defaults to 20"`
 }
 
@@ -1170,6 +1384,12 @@ type DiffInput struct {
 type DiffOutput struct {
 	NewCount   int `json:"newCount" jsonschema:"findings present in head and absent from base"`
 	FixedCount int `json:"fixedCount" jsonschema:"findings present in base and absent from head"`
+	MovedCount int `json:"movedCount,omitempty" jsonschema:"findings in both scans under a different component, as splitting or renaming a component reports them; neither new nor fixed, and no gate reads them"`
+	// RerankedCount is reported because a change that only declares context, or brings in a
+	// signal, moves bands and nothing else; an assistant given new and fixed alone would say the
+	// change did nothing.
+	RerankedCount int `json:"rerankedCount,omitempty" jsonschema:"findings in both scans, in the same component, whose priority band changed (declared exposure or criticality, an exploitation signal, a reachability verdict); neither new nor fixed, and no gate reads them"`
+	RaisedCount   int `json:"raisedCount,omitempty" jsonschema:"of rerankedCount, the findings the head ranks more urgent than the base did"`
 	// New is what the change introduced, most urgent first, carrying the same remediation and
 	// package detail a summary does.
 	New []Finding `json:"new,omitempty"`
@@ -1209,7 +1429,13 @@ func DiffReportsTool(_ context.Context, _ *mcp.CallToolRequest, in DiffInput) (*
 	res := diff.Compare(base, head)
 	rules := sarif.Report{Rules: res.Rules}
 
-	out := DiffOutput{NewCount: len(res.New), FixedCount: len(res.Fixed)}
+	out := DiffOutput{NewCount: len(res.New), FixedCount: len(res.Fixed), MovedCount: len(res.Moved),
+		RerankedCount: len(res.Reranked)}
+	for _, r := range res.Reranked {
+		if r.Raised() {
+			out.RaisedCount++
+		}
+	}
 	out.New = findingsFrom(rules, res.New, limit)
 	out.Fixed = findingsFrom(rules, res.Fixed, limit)
 
@@ -1321,6 +1547,9 @@ func SurveyTool(reg *surveyor.Registry) mcp.ToolHandlerFor[SurveyInput, SurveyOu
 			})
 		}
 		out := SurveyOutput{}
+		// Reading frag after err is the contract, as the comment under the call says, and what the
+		// rule below would otherwise flag.
+		// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 		frag, err := reg.Run(ctx, requests)
 		if err != nil {
 			// Run returns what it did gather alongside the error, so a survey that lost one source is still
@@ -1345,7 +1574,7 @@ func SurveyTool(reg *surveyor.Registry) mcp.ToolHandlerFor[SurveyInput, SurveyOu
 		// Without this the descriptor declares images and enables nothing to look at them, a scan that
 		// examines nothing and passes, which is the verdict this project is otherwise careful never to
 		// produce.
-		out.Controls = surfaces.EnableControls(&model)
+		out.Controls = surfaces.EnableControls(&model, frag.Components)
 
 		data, err := saga.Marshal(&model)
 		if err != nil {
@@ -1397,4 +1626,13 @@ func ListSurveyorsTool(reg *surveyor.Registry) mcp.ToolHandlerFor[struct{}, List
 		}
 		return nil, out, nil
 	}
+}
+
+// kindNames lists the kinds fix_list accepts, in the order the console shows its lists.
+func kindNames() string {
+	names := make([]string, len(skald.WorkOrder))
+	for i, k := range skald.WorkOrder {
+		names[i] = string(k)
+	}
+	return strings.Join(names, ", ")
 }

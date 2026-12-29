@@ -15,6 +15,35 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-go-reachability\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-go-reachability\",\"paths\":[\"services/api\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "worker",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-go-reachability\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-go-reachability\",\"paths\":[\"services/worker\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "database": "local copy, fetched <today>"
             },
@@ -64,8 +93,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -108,6 +139,7 @@
               ]
             },
             "repository": "./monorepo-go-reachability",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"
@@ -136,8 +168,10 @@
           "properties": {
             "component": "worker",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -147,6 +181,11 @@
             "reachability": {
               "analyzer": "govulncheck",
               "asOf": "<today>",
+              "build": {
+                "platforms": [
+                  "linux/amd64"
+                ]
+              },
               "method": "call-graph",
               "rankedAs": "medium",
               "state": "unreachable",
@@ -161,6 +200,7 @@
               ]
             },
             "repository": "./monorepo-go-reachability",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"

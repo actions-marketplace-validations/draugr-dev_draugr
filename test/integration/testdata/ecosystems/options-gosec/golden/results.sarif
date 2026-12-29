@@ -15,6 +15,61 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "default",
+            "fields": {
+              "controls": "[\"sast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-gosec\"]",
+              "repositoryScopes": "[{\"url\":\"./options-gosec\",\"paths\":[\"default\"]}]",
+              "settings": "{\"sast\":{\"gosec\":\"26b3426b2593763c\",\"semgrep\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "exclude",
+            "fields": {
+              "controls": "[\"sast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-gosec\"]",
+              "repositoryScopes": "[{\"url\":\"./options-gosec\",\"paths\":[\"exclude\"]}]",
+              "settings": "{\"sast\":{\"gosec\":\"91b43095431bb394\",\"semgrep\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "include",
+            "fields": {
+              "controls": "[\"sast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-gosec\"]",
+              "repositoryScopes": "[{\"url\":\"./options-gosec\",\"paths\":[\"include\"]}]",
+              "settings": "{\"sast\":{\"gosec\":\"c3165152e11bfbc5\",\"semgrep\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "tags",
+            "fields": {
+              "controls": "[\"sast\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-gosec\"]",
+              "repositoryScopes": "[{\"url\":\"./options-gosec\",\"paths\":[\"tags\"]}]",
+              "settings": "{\"sast\":{\"gosec\":\"4d0062982ad88233\",\"semgrep\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./options-gosec",
               "revision": "<cleared>"
@@ -27,6 +82,102 @@
       "results": [
         {
           "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "default/main.go",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 21
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Command injection via taint analysis: os/exec.Command"
+          },
+          "partialFingerprints": {
+            "primaryLocationLineHash/v1": "<cleared>"
+          },
+          "properties": {
+            "component": "default",
+            "control": "sast",
+            "fingerprint": "<cleared>",
+            "priority": "P1",
+            "repository": "./options-gosec",
+            "scanner": "gosec",
+            "tool": "gosec"
+          },
+          "ruleId": "G702"
+        },
+        {
+          "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "exclude/main.go",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 22
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Command injection via taint analysis: os/exec.Command"
+          },
+          "partialFingerprints": {
+            "primaryLocationLineHash/v1": "<cleared>"
+          },
+          "properties": {
+            "component": "exclude",
+            "control": "sast",
+            "fingerprint": "<cleared>",
+            "priority": "P1",
+            "repository": "./options-gosec",
+            "scanner": "gosec",
+            "tool": "gosec"
+          },
+          "ruleId": "G702"
+        },
+        {
+          "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "tags/main.go",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 21
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Command injection via taint analysis: os/exec.Command"
+          },
+          "partialFingerprints": {
+            "primaryLocationLineHash/v1": "<cleared>"
+          },
+          "properties": {
+            "component": "tags",
+            "control": "sast",
+            "fingerprint": "<cleared>",
+            "priority": "P1",
+            "repository": "./options-gosec",
+            "scanner": "gosec",
+            "tool": "gosec"
+          },
+          "ruleId": "G702"
+        },
+        {
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -49,44 +200,16 @@
           "properties": {
             "component": "default",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G401"
         },
         {
-          "level": "error",
-          "locations": [
-            {
-              "physicalLocation": {
-                "artifactLocation": {
-                  "uri": "default/main.go",
-                  "uriBaseId": "%SRCROOT%"
-                },
-                "region": {
-                  "startLine": 21
-                }
-              }
-            }
-          ],
-          "message": {
-            "text": "Command injection via taint analysis"
-          },
-          "partialFingerprints": {
-            "primaryLocationLineHash/v1": "<cleared>"
-          },
-          "properties": {
-            "component": "default",
-            "control": "sast",
-            "priority": "P1",
-            "repository": "./options-gosec",
-            "tool": "gosec"
-          },
-          "ruleId": "G702"
-        },
-        {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -109,14 +232,16 @@
           "properties": {
             "component": "default",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G204"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -139,14 +264,16 @@
           "properties": {
             "component": "default",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G501"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -169,44 +296,16 @@
           "properties": {
             "component": "exclude",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G401"
         },
         {
-          "level": "error",
-          "locations": [
-            {
-              "physicalLocation": {
-                "artifactLocation": {
-                  "uri": "exclude/main.go",
-                  "uriBaseId": "%SRCROOT%"
-                },
-                "region": {
-                  "startLine": 22
-                }
-              }
-            }
-          ],
-          "message": {
-            "text": "Command injection via taint analysis"
-          },
-          "partialFingerprints": {
-            "primaryLocationLineHash/v1": "<cleared>"
-          },
-          "properties": {
-            "component": "exclude",
-            "control": "sast",
-            "priority": "P1",
-            "repository": "./options-gosec",
-            "tool": "gosec"
-          },
-          "ruleId": "G702"
-        },
-        {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -229,14 +328,16 @@
           "properties": {
             "component": "exclude",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G501"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -259,14 +360,16 @@
           "properties": {
             "component": "include",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G204"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -289,44 +392,16 @@
           "properties": {
             "component": "tags",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G401"
         },
         {
-          "level": "error",
-          "locations": [
-            {
-              "physicalLocation": {
-                "artifactLocation": {
-                  "uri": "tags/main.go",
-                  "uriBaseId": "%SRCROOT%"
-                },
-                "region": {
-                  "startLine": 21
-                }
-              }
-            }
-          ],
-          "message": {
-            "text": "Command injection via taint analysis"
-          },
-          "partialFingerprints": {
-            "primaryLocationLineHash/v1": "<cleared>"
-          },
-          "properties": {
-            "component": "tags",
-            "control": "sast",
-            "priority": "P1",
-            "repository": "./options-gosec",
-            "tool": "gosec"
-          },
-          "ruleId": "G702"
-        },
-        {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -349,14 +424,16 @@
           "properties": {
             "component": "tags",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G204"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -379,14 +456,16 @@
           "properties": {
             "component": "tags",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G501"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -409,8 +488,10 @@
           "properties": {
             "component": "tags",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./options-gosec",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G306"
@@ -440,10 +521,10 @@
             },
             {
               "fullDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               },
               "help": {
-                "text": "Command injection via taint analysis\nSeverity: HIGH\nConfidence: HIGH\n"
+                "text": "Command injection via taint analysis: os/exec.Command\nSeverity: HIGH\nConfidence: HIGH\n"
               },
               "id": "G702",
               "name": "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
@@ -453,7 +534,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               }
             },
             {

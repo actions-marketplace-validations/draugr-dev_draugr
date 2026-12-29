@@ -4,14 +4,18 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/draugr-dev/draugr/internal/depsdev"
+	"github.com/draugr-dev/draugr/internal/versionorder"
 	"github.com/draugr-dev/draugr/pkg/dephealth"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
@@ -86,11 +90,61 @@ func TestDepsDevStillAnswersWhatWeParse(t *testing.T) {
 	}
 	// Strictly newer or nothing. jquery's recommendation is a major version ahead, so this also
 	// proves the comparison is not rejecting everything.
-	if pkg.Recommended == "" {
-		t.Error("no upgrade offered for a package the service recommends moving off")
-	} else if newer, ok := dephealth.Newer("1.8.3", pkg.Recommended); !ok || !newer {
-		t.Errorf("recommended %q is not newer than 1.8.3", pkg.Recommended)
+	if pkg.Recommended != "" {
+		if order, ok := versionorder.Compare("npm", "1.8.3", pkg.Recommended); !ok || order >= 0 {
+			t.Errorf("recommended %q is not newer than 1.8.3", pkg.Recommended)
+		}
+		return
 	}
+	// No upgrade offered is right only when the service offers none. It withholds a recommendation
+	// while the newest release is in its cooldown, so an empty list is an answer, and a missing key
+	// is the response shape moving, which is what this test is here to catch.
+	offered, present := serviceRecommendations(ctx, t, "NPM", "jquery", "1.8.3")
+	switch {
+	case !present:
+		t.Error("recommendedVersions is missing from the response; the field has moved or been renamed")
+	case offered > 0:
+		t.Errorf("the service recommends %d version(s), and none was read", offered)
+	default:
+		t.Logf("the service offers no upgrade for jquery 1.8.3 today, so none is offered")
+	}
+}
+
+// serviceRecommendations asks deps.dev directly how many versions it recommends for one package
+// version, and whether the response holds the field at all, so the test can tell an empty answer
+// from a field that has moved.
+func serviceRecommendations(ctx context.Context, t *testing.T, system, name, version string) (int, bool) {
+	t.Helper()
+	body := fmt.Sprintf(`{"requests":[{"versionKey":{"system":%q,"name":%q,"version":%q}}]}`, system, name, version)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.deps.dev/v3alpha/findingsbatch",
+		strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("building the request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	skipIfOffline(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	var got struct {
+		Responses []struct {
+			Findings map[string]json.RawMessage `json:"findings"`
+		} `json:"responses"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding deps.dev's answer (HTTP %d): %v", resp.StatusCode, err)
+	}
+	if len(got.Responses) != 1 {
+		t.Fatalf("deps.dev answered %d responses to one request", len(got.Responses))
+	}
+	raw, present := got.Responses[0].Findings["recommendedVersions"]
+	if !present {
+		return 0, false
+	}
+	var recs []json.RawMessage
+	if err := json.Unmarshal(raw, &recs); err != nil {
+		t.Fatalf("recommendedVersions is not a list: %v", err)
+	}
+	return len(recs), true
 }
 
 // The case that would have shipped bad advice, checked against the live service rather than a
@@ -107,7 +161,7 @@ func TestABackwardsRecommendationNeverReachesAReader(t *testing.T) {
 		t.Fatalf("no answer for %s", backwardsPurl)
 	}
 	if pkg.Recommended != "" {
-		if newer, _ := dephealth.Newer("v1.5.4", pkg.Recommended); !newer {
+		if order, _ := versionorder.Compare("Go", "v1.5.4", pkg.Recommended); order >= 0 {
 			t.Errorf("offered %q as an upgrade from v1.5.4, which is backwards", pkg.Recommended)
 		}
 	}
@@ -120,7 +174,7 @@ func TestABackwardsRecommendationNeverReachesAReader(t *testing.T) {
 		}
 	}
 	if reason == "" {
-		t.Skip("no longer reported as deprecated upstream; nothing to check")
+		fixtureDrifted(t, backwardsPurl+" is no longer reported as deprecated upstream; nothing to check")
 	}
 	if !strings.Contains(reason, "google.golang.org/protobuf") {
 		t.Logf("the deprecation reason has changed upstream: %q", reason)
@@ -144,7 +198,7 @@ func TestALiveLookupRanksAFinding(t *testing.T) {
 		t.Fatalf("a deprecated package did not move a medium finding: %s", to)
 	}
 	if to != sarif.SeverityHigh {
-		t.Errorf("ranked %s, wanted one band above medium", to)
+		t.Errorf("ranked %s, wanted one level above medium", to)
 	}
 	if why.Signal != dephealth.SignalDeprecated {
 		t.Errorf("recorded signal %q", why.Signal)
@@ -156,5 +210,24 @@ func TestALiveLookupRanksAFinding(t *testing.T) {
 	// wrong and a lookup that never happened look identical in the evidence.
 	if c := src.Consulted(); len(c) != 1 || c[0].Entries == 0 {
 		t.Errorf("the evidence does not say what was consulted: %+v", c)
+	}
+}
+
+// A package on the OSSF list that no advisory names is still flagged when asked about, whatever
+// version a lockfile pins: the flag is on the package, so a version the registry no longer serves
+// is answered all the same. This is the answer a scan reports a malicious package on when no
+// scanner found anything in it.
+func TestALiveLookupFlagsAMaliciousPackageWithNoAdvisory(t *testing.T) {
+	const purl = "pkg:npm/discord.dll@1.0.0"
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	got, err := depsdev.New().Lookup(ctx, []string{purl})
+	skipIfOffline(t, err)
+
+	src := dephealth.New(got, time.Now().UTC().Format(time.DateOnly))
+	to, why := src.Explain(sarif.SeverityHigh, purl)
+	if why == nil || why.Signal != dephealth.SignalMalicious || to != sarif.SeverityCritical {
+		t.Fatalf("%s is no longer flagged as malicious (%s, %+v); pick another listed package with no advisory", purl, to, why)
 	}
 }

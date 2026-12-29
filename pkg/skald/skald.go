@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,11 +52,54 @@ type jsonReport struct {
 	// incomplete, but a scanner that quietly did not run is indistinguishable, in the rest of this
 	// document, from one that ran and found nothing.
 	NotMeasured []notMeasuredReport `json:"notMeasured,omitempty"`
+	// Targets is what became of each distinct target the run planned, in doctor's identities:
+	// reached, failed or skipped, why, and the components that declared it. What lets a reader say
+	// "two repositories declared, one reached" without parsing a scanner's error.
+	Targets []engine.TargetOutcome `json:"targets,omitempty"`
 	// DependencyFiles is what the dependency scans read, per component and control, and the
 	// dependency files in the tree none of them read, with the reason. A manifest no scanner could
 	// read contributes no findings, which is the same thing a clean one contributes.
 	DependencyFiles []dependencyFilesReport `json:"dependencyFiles,omitempty"`
-	Priorities      *priorityCounts         `json:"priorities,omitempty"`
+	// UnreadChecks are the checks a scan could not evaluate, per component, control and service,
+	// with every check and the reason. A check whose read was denied can pass, fail or say nothing,
+	// so its absence from the findings is not a result.
+	UnreadChecks []unreadChecksReport `json:"unreadChecks,omitempty"`
+	// UnsettledChecks are the checks a scanner left for a person, one entry each. They are not
+	// findings and are not counted in priorities or the gate; an entry config.exclude names carries
+	// the reason given, which is how a review is recorded.
+	UnsettledChecks []unsettledCheckReport `json:"unsettledChecks,omitempty"`
+	// NotChecked is what the run was meant to examine and did not: a declared surface whose every
+	// control is off, or, on a run with no descriptor, files that call for a scanner this machine
+	// cannot run. Listed whether or not the gate fails on it.
+	NotChecked []NotChecked `json:"notChecked,omitempty"`
+	// Found is what the run read from its repositories to decide which controls to turn on, on a
+	// run with no descriptor or one that sets config.detect: a row per kind of file, the files, and
+	// what the run did with them. What answers "why did iac run" from the report alone, since the
+	// descriptor that ran says `detect: true` and not which file turned iac on. Absent for a run
+	// whose descriptor names its controls itself.
+	Found []Found `json:"found,omitempty"`
+	// UnboundImports are the imported SARIF files that name no commit, per component. Their findings
+	// are in the report, and nothing in them shows they describe the code this run scanned.
+	UnboundImports []UnboundImport `json:"unboundImports,omitempty"`
+	// ScopedImports are the imported SARIF files a repository's paths: and ignore: narrowed, per
+	// component: how many findings they left out of it, and how many they could not be applied to,
+	// and the files whose repeated findings were counted once. A finding left out or folded is in no
+	// other count of this document, so without this its absence reads the same as a file that never
+	// reported it.
+	ScopedImports []ScopedImport `json:"scopedImports,omitempty"`
+	// UnlistedSetAsides are the scanners' configuration files that kept findings from a scanner
+	// without listing what they kept, per repository: a `.semgrepignore`, or a `.gitleaks.toml`
+	// with an allowlist. What they kept is in no other part of this document, so without this a
+	// finding they hid reads the same as one never made.
+	UnlistedSetAsides []engine.UnlistedSetAside `json:"unlistedSetAsides,omitempty"`
+	// Effects is which scanner effects the run accepted after --allow-effects, beside what the
+	// descriptor declared, and which effects its scanners had. Always present.
+	Effects effectsReport `json:"effects"`
+	// SBOMs are the documents config.sbom asked for: each one the run wrote, with its file and
+	// digest, and each it could not produce, with the reason. Absent when the run wrote none and
+	// recorded no failure.
+	SBOMs      *sbomsReport    `json:"sboms,omitempty"`
+	Priorities *priorityCounts `json:"priorities,omitempty"`
 	// Suppressed are the findings a config.exclude rule set aside, in the bands they were ranked
 	// into. Counted apart from Priorities rather than folded in: an excused finding is not work,
 	// and a count that mixes them says neither how much there is to do nor how much was signed off.
@@ -63,6 +108,17 @@ type jsonReport struct {
 	// Exploitability names the datasets that enriched this run's severities, so a report can
 	// be checked against the data it was computed from. Absent when no enrichment ran.
 	Exploitability []FeedProvenance `json:"exploitability,omitempty"`
+	// Consulted is each dataset the run ranked with as results.sarif records it: what it is, as of
+	// when, how many records it held, and for a lookup made during the run that did not answer in
+	// full, why and how many packages it was asked about. The datasets read from a file are also in
+	// Exploitability, with where they came from; a lookup such as dependency health is only here.
+	// Without it a run whose lookup failed reads like one that never asked. Absent when none was.
+	Consulted []sarif.Consulted `json:"consulted,omitempty"`
+	// ScannerData is the state of each data source the run's scanners read: the tool, the data,
+	// its version, when its publisher built it and when this machine downloaded it, as the tools
+	// report them. Beside Exploitability because both answer how current the data behind a finding
+	// was. Absent when no scanner reports its data.
+	ScannerData []ScannerData `json:"scannerData,omitempty"`
 	// Reachability summarizes what reachability analysis concluded, so a consumer can see the
 	// analysis ran and how much of it landed. Absent when none ran.
 	Reachability *reachabilityInfo `json:"reachability,omitempty"`
@@ -75,9 +131,26 @@ type jsonReport struct {
 	// cover sca and not images" has no answer from the artifact, and an exclusion that suppressed a
 	// finding came from a file nobody can name.
 	Descriptor *DescriptorRef `json:"descriptor,omitempty"`
+	// ComponentLabels is each declared component's labels, by component name, as the descriptor
+	// writes them after its fragments merge. Every declared component has an entry, `{}` where it
+	// declares none, so a component with no findings, or outside a narrowed run's scope, still says
+	// whose it is. Absent from a document written before this existed, which is how a reader tells
+	// "no labels" from "not recorded".
+	ComponentLabels map[string]map[string]string `json:"componentLabels,omitempty"`
 	// CI is the job this scan ran in. Absent outside CI, and absent rather than guessed on a
 	// platform Draugr does not recognize.
-	CI       *ci.Context     `json:"ci,omitempty"`
+	CI *ci.Context `json:"ci,omitempty"`
+	// Policy is what the run's pre-flight learned of the organization's policy: the server, the
+	// version judged against, and each verdict. Absent where the descriptor publishes to no
+	// draugr-api server.
+	Policy *PolicyCheck `json:"policy,omitempty"`
+	// FailedCaveats are the caveats of a kind gate.failOnCaveats lists: what the run did not cover
+	// that the gate counts as an error. Every caveat, failing or not, is also in the field of its
+	// kind: notChecked, notMeasured, dependencyFiles, unreadChecks or unboundImports.
+	FailedCaveats []FailedCaveat `json:"failedCaveats,omitempty"`
+	// Actions are the fix list: each thing to do, the findings it clears and where, most urgent
+	// first. The grouping the console's `--view actions` prints, from the same function.
+	Actions  []Action        `json:"actions,omitempty"`
 	Findings []findingReport `json:"findings,omitempty"`
 	Stats    statsInfo       `json:"stats"`
 }
@@ -95,37 +168,77 @@ func sortedControls(errs map[string][]string) []string {
 // scopeInfo mirrors engine.Scope in the report document.
 // scannerUsed is one scanner that ran, and what it was.
 //
-// Only scanners that ran: one listed with a version having never executed claims coverage that did
-// not happen, and a control that was skipped is already reported under notMeasured.
+// Only scanners that ran, whether they succeeded or failed: one listed with a version having never
+// executed claims coverage that did not happen, and a control that was skipped is already reported
+// under notMeasured.
 type scannerUsed struct {
 	Name string `json:"name"`
 	// Version is what the scanner reported through plugin.CacheVersioner, in the producer's own
 	// spelling: "trivy@0.69.3;db@2026-09-12T13:01:09Z". Absent where nothing could be read. That
 	// interface documents what goes in it and why an unreadable one stays empty.
 	Version string `json:"version,omitempty"`
+	// Failed is each job of this scanner that returned an error, and where. Absent when every job
+	// succeeded. A scanner left out on failing would read the same as one nobody configured, and its
+	// error under the control would name a tool the list says did not run.
+	Failed []scannerFailure `json:"failed,omitempty"`
+}
+
+// scannerFailure is one job a scanner failed, named as targets[] names its target.
+type scannerFailure struct {
+	Control   string `json:"control"`
+	Component string `json:"component,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Target    string `json:"target,omitempty"`
+	// Detail is the error in the scanner's words, as the control's scanErrors carries it.
+	Detail string `json:"detail"`
 }
 
 // scannersOf lists the scanners this run used, sorted, one entry per tool however many jobs it ran.
 //
-// Read back from the provenance each scan recorded rather than from the registry, so the list is
-// what executed rather than what was available. A scanner whose control was planned and then
-// skipped is not here, and neither is one the descriptor never reached.
+// Read back from what the engine recorded as having run, the scanners each control reported from
+// and the jobs that failed, rather than from the registry, so the list is what executed rather than
+// what was available. A scanner whose control was planned and then skipped is not here, and neither
+// is one the descriptor never reached. The version comes from the provenance a scan recorded, and a
+// scanner that reported none is still listed, without one: provenance alone would leave it out, and
+// a scanner that ran and found nothing would read as one nobody configured.
 func scannersOf(run engine.Result) []scannerUsed {
-	versions := map[string]string{}
+	used := map[string]*scannerUsed{}
+	entry := func(name string) *scannerUsed {
+		if _, ok := used[name]; !ok {
+			used[name] = &scannerUsed{Name: name}
+		}
+		return used[name]
+	}
+	for _, scanners := range run.Reported {
+		for _, s := range scanners {
+			entry(s)
+		}
+	}
 	for _, name := range sortedControlNames(run) {
 		for _, p := range run.Controls[name].Report.Provenance {
 			// draugr/scope and its siblings account for the run rather than for a tool.
 			if strings.HasPrefix(p.Tool, "draugr/") {
 				continue
 			}
-			if v, seen := versions[p.Tool]; !seen || v == "" {
-				versions[p.Tool] = p.Version
+			if e := entry(p.Tool); e.Version == "" {
+				e.Version = p.Version
 			}
 		}
 	}
-	out := make([]scannerUsed, 0, len(versions))
-	for name, v := range versions {
-		out = append(out, scannerUsed{Name: name, Version: v})
+	// After the provenance, so a version a successful scan recorded is the one kept. Already in
+	// order: the engine sorts its failures by scanner and then by where they happened.
+	for _, f := range run.FailedScans {
+		e := entry(f.Scanner)
+		if e.Version == "" {
+			e.Version = f.Version
+		}
+		e.Failed = append(e.Failed, scannerFailure{
+			Control: f.Control, Component: f.Component, Kind: f.Kind, Target: f.Target, Detail: f.Detail,
+		})
+	}
+	out := make([]scannerUsed, 0, len(used))
+	for _, e := range used {
+		out = append(out, *e)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -153,6 +266,10 @@ type priorityCounts struct {
 	P2 int `json:"p2"`
 	P3 int `json:"p3"`
 	P4 int `json:"p4"`
+	// Distinct is how many distinct findings the bands count, present only where it is fewer: a
+	// finding several components report is counted once in each, at each component's band
+	// (engine.DistinctFindings).
+	Distinct int `json:"distinct,omitempty"`
 }
 
 // findingReport is one ranked finding, emitted when a minimum priority filter is set.
@@ -165,20 +282,100 @@ type findingReport struct {
 	RuleID   string  `json:"ruleId,omitempty"`
 	Message  string  `json:"message,omitempty"`
 	Location string  `json:"location,omitempty"`
+	// NoLocation says the scanner gave the finding no location, which is why Location is absent.
+	NoLocation bool `json:"noLocation,omitempty"`
+	// Fingerprint is the finding's identity, the `fingerprint` property of its result in
+	// results.sarif and the value an action lists for the findings it clears.
+	Fingerprint string `json:"fingerprint,omitempty"`
 	// Escalation says why this finding's severity was raised, when exploitability data raised
 	// it. A consumer acting on the priority can then say what the priority rests on.
 	Escalation *sarif.Escalation `json:"escalation,omitempty"`
+	// Exploited names the catalog of observed exploitation that lists this finding, whether or not
+	// the listing raised its severity. The action that clears it ranks first in its band on it.
+	Exploited *sarif.Match `json:"exploited,omitempty"`
+	// CVELookup is the CVE an advisory database lists for a finding that named none, and the record
+	// that lists it, so a consumer can tell a CVE the scanner stated from one Draugr looked up.
+	CVELookup *sarif.CVELookup `json:"cveLookup,omitempty"`
 	// Reachability says whether this project's code can reach the vulnerable code, and carries
 	// the call path when it can. Same reason as Escalation, in the other direction: a consumer
 	// acting on a band that reachability lowered can say what lowered it.
 	Reachability *sarif.Reachability `json:"reachability,omitempty"`
+	// Shipped is what the Go binaries built from the finding's go.mod install of its package, where
+	// the component's images hold one, so a consumer can say what lowered a band it moved and which
+	// image a finding it left alone ships in.
+	Shipped *sarif.Shipped `json:"shipped,omitempty"`
+	// Rating is the scanner's own rating where it decided the severity, the fields as the scanner
+	// wrote them beside the severity they gave. `level` stays the scanner's word, and without this
+	// a consumer holding a P1 on a `warning` has nothing to account for it. A `secrets` finding's
+	// level is `error`, and its rating holds the level the scanner wrote.
+	Rating *sarif.Rating `json:"rating,omitempty"`
+	// DistroRating is the distribution's own rating of the flaw in the package it built, where it is
+	// lower than the severity of the score, with the distribution's page for the CVE. Never ranked on.
+	DistroRating *sarif.DistroRating `json:"distroRating,omitempty"`
+	// SeverityFloor is the minimum severity the control holds its findings at, where it raised this
+	// one's rating. With escalation and reachability it is the rest of what a consumer needs to
+	// recompute the severity the band, and a severity gate, read.
+	SeverityFloor sarif.Severity `json:"severityFloor,omitempty"`
+	// PriorityCap is why the band was held below what severity and context gave, such as an action
+	// actions.lock pins to a commit. Absent where nothing held it down.
+	PriorityCap string `json:"priorityCap,omitempty"`
 	// Historical says the finding comes from a commit rather than the current tree, so its
 	// location is the path the file had in that commit. A consumer without the mark reads a
 	// location the checkout lacks as a finding already fixed, when a credential in history is still
 	// readable by anyone who can clone.
 	Historical bool `json:"historical,omitempty"`
-	// Suppressed says a config.exclude rule set this finding aside, with the reason somebody gave
-	// and who accepted it.
+	// Dev says the finding's package is a development dependency, as a scanner that tells the two
+	// apart reported it. Absent on a runtime dependency and wherever no scanner said, so absence is
+	// not a claim the package ships.
+	Dev bool `json:"dev,omitempty"`
+	// Provided says the finding's package is supplied by the runtime the application is deployed
+	// into, as its pom.xml declares it in provided or system scope. Absent on a dependency the
+	// application ships and wherever no manifest said.
+	Provided bool `json:"provided,omitempty"`
+	// CPEMatch says the scanner matched the finding's package to the advisory only through a CPE
+	// built from its name and version. Absent wherever any match used the package's own ecosystem.
+	CPEMatch bool `json:"cpeMatch,omitempty"`
+	// Own says the finding's package is the project itself, as the dependency file it was found in
+	// records it, rather than a dependency. Absent on every package fetched from somewhere else.
+	Own bool `json:"own,omitempty"`
+	// FixedRelease is the release that clears the finding, absent wherever Draugr chose none
+	// (sarif.Package.FixedRelease).
+	FixedRelease string `json:"fixedRelease,omitempty"`
+	// NonShipping is the kind of directory the finding's file sits under where it holds
+	// documentation, examples or tests, or test for a Go test file: docs, example or test. Absent for
+	// a finding in shipped code and for a control that does not mark one, such as licenses.
+	NonShipping string `json:"nonShipping,omitempty"`
+	// Aside is why a counted finding is listed after the rest: generated, tooling, pinned,
+	// kernel-headers or write-access. Absent for every other finding.
+	Aside string `json:"aside,omitempty"`
+	// WriteAccess is what Draugr read in the workflow of a GitHub Actions shell-injection finding:
+	// the values its step inserts, where only people with write access set each and the finding is
+	// held at P4, or why it keeps its band. Absent on every other finding.
+	WriteAccess *sarif.WriteAccess `json:"writeAccess,omitempty"`
+	// Scanner is the Draugr scanner that reported the finding, such as trivy-config, as `draugr
+	// controls` lists it; tool is the name the tool gives itself. Absent on a finding read from an
+	// older results.sarif.
+	Scanner string `json:"scanner,omitempty"`
+	// Platforms are the platforms, as GOOS/GOARCH, whose build alone holds the code the finding lies
+	// in, where a Go analyzer read it in a run for a platform beside the machine's own. Absent for
+	// code the machine's own build holds.
+	Platforms []string `json:"platforms,omitempty"`
+	// Undecided says the finding is a benchmark check the scanner referred to a person rather than
+	// decided, so nothing was seen to fail. Absent on every finding a scanner reached a verdict on.
+	Undecided bool `json:"undecided,omitempty"`
+	// PrivilegeDrop is the line of the image's entrypoint script that starts the application as
+	// another user, on a Dockerfile finding that says the image runs as root. Evidence that orders the
+	// finding after the rest of its band and leaves the band as it is. Absent on every other finding.
+	PrivilegeDrop *sarif.PrivilegeDrop `json:"privilegeDrop,omitempty"`
+	// CWE are the CWE ids of the flaw, where the file the finding was read from states them: a
+	// declared converter's, or one of the tool imports that read a CWE. Absent on every other finding.
+	CWE []string `json:"cwe,omitempty"`
+	// Converter is the declared converter that wrote the finding: its name, contract version, the
+	// SHA-256 of the file read, which of Draugr's properties it set, and any raise it asked for.
+	// Absent on a finding no converter wrote, so a consumer can tell the properties a converter
+	// vouches for from a scanner's own.
+	Converter *sarif.Converter `json:"converter,omitempty"`
+	// Suppressed says a config.exclude rule set this finding aside, with the reason somebody gave.
 	//
 	// Kept in the list rather than filtered out of it, which is what "suppress, don't delete"
 	// means where a machine reads it: an excused finding stays visible with its justification. It
@@ -187,10 +384,25 @@ type findingReport struct {
 	Suppressed *suppressionNote `json:"suppressed,omitempty"`
 }
 
-// suppressionNote is why a finding is not being counted as work, and who said so.
+// suppressionNote is why a finding is not being counted as work.
 type suppressionNote struct {
 	Justification string `json:"justification,omitempty"`
-	AcceptedBy    string `json:"acceptedBy,omitempty"`
+	// Origin says whose decision this was: empty or "saga" for this project's own rule, "vex" for a
+	// supplier's claim it accepted, "tool" for a directive written beside the line, "scanner" for
+	// an entry in the scanner's own ignore file, and "setting" for a control's setting such as
+	// config.controls.sca.devDependencies, which Source then names (sarif.OriginSaga and the rest).
+	Origin string `json:"origin,omitempty"`
+	// Author, Asserted, Source, StatementID and Digest say where an imported claim came from: who
+	// asserted it and when, the document, the statement within it, and the sha256 of the document as
+	// read. Source also names the descriptor file a rule was written in, where there are several.
+	Author      string `json:"author,omitempty"`
+	Asserted    string `json:"asserted,omitempty"`
+	Source      string `json:"source,omitempty"`
+	StatementID string `json:"statementId,omitempty"`
+	Digest      string `json:"digest,omitempty"`
+	// Line is the line in Source a descriptor rule starts at. Source and Line match the rule's
+	// entry in descriptor.exclusions, which carries git's record of that line.
+	Line int `json:"line,omitempty"`
 }
 
 // Provenance is what produced a run, as opposed to what it found.
@@ -207,6 +419,173 @@ type Provenance struct {
 	// Build is the Draugr that produced the run, and the commit it was built from. Known only to
 	// the command that ran, and gone when the process exits.
 	Build *Build
+	// Actions are the run's findings grouped into things to do. Grouped by the caller, because the
+	// grouping is report's and report renders through this package.
+	Actions []Action
+	// Policy is the pre-flight's check against the organization's policy, nil where none was asked
+	// for.
+	Policy *PolicyCheck
+	// FailedCaveats are the run's caveats of a kind the gate fails on. Decided by the caller,
+	// because a caveat is read off the report's own data.
+	FailedCaveats []FailedCaveat
+	// NotChecked and UnboundImports are the run's caveats of those two kinds, every one of them.
+	NotChecked     []NotChecked
+	UnboundImports []UnboundImport
+	// Found is what the run read from its repositories to turn its controls on, nil where the
+	// descriptor named them itself.
+	Found []Found
+	// ComponentLabels is each declared component's labels by name, with an entry for every
+	// component the descriptor declares, labeled or not.
+	ComponentLabels map[string]map[string]string
+}
+
+// Found is one kind of file a run read from its repositories to decide which controls to turn on.
+type Found struct {
+	// Kind names what was found, an ecosystem or a kind of file: go, Dockerfile, Terraform. A
+	// repository config.detect could not read is a row of kind repository.
+	Kind string `json:"kind"`
+	// Paths are the files, every one of them, relative to their repository, or joined to its url
+	// where the run read more than one.
+	Paths []string `json:"paths,omitempty"`
+	// Did is what the run did with them, in the words the report prints: the controls and scanners
+	// they turned on, each one the run did not run written `<name> off`.
+	Did string `json:"did"`
+}
+
+// NotChecked is a not-checked caveat: a surface or files the run did not examine.
+type NotChecked struct {
+	// Component is the component it is about.
+	Component string `json:"component,omitempty"`
+	// What is the surface, such as hosts or images, or the files, joined into one list.
+	What string `json:"what"`
+	// Controls are the controls that would have examined a surface, every one of them off. Absent
+	// for files, which no control was set to examine.
+	Controls []string `json:"controls,omitempty"`
+	// Paths are the files What names, every one by its own path. Absent for a surface.
+	Paths []string `json:"paths,omitempty"`
+	// Reason is why, in the words the report prints.
+	Reason string `json:"reason"`
+}
+
+// UnboundImport is an unbound-imports caveat: an imported SARIF file that names no commit.
+type UnboundImport struct {
+	// Component is the component that imported it.
+	Component string `json:"component,omitempty"`
+	// File is the imported file, as the descriptor names it, or for a service's alerts the service,
+	// `Dependabot`.
+	File string `json:"file"`
+	// Controls are the controls that read it.
+	Controls []string `json:"controls,omitempty"`
+	// Reason is why, in the words the report prints.
+	Reason string `json:"reason"`
+}
+
+// ScopedImport is one imported SARIF file in one component where the import did not count every
+// finding the file lists as one of its own: a repository's paths: or ignore: left a finding out or
+// could not be applied to one, or a finding repeated another exactly and was counted once.
+type ScopedImport struct {
+	// Component is the component that imported it.
+	Component string `json:"component,omitempty"`
+	// File is the imported file, as the descriptor names it.
+	File string `json:"file"`
+	// Controls are the controls that read it.
+	Controls []string `json:"controls,omitempty"`
+	// OutsidePaths counts the findings left out because their file is outside the paths: of the
+	// repository they were placed in.
+	OutsidePaths int `json:"outsidePaths,omitempty"`
+	// Ignored counts the findings left out because that repository's ignore: matches their file.
+	Ignored int `json:"ignored,omitempty"`
+	// NotScoped counts the findings kept whole because the file establishes no one repository of the
+	// component's, whose scope would apply. They are in the report and counted.
+	NotScoped int `json:"notScoped,omitempty"`
+	// Folded counts the findings that repeated another of the file's exactly and were counted once.
+	Folded int `json:"folded,omitempty"`
+}
+
+// scopedImportsOf reads, from the import scanner's provenance, the counts it recorded for each file
+// and component, once however many controls read the file: the same file read against the same
+// repositories is scoped the same way under each.
+func scopedImportsOf(run engine.Result) []ScopedImport {
+	var out []ScopedImport
+	type key struct{ component, file string }
+	at := map[key]int{}
+	for _, name := range sortedControlNames(run) {
+		for _, p := range run.Controls[name].Report.Provenance {
+			if p.Tool != sarif.ImportScanner || len(p.Detail) == 0 {
+				continue
+			}
+			var k key
+			for _, f := range p.Fields {
+				switch f.Key {
+				case "component":
+					k.component = f.Value
+				case "file", "source":
+					// A service's alerts are named by the source and repository in place of a file.
+					k.file = f.Value
+				}
+			}
+			var s ScopedImport
+			for _, d := range p.Detail {
+				n, err := strconv.Atoi(d.Value)
+				if err != nil {
+					continue
+				}
+				switch d.Key {
+				case sarif.ImportOutsidePaths:
+					s.OutsidePaths = n
+				case sarif.ImportIgnored:
+					s.Ignored = n
+				case sarif.ImportNotScoped:
+					s.NotScoped = n
+				case sarif.ImportFolded:
+					s.Folded = n
+				}
+			}
+			if s.OutsidePaths+s.Ignored+s.NotScoped+s.Folded == 0 {
+				continue
+			}
+			i, seen := at[k]
+			if !seen {
+				s.Component, s.File = k.component, k.file
+				i = len(out)
+				at[k] = i
+				out = append(out, s)
+			}
+			if !slices.Contains(out[i].Controls, name) {
+				out[i].Controls = append(out[i].Controls, name)
+			}
+		}
+	}
+	return out
+}
+
+// componentLabels is labels with an empty map in place of a component's nil one, so the document
+// writes `{}` for a component that declares no labels rather than `null`, which reads as unknown.
+func componentLabels(labels map[string]map[string]string) map[string]map[string]string {
+	if len(labels) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(labels))
+	for name, l := range labels {
+		if l == nil {
+			l = map[string]string{}
+		}
+		out[name] = l
+	}
+	return out
+}
+
+// FailedCaveat is a caveat whose kind the gate lists in failOnCaveats, so it failed the run as an
+// error does, or was accepted as one under --allow-scan-errors.
+type FailedCaveat struct {
+	// Component is the component it is about.
+	Component string `json:"component"`
+	// What is the surface, scanner, file or cloud service it names.
+	What string `json:"what"`
+	// Kind is its kind, as gate.failOnCaveats names it.
+	Kind saga.CaveatKind `json:"kind"`
+	// Detail is why, in the words the report prints.
+	Detail string `json:"detail"`
 }
 
 // Build identifies the Draugr that produced a report.
@@ -228,6 +607,60 @@ type Gate struct {
 	Policy norn.Policy
 	// Disabled is --no-gate: the verdict is reported and the command still exits 0.
 	Disabled bool
+	// FailOnCaveats are the kinds of caveat that fail the run as an error does.
+	FailOnCaveats []saga.CaveatKind
+	// FailOnNew is the threshold at which a finding new since the base scan fails the run, a band
+	// or a severity, as config.gate.failOnNew or --fail-on-new set it. Empty where neither did.
+	FailOnNew string
+	// New is the run's comparison with a base scan, nil where no comparison ran.
+	New *NewFindings
+	// WholeRun is the outcome of Policy over every finding, on a run the gate on new findings
+	// judged instead. Empty on any other run, whose verdict is that outcome.
+	WholeRun norn.Verdict
+}
+
+// NewFindings is a run's comparison with the base scan it was given.
+type NewFindings struct {
+	// Base is each repository the base scan read and the revision it read, as the base's SARIF
+	// records them.
+	Base []sarif.RepositoryRef
+	// Introduced are the findings this run reports and the base does not, without a second
+	// scanner's copy of one already counted.
+	Introduced []sarif.Result
+	// Tripped are the introduced findings that met FailOnNew, the ones the gate failed the run on.
+	// Empty where none did, and where FailOnNew is empty.
+	Tripped []sarif.Result
+	// Dropped are the controls the base's descriptor turned on that this run's does not. Each fails
+	// the gate on new findings by itself: what the change adds where the control ran was never
+	// looked for, so no count of new findings can say the change is clean.
+	Dropped []DroppedControl
+	// Files are the files outside the descriptor this run adds or reads with other content than the
+	// base did, that can set findings aside or change what a scanner finds. Each fails the gate on
+	// new findings by itself, as a dropped control does.
+	Files []HeldFile
+	// Trusted is set where --trust-descriptor-change let this run's descriptor decide: Dropped and
+	// Files then say what the base would have held and fail nothing.
+	Trusted bool
+}
+
+// HeldFile is a file this run adds, or reads with other content than its base did, that can set
+// findings aside or change what a scanner finds.
+type HeldFile struct {
+	// Repository is the URL of the repository whose checkout held a scanner's file, absent for a
+	// VEX document or a file a setting names.
+	Repository string `json:"repository,omitempty"`
+	// Path is the file's path as the run records it.
+	Path string `json:"path"`
+	// Change is "added" or "changed".
+	Change string `json:"change"`
+}
+
+// DroppedControl is a control the base scan ran that this run does not.
+type DroppedControl struct {
+	// Component is the base's component the control was on, absent for a project-wide control.
+	Component string `json:"component,omitempty"`
+	// Control is the control's name.
+	Control string `json:"control"`
 }
 
 // gateReport is the gate as the JSON document states it.
@@ -248,6 +681,94 @@ type gateReport struct {
 	// Disabled says the verdict did not decide the exit code, so anything reading that code was
 	// told the opposite of what this document says.
 	Disabled bool `json:"disabled,omitempty"`
+	// FailOnCaveats are the kinds of caveat that fail the run as an error does, as
+	// gate.failOnCaveats or --fail-on-caveats named them. Absent when it fails on none.
+	FailOnCaveats []saga.CaveatKind `json:"failOnCaveats,omitempty"`
+	// FailOnNew is the gate on new findings in force, from gate.failOnNew or --fail-on-new. Absent
+	// when neither set it.
+	FailOnNew string `json:"failOnNew,omitempty"`
+	// New is the comparison with a base scan, present only when one ran. FailOnNew present and New
+	// absent is a gate on new findings that was asked for and had no base to apply to.
+	New *newReport `json:"new,omitempty"`
+	// WholeRun is the outcome of the threshold above over every finding, pass or fail, on a run
+	// whose verdict new.verdict decided. Kept so the document answers how the whole run stands
+	// against its own gate, which the top-level verdict of such a run does not say. Absent on any
+	// other run, where the top-level verdict is that outcome.
+	WholeRun string `json:"wholeRun,omitempty"`
+}
+
+// newReport is the comparison with a base scan as the JSON document states it.
+type newReport struct {
+	Base baseReport `json:"base"`
+	// Introduced counts the new findings by band.
+	Introduced priorityCounts `json:"introduced"`
+	// Dropped are the controls the base ran and this run does not, absent where there are none.
+	Dropped []DroppedControl `json:"dropped,omitempty"`
+	// Files are the files outside the descriptor this run adds or changes that can set findings
+	// aside or change what a scanner finds, absent where there are none.
+	Files []HeldFile `json:"files,omitempty"`
+	// DescriptorChangeTrusted is true where --trust-descriptor-change let this run's descriptor
+	// decide, so a dropped control fails nothing and the ranking and exclusions are this run's.
+	DescriptorChangeTrusted bool `json:"descriptorChangeTrusted,omitempty"`
+	// Verdict is the gate on new findings' outcome, pass or fail. Absent where no threshold was
+	// set: the comparison is then reported and decides nothing, and a verdict nobody asked for
+	// would be one the document invented.
+	Verdict string `json:"verdict,omitempty"`
+}
+
+// baseReport identifies the scan a run was compared against, by what that scan's SARIF records.
+type baseReport struct {
+	// Commit is the revision the base read, where it read one repository. Absent where it read
+	// several, whose revisions differ, so that no one of them is reported as the base's.
+	Commit string `json:"commit,omitempty"`
+	// Repositories is each repository the base read and its revision, in the shape of the
+	// document's own repositories.
+	Repositories []sarif.RepositoryRef `json:"repositories,omitempty"`
+}
+
+// describeNew renders a comparison with a base scan, nil where none ran.
+func describeNew(n *NewFindings, failOnNew string) *newReport {
+	if n == nil {
+		return nil
+	}
+	out := &newReport{Base: baseReport{Repositories: n.Base, Commit: oneRevision(n.Base)}, Dropped: n.Dropped,
+		Files: n.Files, DescriptorChangeTrusted: n.Trusted}
+	for _, f := range n.Introduced {
+		switch prioritization.Priority(f.Priority) {
+		case prioritization.P1:
+			out.Introduced.P1++
+		case prioritization.P2:
+			out.Introduced.P2++
+		case prioritization.P3:
+			out.Introduced.P3++
+		case prioritization.P4:
+			out.Introduced.P4++
+		}
+	}
+	if failOnNew != "" {
+		out.Verdict = string(norn.Pass)
+		if len(n.Tripped) > 0 || (len(n.Dropped)+len(n.Files) > 0 && !n.Trusted) {
+			out.Verdict = string(norn.Fail)
+		}
+	}
+	return out
+}
+
+// oneRevision is the revision every repository was read at, or empty where they were read at
+// several, or one of them at a revision git could not report.
+//
+// Every entry has to agree. One repository spelled two ways, `…/api.git` and `…/api`, is two
+// entries at one revision and still one commit; two repositories are two commits, and naming
+// either as the base's would report one of them as the whole.
+func oneRevision(repos []sarif.RepositoryRef) string {
+	rev := ""
+	for _, r := range repos {
+		if r.Revision == "" || (rev != "" && r.Revision != rev) {
+			return ""
+		}
+		rev = r.Revision
+	}
+	return rev
 }
 
 // describeGate renders the gate, filling in the default threshold rather than emitting an empty
@@ -262,7 +783,11 @@ func describeGate(g *Gate) *gateReport {
 	// claiming a severity gate that was not in force beside the band that was. The console said
 	// `Gate: fails on P1.` and the document said `{"threshold":"high","failOnPriority":"P1"}`,
 	// which is the contradiction one field exists to prevent, reintroduced one layer down.
-	out := &gateReport{Disabled: g.Disabled}
+	out := &gateReport{
+		Disabled: g.Disabled, FailOnCaveats: g.FailOnCaveats,
+		FailOnNew: g.FailOnNew, New: describeNew(g.New, g.FailOnNew),
+		WholeRun: string(g.WholeRun),
+	}
 	if g.Policy.GatesOnSeverity() {
 		out.Threshold = string(g.Policy.FailOn)
 	} else {
@@ -312,26 +837,73 @@ type DescriptorRef struct {
 	// Sent because a digest is worth nothing to somebody who cannot reproduce it, and because the
 	// question a reader actually has is "what did this run apply", which no list of filenames
 	// answers. It holds less than the report beside it: the findings, their locations and every
-	// suppression's reason and accepter are already in that, and a descriptor never carries a
+	// suppression's reason are already in that, and a descriptor never carries a
 	// credential. The schema has no field for one, only for the name of a variable.
 	//
 	// A few kilobytes against a report that is already larger.
 	Effective string `json:"effective,omitempty"`
 	// Contributed names the fragments each control setting came from, keyed "control.option", for
-	// the settings a fragment is allowed to carry.
+	// the settings a fragment is allowed to carry, and the configuration file behind each control
+	// default that reached the descriptor, keyed by the setting's dotted path.
 	//
 	// Sources says which files were merged and Effective says what the merged descriptor holds.
 	// Neither answers which of those files expects an identity nobody reading the root descriptor
-	// declared, and that is the question a reviewer of an included policy is asking.
+	// declared, and that is the question a reviewer of an included policy is asking. Nor which
+	// value in Effective no committed file holds, because a configuration file outside the
+	// repository supplied it.
 	//
 	// Absent when every setting came from the descriptor itself, which is the ordinary case.
 	Contributed map[string][]string `json:"contributed,omitempty"`
+	// Exclusions are the merged descriptor's config.exclude entries, in its order: where each is
+	// written, and what git's history says about that line.
+	Exclusions []Exclusion `json:"exclusions,omitempty"`
+}
+
+// Exclusion is one config.exclude entry: every field it sets, the file and line it is written at,
+// and git's record of that line.
+//
+// The record of who set a finding aside is the repository's history of the line, which a reviewer
+// reads with git blame. The report carries it where the history is reliable and says why where it
+// is not, so a platform reading the report can show it without the checkout.
+//
+// The entry's own fields travel with it because a reason is only auditable against what it
+// matches: "fixtures hold fake credentials" is a claim about some paths and some rules, and a
+// reader holding the report and not the descriptor has no other way to see which.
+type Exclusion struct {
+	// Source is the descriptor or fragment, named as results.sarif's suppression `source` names it,
+	// and Line the line the entry starts at. Together they match a suppressed finding's `source`
+	// and `line`.
+	Source string `json:"source"`
+	Line   int    `json:"line,omitempty"`
+	// Rules and Paths are the entry's matchers as written, wildcards and trailing slashes kept.
+	Rules []string `json:"rules,omitempty"`
+	Paths []string `json:"paths,omitempty"`
+	// Reason is the entry's reason, so a reader can tell one entry from the next.
+	Reason string `json:"reason"`
+	// Expires is the entry's expiry date, YYYY-MM-DD, absent where it sets none.
+	Expires string `json:"expires,omitempty"`
+	// VEX is the claim the entry makes for `--report vex`, absent where it makes none.
+	VEX *ExclusionVEX `json:"vex,omitempty"`
+	// GitHistory is what `git blame` says about Line. Absent where nobody asked, as a caller
+	// building a report from a model does.
+	GitHistory *saga.LineHistory `json:"gitHistory,omitempty"`
+}
+
+// ExclusionVEX is an exclusion's `vex` block: the status it claims, and the justification from
+// VEX's vocabulary where it gives one.
+type ExclusionVEX struct {
+	Status        string `json:"status"`
+	Justification string `json:"justification,omitempty"`
 }
 
 // DescriptorSource is one file a descriptor was assembled from.
 type DescriptorSource struct {
-	// Path is the file as the descriptor that named it wrote it.
+	// Path is the file as the descriptor that named it wrote it. A configuration file is named as
+	// `draugr config show` names it: from the working directory, or from the home directory.
 	Path string `json:"path,omitempty"`
+	// Config marks a configuration file that supplied control defaults, by where it was found:
+	// machine, project, --config or DRAUGR_CONFIG. Contributed names the settings it supplied.
+	Config string `json:"config,omitempty"`
 	// URL, Revision and Resolved locate a fragment fetched from another repository. Revision is what
 	// was asked for and Resolved is the commit that turned out to be, a branch moves, so only the
 	// second makes the run reproducible.
@@ -359,7 +931,7 @@ func DescriptorFrom(res *saga.Resolved) *DescriptorRef {
 	}
 	for _, s := range res.Sources {
 		out.Sources = append(out.Sources, DescriptorSource{
-			Path: s.Path, URL: s.URL, Revision: s.Revision, Resolved: s.Resolved,
+			Path: s.Path, Config: s.Config, URL: s.URL, Revision: s.Revision, Resolved: s.Resolved,
 			Digest: s.Digest, Root: s.Root,
 		})
 	}
@@ -368,6 +940,32 @@ func DescriptorFrom(res *saga.Resolved) *DescriptorRef {
 		for setting, files := range res.Model.Config.ControlSources {
 			out.Contributed[setting] = append([]string(nil), files...)
 		}
+	}
+	if res.Model != nil {
+		out.Exclusions = ExclusionsFrom(res.Model.Config.Exclude)
+	}
+	return out
+}
+
+// ExclusionsFrom renders exclusion rules as the report's descriptor.exclusions, or nil for none.
+func ExclusionsFrom(rules []saga.ExcludeRule) []Exclusion {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]Exclusion, 0, len(rules))
+	for _, r := range rules {
+		e := Exclusion{
+			Source: r.Source, Line: r.Line, Reason: r.Reason, Expires: r.Expires,
+			Rules: slices.Clone(r.Rules), Paths: slices.Clone(r.Paths),
+		}
+		if r.VEX != nil {
+			e.VEX = &ExclusionVEX{Status: r.VEX.Status, Justification: r.VEX.Justification}
+		}
+		if r.History != nil {
+			h := *r.History
+			e.GitHistory = &h
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -389,8 +987,11 @@ type releaseInfo struct {
 }
 
 type controlReport struct {
-	Name            string `json:"name"`
-	Verdict         string `json:"verdict"`
+	Name    string `json:"name"`
+	Verdict string `json:"verdict"`
+	// Highest is the most severe ranked severity among the control's judged findings: the severity
+	// printed beside each band, after the control's minimum severity and every signal, and the value
+	// a severity gate compared against threshold.
 	Highest         string `json:"highest"`
 	HighestPriority string `json:"highestPriority,omitempty"`
 	Threshold       string `json:"threshold"`
@@ -406,6 +1007,28 @@ type controlReport struct {
 	// the counts describe what the scanners that did run found, which is not the same as what is
 	// there.
 	ScanErrors []string `json:"scanErrors,omitempty"`
+	// Reported names the scanners that returned a report for this control, the ones its counts come
+	// from. Present beside scanErrors only, and absent where no scanner reported, so a clean run's
+	// document is unchanged.
+	Reported []string `json:"reported,omitempty"`
+}
+
+// controlVerdict is a control's verdict as the document states it. A control with a scan error
+// fails whatever the scanners that did run found, because their counts describe part of what was
+// asked, and the console marks the same control ERROR from the same fact.
+func controlVerdict(run engine.Result, control string, judged norn.Verdict) string {
+	if run.Incomplete(control) {
+		return string(norn.Fail)
+	}
+	return string(judged)
+}
+
+// reportedBeside is the scanners that reported for control, on a control with a scan error only.
+func reportedBeside(run engine.Result, control string) []string {
+	if !run.Incomplete(control) {
+		return nil
+	}
+	return run.Reported[control]
 }
 
 // notMeasuredReport is a job that was planned and then not run.
@@ -421,14 +1044,63 @@ type dependencyFilesReport struct {
 	Control   string `json:"control"`
 	// Scanners are the scanners that accounted for what they read.
 	Scanners []string `json:"scanners"`
-	// Read counts the files at least one of them took packages from.
-	Read   int                `json:"read"`
+	// Read counts the files at least one of them took every package from. Always 0 for iac, whose
+	// scanner lists only the Terraform files calling a module it could not load.
+	Read int `json:"read"`
+	// Unread are the files they did not read in full, those read in part marked Partly. A file is
+	// counted once, under Read or under Unread.
 	Unread []unreadFileReport `json:"unread,omitempty"`
+	// Missed are the files a scanner read no packages from where another of these scanners read
+	// them, one entry per file and scanner. Read counts them and Unread does not list them.
+	Missed []missedFileReport `json:"missed,omitempty"`
+	// DraugrOutput are the files none of them read that an earlier Draugr run wrote, a report in a
+	// folder holding a report Draugr wrote, each with its reason. A record, not a caveat: the gate
+	// does not count them, and neither Read nor Unread does.
+	DraugrOutput []unreadFileReport `json:"draugrOutput,omitempty"`
+}
+
+type unreadChecksReport struct {
+	Component string   `json:"component,omitempty"`
+	Control   string   `json:"control"`
+	Service   string   `json:"service"`
+	Checks    []string `json:"checks"`
+	// PartlyRead are the checks that returned results from the reads they were allowed: their
+	// findings are in the report, and they are not decided.
+	PartlyRead []string `json:"partlyRead,omitempty"`
+	Reason     string   `json:"reason"`
+	// Kind is the reason's kind: "denied", a read the credential was refused, or "precondition", one
+	// the account cannot answer. Absent where the scanner does not say.
+	Kind string `json:"kind,omitempty"`
+}
+
+type unsettledCheckReport struct {
+	Component string `json:"component,omitempty"`
+	Control   string `json:"control"`
+	Scanner   string `json:"scanner"`
+	// RuleID is the rule the check reports under, as config.exclude takes it.
+	RuleID   string `json:"ruleId"`
+	Title    string `json:"title,omitempty"`
+	Location string `json:"location"`
+	// Kind is why it was not decided: "manual", a check the benchmark leaves to a person, or
+	// "no-resources", one with nothing of its kind to check.
+	Kind       string           `json:"kind"`
+	Suppressed *suppressionNote `json:"suppressed,omitempty"`
 }
 
 type unreadFileReport struct {
 	Repository string `json:"repository,omitempty"`
 	Path       string `json:"path"`
+	Reason     string `json:"reason"`
+	// Partly marks a file the scans took some packages from and not all; Reason says what was left.
+	Partly bool `json:"partly,omitempty"`
+}
+
+// missedFileReport is a dependency file one scanner of a control read no packages from while
+// another scanner of the control read it. A record, not a caveat: the gate does not count it.
+type missedFileReport struct {
+	Repository string `json:"repository,omitempty"`
+	Path       string `json:"path"`
+	Scanner    string `json:"scanner"`
 	Reason     string `json:"reason"`
 }
 
@@ -462,6 +1134,40 @@ type statsInfo struct {
 	DurationMs  int64            `json:"durationMs,omitempty"`
 	ByControlMs map[string]int64 `json:"byControlMs,omitempty"`
 	ToolWaitsMs map[string]int64 `json:"toolWaitsMs,omitempty"`
+	// OrderWaitsMs is time each scanner's jobs waited for other jobs before starting, in
+	// milliseconds, keyed by the scanner that waited: for other scanners' jobs on the same target to
+	// finish (ReadsAfter), or for another job to release a resource both use whole (Exclusive).
+	OrderWaitsMs map[string]int64 `json:"orderWaitsMs,omitempty"`
+	// DataRefresh is each scanner's data refresh before the jobs started, in milliseconds. Part of
+	// durationMs, and on a run that downloaded a database usually most of what it took beyond the
+	// run before.
+	DataRefresh []dataRefresh `json:"dataRefresh,omitempty"`
+	// PeakToolMemoryBytes is the largest resident memory any single tool process reached, not a
+	// sum. Omitted where the platform does not report it.
+	PeakToolMemoryBytes uint64 `json:"peakToolMemoryBytes,omitempty"`
+	// PeakDraugrMemoryBytes is the largest resident memory Draugr's own process reached, the tools
+	// left out. Omitted where the platform does not report it.
+	PeakDraugrMemoryBytes uint64 `json:"peakDraugrMemoryBytes,omitempty"`
+	// JobMemory is each job's largest tool process, for the jobs that ran a tool.
+	JobMemory []jobMemory `json:"jobMemory,omitempty"`
+}
+
+// jobMemory is the largest resident memory one tool process of a job reached.
+type jobMemory struct {
+	Scanner   string `json:"scanner"`
+	Control   string `json:"control"`
+	Component string `json:"component,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Target    string `json:"target,omitempty"`
+	PeakBytes uint64 `json:"peakBytes"`
+}
+
+// dataRefresh is one scanner's data refresh: the data, how long it took, and whether it failed.
+type dataRefresh struct {
+	Scanner string   `json:"scanner"`
+	Data    []string `json:"data,omitempty"`
+	Ms      int64    `json:"ms"`
+	Failed  bool     `json:"failed,omitempty"`
 }
 
 // cacheInfo describes the cache a run was given and what it took from it.
@@ -570,33 +1276,49 @@ func RenderJSONWithFeeds(w io.Writer, release saga.Release, run engine.Result, v
 // outside this repository and say what they leave out.
 func RenderJSONFor(w io.Writer, project string, release saga.Release, run engine.Result, verdict norn.Result, minPriority string, feeds []FeedProvenance, opts sarif.MarshalOptions, prov Provenance) error {
 	doc := jsonReport{
-		Draugr:     prov.Build,
-		Scanners:   scannersOf(run),
-		Descriptor: prov.Descriptor,
-		CI:         prov.CI,
-		Project:    project,
-		Release:    releaseInfo{Version: release.Version},
-		Verdict:    string(verdict.Verdict),
-		Scope:      scopeOf(run),
-		Gate:       describeGate(prov.Gate),
+		Draugr:          prov.Build,
+		Scanners:        scannersOf(run),
+		Descriptor:      prov.Descriptor,
+		ComponentLabels: componentLabels(prov.ComponentLabels),
+		CI:              prov.CI,
+		Project:         project,
+		Release:         releaseInfo{Version: release.Version},
+		Verdict:         string(verdict.Verdict),
+		Scope:           scopeOf(run),
+		Gate:            describeGate(prov.Gate),
+		Actions:         prov.Actions,
+		Policy:          prov.Policy,
+		FailedCaveats:   prov.FailedCaveats,
+		NotChecked:      prov.NotChecked,
+		Found:           prov.Found,
+		UnboundImports:  prov.UnboundImports,
+		ScopedImports:   scopedImportsOf(run),
+		ScannerData:     ScannerDataFrom(run.Stats.Data),
 		Stats: statsInfo{
-			Jobs:        run.Stats.Jobs,
-			Scans:       run.Stats.Scans,
-			CacheHits:   run.Stats.CacheHits,
-			Cache:       cacheInfoFrom(run.Stats),
-			Deduped:     run.Stats.Deduped,
-			Concurrency: run.Stats.Concurrency,
-			DurationMs:  millis(run.Stats.Duration),
-			ByControlMs: millisBy(run.Stats.ByControl),
-			ToolWaitsMs: millisBy(run.Stats.ToolWaits),
+			Jobs:         run.Stats.Jobs,
+			Scans:        run.Stats.Scans,
+			CacheHits:    run.Stats.CacheHits,
+			Cache:        cacheInfoFrom(run.Stats),
+			Deduped:      run.Stats.Deduped,
+			Concurrency:  run.Stats.Concurrency,
+			DurationMs:   millis(run.Stats.Duration),
+			ByControlMs:  millisBy(run.Stats.ByControl),
+			ToolWaitsMs:  millisBy(run.Stats.ToolWaits),
+			OrderWaitsMs: millisBy(run.Stats.OrderWaits),
+			DataRefresh:  dataRefreshFrom(run.Stats.DataRefresh),
+
+			PeakToolMemoryBytes:   run.Stats.PeakToolMemory,
+			PeakDraugrMemoryBytes: run.Stats.PeakOwnMemory,
+			JobMemory:             jobMemoryFrom(run.Stats.JobMemory),
 		},
 	}
+	doc.UnlistedSetAsides = run.Unlisted
 	seen := make(map[string]bool, len(verdict.Controls))
 	for _, oc := range verdict.Controls {
 		seen[oc.Control] = true
 		doc.Controls = append(doc.Controls, controlReport{
 			Name:            oc.Control,
-			Verdict:         string(oc.Verdict),
+			Verdict:         controlVerdict(run, oc.Control, oc.Verdict),
 			Highest:         string(oc.Highest),
 			HighestPriority: oc.HighestPriority,
 			Threshold:       string(oc.Threshold),
@@ -605,6 +1327,7 @@ func RenderJSONFor(w io.Writer, project string, release saga.Release, run engine
 			Notes:           oc.Counts.Note,
 			Total:           oc.Counts.Total(),
 			ScanErrors:      run.ScanErrors[oc.Control],
+			Reported:        reportedBeside(run, oc.Control),
 		})
 	}
 	// A control that produced nothing at all has no outcome to attach to, so listing only the
@@ -617,9 +1340,10 @@ func RenderJSONFor(w io.Writer, project string, release saga.Release, run engine
 		}
 		doc.Controls = append(doc.Controls, controlReport{
 			Name:       name,
-			Verdict:    string(norn.Fail),
+			Verdict:    controlVerdict(run, name, norn.Fail),
 			Highest:    string(sarif.LevelNone),
 			ScanErrors: run.ScanErrors[name],
+			Reported:   reportedBeside(run, name),
 		})
 	}
 	sort.Slice(doc.Controls, func(i, j int) bool { return doc.Controls[i].Name < doc.Controls[j].Name })
@@ -629,19 +1353,59 @@ func RenderJSONFor(w io.Writer, project string, release saga.Release, run engine
 			Control: sk.Control, Scanner: sk.Scanner, Component: sk.Component, Reason: sk.Reason,
 		})
 	}
+	doc.Targets = run.Targets
+	doc.Effects = effectsOf(run)
+	doc.SBOMs = sbomsOf(run)
 
 	for _, cov := range run.Inputs {
 		files := dependencyFilesReport{
 			Component: cov.Component, Control: cov.Control, Scanners: cov.Scanners, Read: cov.Read,
 		}
 		for _, u := range cov.Unread {
-			files.Unread = append(files.Unread, unreadFileReport{Repository: u.Repository, Path: u.Path, Reason: u.Reason})
+			if u.Partly {
+				files.Read-- // the engine counts a file read in part as read; here it is counted once
+			}
+			files.Unread = append(files.Unread, unreadFileReport{
+				Repository: u.Repository, Path: u.Path, Reason: u.Reason, Partly: u.Partly,
+			})
+		}
+		for _, m := range cov.Missed {
+			files.Missed = append(files.Missed, missedFileReport{
+				Repository: m.Repository, Path: m.Path, Scanner: m.Scanner, Reason: m.Reason,
+			})
+		}
+		for _, o := range cov.DraugrOutput {
+			files.DraugrOutput = append(files.DraugrOutput, unreadFileReport{Repository: o.Repository, Path: o.Path, Reason: o.Reason})
 		}
 		doc.DependencyFiles = append(doc.DependencyFiles, files)
 	}
 
+	for _, g := range run.UnreadChecks {
+		doc.UnreadChecks = append(doc.UnreadChecks, unreadChecksReport{
+			// An empty list rather than null where every check of the service was read in part.
+			Component: g.Component, Control: g.Control, Service: g.Group, Checks: append([]string{}, g.Checks...),
+			PartlyRead: g.PartlyRead, Reason: g.Reason, Kind: g.Kind,
+		})
+	}
+
+	names := make([]string, 0, len(run.Controls))
+	for name := range run.Controls {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, u := range run.Controls[name].Report.UnsettledChecks {
+			doc.UnsettledChecks = append(doc.UnsettledChecks, unsettledCheckReport{
+				Component: u.Component, Control: name, Scanner: u.Scanner, RuleID: u.RuleID,
+				Title: u.Title, Location: u.Location, Kind: u.Kind,
+				Suppressed: suppressionOf(sarif.Result{Suppression: u.Suppression}),
+			})
+		}
+	}
+
 	doc.Priorities, doc.Suppressed, doc.Findings = summarizePriorities(run, minPriority)
 	doc.Exploitability = feeds
+	doc.Consulted = run.Consulted
 	doc.Reachability = reachabilityOf(run)
 
 	reports := make([]sarif.Report, 0, len(run.Controls))
@@ -720,6 +1484,9 @@ func summarizePriorities(run engine.Result, minPriority string) (*priorityCounts
 		return nil, nil, nil
 	}
 	sortFindings(findings)
+	if n := engine.DistinctFindings(run.Controls); n < counts.P1+counts.P2+counts.P3+counts.P4 {
+		counts.Distinct = n
+	}
 	if excused.Total == 0 {
 		return &counts, nil, findings
 	}
@@ -732,19 +1499,50 @@ func toFinding(control string, res sarif.Result) findingReport {
 		loc = fmt.Sprintf("%s:%d", loc, res.Location.StartLine)
 	}
 	return findingReport{
-		Suppressed:   suppressionOf(res),
-		Priority:     res.Priority,
-		Level:        string(res.Level),
-		Score:        res.Score,
-		Control:      control,
-		Tool:         res.Tool,
-		RuleID:       res.RuleID,
-		Message:      res.Message,
-		Location:     loc,
-		Escalation:   res.Escalation,
-		Reachability: res.Reachability,
-		Historical:   res.Historical,
+		Suppressed:    suppressionOf(res),
+		Priority:      res.Priority,
+		Level:         string(res.Level),
+		Score:         res.Score,
+		Control:       control,
+		Tool:          res.Tool,
+		Scanner:       res.Scanner,
+		RuleID:        res.RuleID,
+		Message:       res.Message,
+		Location:      loc,
+		NoLocation:    loc == "",
+		Fingerprint:   res.Fingerprint(),
+		Escalation:    res.Escalation,
+		Exploited:     res.Exploited,
+		CVELookup:     res.CVELookup,
+		Reachability:  res.Reachability,
+		Shipped:       res.Shipped,
+		Rating:        res.Rating,
+		DistroRating:  res.DistroRating,
+		SeverityFloor: res.SeverityFloor,
+		PriorityCap:   res.PriorityCap,
+		Historical:    res.Historical,
+		Dev:           res.Package != nil && res.Package.Dev,
+		Provided:      res.Package != nil && res.Package.Provided,
+		CPEMatch:      res.Package != nil && res.Package.CPEMatch,
+		Own:           res.Package != nil && res.Package.Own,
+		FixedRelease:  fixedReleaseOf(res),
+		NonShipping:   res.NonShipping,
+		Aside:         res.Aside,
+		WriteAccess:   res.WriteAccess,
+		Platforms:     res.Platforms,
+		Undecided:     res.Undecided,
+		PrivilegeDrop: res.PrivilegeDrop,
+		CWE:           res.CWE,
+		Converter:     res.Converter,
 	}
+}
+
+// fixedReleaseOf is the release that clears a finding, or "" where its package names none.
+func fixedReleaseOf(res sarif.Result) string {
+	if res.Package == nil {
+		return ""
+	}
+	return res.Package.FixedRelease
 }
 
 // sortFindings orders most-urgent first: by priority, then numeric score, then SARIF level,
@@ -801,6 +1599,9 @@ func MergedSARIF(run engine.Result) sarif.Report {
 	if prov, ok := ScopeProvenance(run.Scope); ok {
 		merged.Provenance = append(merged.Provenance, prov)
 	}
+	// And what the descriptor declared, so a comparison that reads this file as its base can hold the
+	// change to the classification, controls and exclusions the base committed to.
+	merged.Provenance = append(merged.Provenance, DeclaredProvenance(run.Declared)...)
 	// And which exploitability data the run had loaded. A consumer explaining a band needs to
 	// tell "not on KEV" from "KEV was not consulted", and only the run knows which it was.
 	merged.Consulted = run.Consulted
@@ -858,6 +1659,45 @@ func MinPriorityProvenance(band string) (sarif.Provenance, bool) {
 		Tool:   MinPriorityProvenanceTool,
 		Fields: []sarif.Field{{Key: "band", Value: band}},
 	}, true
+}
+
+// GateProvenanceTool is the provenance entry a scan stamps on its SARIF to record its
+// descriptor's config.gate.failOnNew.
+const GateProvenanceTool = "draugr/gate"
+
+// GateProvenance renders the gate on new findings a descriptor set, its config.gate.failOnNew, as a
+// SARIF provenance entry, and reports whether there was one to render.
+//
+// A report compared later as somebody's base carries the gate of the commit it scanned. A pull
+// request is judged against what its base already enforces: its own descriptor is part of the change
+// under review, and a change that deletes or loosens the gate would otherwise be judged by the
+// weaker gate it introduces. Recorded from the descriptor rather than from --fail-on-new, because the
+// descriptor is what the base commit committed to.
+func GateProvenance(failOnNew string) (sarif.Provenance, bool) {
+	if failOnNew == "" {
+		return sarif.Provenance{}, false
+	}
+	return sarif.Provenance{
+		Tool:   GateProvenanceTool,
+		Fields: []sarif.Field{{Key: "failOnNew", Value: failOnNew}},
+	}, true
+}
+
+// GateOfReport is the config.gate.failOnNew a loaded report's scan was run under, and whether it
+// recorded one. The inverse of GateProvenance. A report written before scans recorded it, or by a
+// scan whose descriptor set none, reads as none.
+func GateOfReport(rep sarif.Report) (string, bool) {
+	for _, p := range rep.Provenance {
+		if p.Tool != GateProvenanceTool {
+			continue
+		}
+		for _, f := range p.Fields {
+			if f.Key == "failOnNew" && f.Value != "" {
+				return f.Value, true
+			}
+		}
+	}
+	return "", false
 }
 
 // MinPriorityOfReport reports the band a loaded report was narrowed to, and whether it was
@@ -993,8 +1833,68 @@ func suppressionOf(res sarif.Result) *suppressionNote {
 	if !res.Suppressed() || res.Suppression == nil {
 		return nil
 	}
+	s := res.Suppression
 	return &suppressionNote{
-		Justification: res.Suppression.Justification,
-		AcceptedBy:    res.Suppression.AcceptedBy,
+		Justification: s.Justification, Origin: s.Origin,
+		Author: s.Author, Asserted: s.Asserted, Source: s.Source, StatementID: s.StatementID, Digest: s.Digest,
+		Line: s.Line,
 	}
+}
+
+// dataRefreshFrom carries the engine's data refreshes into the document.
+func dataRefreshFrom(rs []engine.DataRefresh) []dataRefresh {
+	out := make([]dataRefresh, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, dataRefresh{Scanner: r.Scanner, Data: r.Data, Ms: r.Took.Milliseconds(), Failed: r.Failed})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// jobMemoryFrom is each job's tool memory as report.json writes it, nil where no job ran a tool.
+func jobMemoryFrom(ms []engine.JobMemory) []jobMemory {
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]jobMemory, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, jobMemory{Scanner: m.Scanner, Control: m.Control, Component: m.Component,
+			Kind: m.Kind, Target: m.Target, PeakBytes: m.PeakBytes})
+	}
+	return out
+}
+
+// ScannerData is one data source a run read, as report.json and `draugr doctor --json` write it. A
+// time a tool does not report is absent rather than written as some other time.
+type ScannerData struct {
+	Tool       string     `json:"tool"`
+	Data       string     `json:"data"`
+	Version    string     `json:"version,omitempty"`
+	Published  *time.Time `json:"published,omitempty"`
+	Downloaded *time.Time `json:"downloaded,omitempty"`
+	TooOld     string     `json:"tooOld,omitempty"`
+}
+
+// ScannerDataFrom is the written form of each data source, nil for none.
+func ScannerDataFrom(ds []engine.ScannerData) []ScannerData {
+	if len(ds) == 0 {
+		return nil
+	}
+	at := func(t time.Time) *time.Time {
+		if t.IsZero() {
+			return nil
+		}
+		t = t.UTC()
+		return &t
+	}
+	out := make([]ScannerData, 0, len(ds))
+	for _, d := range ds {
+		out = append(out, ScannerData{
+			Tool: d.Tool, Data: d.Name, Version: d.Version,
+			Published: at(d.Published), Downloaded: at(d.Downloaded), TooOld: d.TooOld,
+		})
+	}
+	return out
 }

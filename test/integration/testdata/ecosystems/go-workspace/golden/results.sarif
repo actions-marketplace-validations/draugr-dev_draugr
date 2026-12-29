@@ -15,6 +15,26 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "go-workspace",
+            "fields": {
+              "controls": "[\"sast\",\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./go-workspace\"]",
+              "repositoryScopes": "[{\"url\":\"./go-workspace\"}]",
+              "settings": "{\"sast\":{\"gosec\":\"26b3426b2593763c\",\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "database": "local copy, fetched <today>"
             },
@@ -89,8 +109,10 @@
                 }
               ]
             },
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -133,6 +155,7 @@
               ]
             },
             "repository": "./go-workspace",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"
@@ -164,8 +187,10 @@
             "correlation": {
               "countedUnder": "trivy"
             },
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -175,6 +200,11 @@
             "reachability": {
               "analyzer": "govulncheck",
               "asOf": "<today>",
+              "build": {
+                "platforms": [
+                  "linux/amd64"
+                ]
+              },
               "method": "call-graph",
               "rankedAs": "medium",
               "state": "unreachable",
@@ -189,6 +219,7 @@
               ]
             },
             "repository": "./go-workspace",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"

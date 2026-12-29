@@ -3,6 +3,8 @@ package report
 import (
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,8 +18,6 @@ type markdownReporter struct{}
 
 func (markdownReporter) Format() string { return "markdown" }
 
-const markdownTopN = 25
-
 func (markdownReporter) Render(w io.Writer, d Data) error {
 	s := summarize(d)
 
@@ -30,10 +30,29 @@ func (markdownReporter) Render(w io.Writer, d Data) error {
 		_, _ = fmt.Fprintf(w, "**Release:** %s\n\n", releaseLabel(d))
 	}
 
+	change := changeViewFor(d, s.prioritized)
+	if change != nil {
+		change.capActions(changeActions(d, s))
+	}
+	writeChangeSection(w, change)
 	if s.prioritized {
 		_, _ = fmt.Fprintln(w, "| Priority | P1 | P2 | P3 | P4 |")
 		_, _ = fmt.Fprintln(w, "|---|---|---|---|---|")
 		_, _ = fmt.Fprintf(w, "| Findings | %d | %d | %d | %d |\n\n", s.p1, s.p2, s.p3, s.p4)
+		// A caveat on every count above it, as the console has it.
+		if d.Unclassified {
+			_, _ = fmt.Fprintf(w, "**%s** %s\n\n", unclassifiedRead, unclassifiedClassify)
+		}
+		// Beside the counts they are part of, as the console has it.
+		if note := nonShippingNote(s.nonShipping, s.nonShippingTests); note != "" {
+			_, _ = fmt.Fprintf(w, "%s, counted above.\n\n", note)
+		}
+	}
+
+	// Under the counts it acts on, ahead of the tables that describe the whole run: a reader of a
+	// pull-request comment decides what to do from the top of it.
+	if len(s.findings) > 0 {
+		writeFixFirstActions(w, d, s)
 	}
 
 	// Beside the bands it qualifies, which is where the console and the page put it.
@@ -59,12 +78,16 @@ func (markdownReporter) Render(w io.Writer, d Data) error {
 		_, _ = fmt.Fprintln(w, "|---|---|---:|---:|---:|---:|")
 		for _, c := range d.Verdict.Controls {
 			v := "pass"
-			if c.Verdict == norn.Fail {
+			// A caveat that fails the run fails the control it names, as a finding past the gate does.
+			if c.Verdict == norn.Fail || caveatControls(d)[c.Control] {
 				v = "**FAIL**"
 			}
 			// It reported findings *and* something failed, so what it did report is partial.
 			if _, bad := s.scanErrors[c.Control]; bad {
 				v = "**ERROR**"
+			}
+			if note := unreadNote(d.Run.Inputs, c.Control); note != "" {
+				v += " · " + note
 			}
 			_, _ = fmt.Fprintf(w, "| %s | %s | %s |\n", c.Control, v, cells(c.Control))
 		}
@@ -75,91 +98,207 @@ func (markdownReporter) Render(w io.Writer, d Data) error {
 		}
 		_, _ = fmt.Fprintln(w)
 		writeScanErrors(w, s)
-		writeNotMeasuredRows(w, d)
 	}
-	writeUnreadRows(w, d)
 
+	writeFoundRows(w, d)
 	writeComponentTable(w, d)
+	writeCaveatRows(w, d)
 	writeEvidenceNotes(w, d)
 
 	if len(s.findings) == 0 {
 		if len(s.scanErrors) > 0 {
-			_, _ = fmt.Fprintln(w, "No findings from the controls that ran. See the errors reported above.")
+			_, _ = fmt.Fprintln(w, noFindingsWithErrors)
 		} else {
-			_, _ = fmt.Fprintln(w, "No findings. ✓")
+			line, _ := cleanRunLine(d)
+			_, _ = fmt.Fprintln(w, line)
 		}
 		_, _ = fmt.Fprintln(w)
-		writeRunEvidence(w, d, s)
-		return nil
 	}
-
-	if s.minPriority != "" {
-		heading := fmt.Sprintf("### Fix first (%s and above", strings.ToUpper(s.minPriority))
-		if s.hidden > 0 {
-			heading += "; " + english.Count(s.hidden, "lower-priority finding") + " hidden"
-		}
-		_, _ = fmt.Fprintf(w, "%s)\n\n", heading)
-	} else {
-		_, _ = fmt.Fprintf(w, "### Fix first\n\n")
-	}
-	shown := s.findings
-	if len(shown) > markdownTopN {
-		shown = shown[:markdownTopN]
-	}
-	// Component before Location: a path answers "where inside", and with more than one component the
-	// reader needs "which one" first. Two components can carry the same path. Dropped entirely when
-	// every row carries the same one, which is a column repeating itself.
-	withComponent := varies(shown, func(f finding) string { return f.component })
-	head := "| Priority | Severity | Rule | Scanner | Location | Upgrade | Finding |"
-	rule := "|---|---|---|---|---|---|---|"
-	if withComponent {
-		head = "| Priority | Severity | Rule | Scanner | Component | Location | Upgrade | Finding |"
-		rule = "|---|---|---|---|---|---|---|---|"
-	}
-	_, _ = fmt.Fprintln(w, head)
-	_, _ = fmt.Fprintln(w, rule)
-	for _, f := range shown {
-		component := ""
-		if withComponent {
-			component = " " + dash(f.component) + " |"
-		}
-		// The rating the band was computed from, so the row does not contradict the band beside it,
-		// and the mark that moved it, in the words the console uses.
-		sev := string(rankedSeverity(f))
-		if m := movedBy(f); m != nil {
-			sev += " " + m.glyph + " " + m.label
-		}
-		_, _ = fmt.Fprintf(w, "| %s | %s | %s | %s |%s %s | %s | %s |\n",
-			dash(f.priority), sev, ruleLink(f), f.tool, component, dash(f.location),
-			dash(upgradeLabel(f)), findingTitle(f))
-	}
-	if len(s.findings) > markdownTopN {
-		_, _ = fmt.Fprintf(w, "\n_…and %s more._\n", english.Count(len(s.findings)-markdownTopN, "finding"))
-	}
-	_, _ = fmt.Fprintln(w)
 	writeRunEvidence(w, d, s)
 	return nil
 }
 
-// writeNotMeasuredRows names any scanner that was planned and then not run.
+// markdownActionsN is how many actions Fix first lists before pointing at the HTML report.
+const markdownActionsN = 10
+
+// placesCut matches the end of a place list cut short, as action.where and foldedPlaces write it.
+var placesCut = regexp.MustCompile(`and (\d+) more$`)
+
+// markdownFixFirstHeading is the Fix first heading, naming the filter where the run has one.
+func markdownFixFirstHeading(s summary) string {
+	if s.minPriority == "" {
+		return "### Fix first\n\n"
+	}
+	heading := fmt.Sprintf("### Fix first (%s and above", strings.ToUpper(s.minPriority))
+	if s.hidden > 0 {
+		heading += "; " + english.Count(s.hidden, "lower-priority finding") + " hidden"
+	}
+	return heading + ")\n\n"
+}
+
+// writeFixFirstActions lists what to do, one bullet per action, built as the HTML report's What to
+// do is, so the two agree row for row.
 //
-// Carried into markdown as well as the console because this is the format that gets pasted into a
-// pull request, where a reader is deciding whether the check passing means anything. A scanner
-// that quietly did not run is indistinguishable there from one that ran and found nothing.
-func writeNotMeasuredRows(w io.Writer, d Data) {
-	if len(d.Run.Skipped) == 0 {
+// Actions rather than findings: a pull-request comment is narrow, a table with a row per finding
+// scrolls sideways there, and one package's advisories take a row each where one upgrade clears
+// them all.
+func writeFixFirstActions(w io.Writer, d Data, s summary) {
+	grouped, external := groupActions(s.findings, d.Run.Stats.UnpinnedCacheHits, s.copies...)
+	nameComponents := actionsNameComponents(grouped)
+	_, _ = fmt.Fprint(w, markdownFixFirstHeading(s))
+	folded := foldLines(grouped)
+	for i, a := range folded {
+		if i == markdownActionsN {
+			_, _ = fmt.Fprintf(w, "\n_…and %s, in the HTML report's What to do._\n",
+				english.Count(len(folded)-markdownActionsN, "more action"))
+			break
+		}
+		_, _ = fmt.Fprintln(w, markdownActionLine(a, nameComponents))
+	}
+	if len(external) > 0 {
+		if len(folded) > 0 {
+			_, _ = fmt.Fprintln(w)
+		}
+		_, _ = fmt.Fprintf(w, "_%s_\n", externalLine(external))
+	}
+	_, _ = fmt.Fprintln(w)
+}
+
+// markdownActionLine is one action as a bullet: its band, what to do, how many findings it clears,
+// and where.
+func markdownActionLine(a action, nameComponents bool) string {
+	ha := toHTMLAction(a)
+	// The band is the worst of the action's findings, and a total beside it reads as that many at
+	// that band, so a row whose findings sit in more than one band says how many are at its own.
+	clears := english.Count(ha.Clears, "finding")
+	if a.priority != "" {
+		atBand := 0
+		for _, f := range a.findings {
+			if f.priority == a.priority {
+				atBand++
+			}
+		}
+		if atBand < ha.Clears {
+			clears += fmt.Sprintf(", %d at %s", atBand, a.priority)
+		}
+	}
+	head := fmt.Sprintf("- **%s** %s", ha.Priority, ha.Title)
+	// A step past the component's fixes.upgrade says so after the instruction, as the console's row
+	// does, with the setting as code so it reads as the key to copy.
+	if s := a.step; s.past() {
+		head += fmt.Sprintf(" · %s, past `%s`", s.beyond, s.setting())
+	}
+	// Evidence that a flaw this clears is exploited, KEV above all, ranks the action inside its band,
+	// so the row carries the mark that ranked it, as the finding's own row does in the console.
+	if f := a.rank.exploited; f != nil {
+		if m := movedBy(*f); m != nil {
+			head += " · " + m.text()
+		}
+	}
+	line := head + " · " + clears
+	if nameComponents && ha.Component != "" {
+		line += " · " + ha.Component
+	}
+	// A place list cut short says where the rest are, which the HTML report lists in full.
+	if ha.Where != "" {
+		line += " · " + placesCut.ReplaceAllStringFunc(ha.Where, func(m string) string {
+			n, _ := strconv.Atoi(placesCut.FindStringSubmatch(m)[1])
+			return "and " + english.Count(n, "more place") + ", in the HTML report"
+		})
+	}
+	return line
+}
+
+// writeFoundRows lists what a run read from the tree to turn its controls on, as the console's FOUND
+// section does. The pull request this is pasted into is often the first place somebody meets the
+// run, and without it a scanner the tree turned on is one nobody can account for.
+func writeFoundRows(w io.Writer, d Data) {
+	if len(d.Found) == 0 {
 		return
 	}
-	_, _ = fmt.Fprintln(w, "**Not measured**")
+	_, _ = fmt.Fprintln(w, "### Found")
 	_, _ = fmt.Fprintln(w)
-	for _, sk := range d.Run.Skipped {
-		where := sk.Scanner
-		if sk.Component != "" {
-			where += " on `" + sk.Component + "`"
-		}
-		_, _ = fmt.Fprintf(w, "- %s (%s) · %s\n", where, sk.Control, sk.Reason)
+	_, _ = fmt.Fprintln(w, "What the run read from the tree, and what each kind of file turned on.")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "| Kind | Files | This run |")
+	_, _ = fmt.Fprintln(w, "|---|---|---|")
+	for _, f := range d.Found {
+		_, _ = fmt.Fprintf(w, "| %s | %s | %s |\n", f.Kind, f.Files, f.Did)
 	}
 	_, _ = fmt.Fprintln(w)
+}
+
+// writeCaveatRows lists the run's caveats under each component, from the list the console's
+// CAVEATS block prints, so the two cannot disagree.
+//
+// Carried into markdown because this is the format pasted into a pull request, where a reader is
+// deciding whether the check passing means anything. A surface nothing looked at, a scanner that
+// did not run and a file nothing read are each indistinguishable there from one that was checked
+// and found clean. Every row, uncapped: the console caps its block for a terminal, and this is the
+// copy that is kept.
+func writeCaveatRows(w io.Writer, d Data) {
+	groups := caveatsByComponent(caveats(d))
+	if len(groups) == 0 {
+		return
+	}
+	failing, _ := splitCaveats(d)
+	_, _ = fmt.Fprintln(w, "### Caveats")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Shortfalls in what the run covered, by component.")
+	_, _ = fmt.Fprintln(w)
+	// The console heading's note, in its words.
+	switch {
+	case len(failing) > 0 && d.AcceptedErrors:
+		_, _ = fmt.Fprintf(w, "%d accepted by `--allow-scan-errors` · `%s`\n\n", len(failing), caveatSetting(d))
+	case len(failing) > 0:
+		verb := "fail"
+		if len(failing) == 1 {
+			verb = "fails"
+		}
+		_, _ = fmt.Fprintf(w, "%d %s the run · `%s`\n\n", len(failing), verb, caveatSetting(d))
+	default:
+		_, _ = fmt.Fprintln(w, "do not fail the run · `config.gate.failOnCaveats` lists the kinds that do")
+		_, _ = fmt.Fprintln(w)
+	}
+	verdicts := map[string]ComponentVerdict{}
+	for _, c := range d.Components {
+		verdicts[c.Name] = c
+	}
+	for _, g := range groups {
+		head := "_no component_"
+		if g.component != "" {
+			head = "**" + g.component + "**"
+		}
+		// The component's row from the Components table, so its verdict and what the run did not
+		// cover are read together, with the classification the ranking used as the table writes it.
+		if c, ok := verdicts[g.component]; ok {
+			exposure, criticality := rankedClass(c)
+			head += " · " + exposure.markdown() + " · " + criticality.markdown() + " · " + componentVerdictWord(d, c)
+		}
+		_, _ = fmt.Fprintln(w, head)
+		_, _ = fmt.Fprintln(w)
+		for _, c := range g.caveats {
+			kind := "`" + string(c.key) + "`"
+			if c.fails(d) {
+				kind = "✗ " + kind
+			}
+			_, _ = fmt.Fprintf(w, "- %s · `%s` · %s\n", kind, c.what, c.detail)
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+}
+
+// componentVerdictWord is a component's verdict as the markdown Components table prints it, by the
+// console's rule: ERROR for a target no scanner read, FAIL for a finding past the gate or a caveat
+// that fails the run.
+func componentVerdictWord(d Data, c ComponentVerdict) string {
+	switch {
+	case c.Errored():
+		return "**ERROR**"
+	case componentFails(d, c):
+		return "**FAIL**"
+	}
+	return "pass"
 }
 
 // writeScanErrors lists what stopped each control, under the Controls table.
@@ -186,14 +325,27 @@ func writeEvidenceNotes(w io.Writer, d Data) {
 	// asking who decided, where the console is read while somebody is deciding what to fix.
 	type row struct{ where, what string }
 	var accepted []row
-	if line := suppressionLine(d, true); line != "" {
-		accepted = append(accepted, row{"`config.exclude`", strings.TrimPrefix(line, "config.exclude: ")})
+	// A lapsed exclusion is named here as the console and the HTML report name it, whether or not
+	// anything else was suppressed: its findings are back among the open ones, and this is where a
+	// reader of the comment learns why.
+	if said := excludeSaid(d); said != "" {
+		accepted = append(accepted, row{"`config.exclude`", said})
 	}
 	if line := importedLine(d, true); line != "" {
 		accepted = append(accepted, row{"VEX", strings.TrimPrefix(line, "VEX: ")})
 	}
+	for _, r := range settingRows(d) {
+		accepted = append(accepted, row{"`" + r.where() + "`", r.said()})
+	}
+	asides := toolAsides(d)
+	for _, t := range asides {
+		accepted = append(accepted, row{t.reporter, t.said()})
+	}
 	if line := silencedLine(d); line != "" {
 		accepted = append(accepted, row{"scanner exclusions", strings.TrimPrefix(line, "scanner exclusions: ")})
+	}
+	for _, u := range unlistedRows(d) {
+		accepted = append(accepted, row{"`" + u.where + "`", u.said})
 	}
 	if len(accepted) > 0 {
 		_, _ = fmt.Fprintln(w, "### Accepted")
@@ -212,14 +364,17 @@ func writeEvidenceNotes(w io.Writer, d Data) {
 	if decs := decisions(d); len(decs) > 0 {
 		_, _ = fmt.Fprintln(w, "### Decisions")
 		_, _ = fmt.Fprintln(w)
-		_, _ = fmt.Fprintln(w, "| Findings | Accepted by | Expires | Reason |")
-		_, _ = fmt.Fprintln(w, "|---:|---|---|---|")
+		_, _ = fmt.Fprintln(w, "| Findings | Exclusion | Git history | Expires | Reason |")
+		_, _ = fmt.Fprintln(w, "|---:|---|---|---|---|")
 		for _, dec := range decs {
-			who := dec.by
-			if who == "unattributed" {
-				// The one an auditor cannot follow up, so it is marked rather than left to be
-				// noticed among names.
-				who = "**unattributed**"
+			where := "not recorded"
+			if dec.where != "" {
+				where = "`" + dec.where + "`"
+			}
+			history := "not recorded"
+			if h := dec.history; h != nil {
+				// The column names the source, so the cell carries the facts alone.
+				history = h.Summary()
 			}
 			expires := dec.expires
 			if expires == "" {
@@ -227,7 +382,26 @@ func writeEvidenceNotes(w io.Writer, d Data) {
 				// made, and a blank reads as a value the report failed to record.
 				expires = "never"
 			}
-			_, _ = fmt.Fprintf(w, "| %d | %s | %s | %s |\n", dec.n, who, expires, dec.reason)
+			_, _ = fmt.Fprintf(w, "| %d | %s | %s | %s | %s |\n", dec.n, where, history, expires, dec.reason)
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+
+	// Where and why each imported file's tool suppressed the findings Draugr set aside. Its own
+	// table, because these are no decision of this project's: the tool recorded them, in its own
+	// place, with a reason SARIF leaves optional and no field for who; an alert dismissed in GitHub
+	// names who dismissed it. The reason is the file's text,
+	// so it is kept to one line and its pipes cannot end the cell.
+	if len(asides) > 0 {
+		_, _ = fmt.Fprintln(w, "### Set aside by imported tools")
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "| Findings | Tool | Suppressed | Reason | Who |")
+		_, _ = fmt.Fprintln(w, "|---:|---|---|---|---|")
+		for _, t := range asides {
+			for _, r := range t.reasons {
+				_, _ = fmt.Fprintf(w, "| %d | %s | %s | %s | %s |\n", r.n, t.reporter, r.in,
+					strings.ReplaceAll(r.reason(), "|", `\|`), r.whoOf())
+			}
 		}
 		_, _ = fmt.Fprintln(w)
 	}
@@ -303,8 +477,10 @@ func writeRepositories(w io.Writer, d Data) {
 		if rev := r.Short(); rev != "" {
 			line += " at `" + rev + "`"
 		}
-		if r.Uncommitted > 0 {
-			line += fmt.Sprintf(" · %s not included", english.Count(r.Uncommitted, "uncommitted file"))
+		// Uncommitted files a scan left out are a caveat, said under Caveats. Read from the working
+		// tree, they are in the result and it cannot be reproduced from the revision.
+		if r.WorkingTree && r.Uncommitted > 0 {
+			line += fmt.Sprintf(" · working tree · %s, not reproducible", english.Count(r.Uncommitted, "uncommitted file"))
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
@@ -336,28 +512,23 @@ func writeComponentTable(w io.Writer, d Data) {
 	}
 	_, _ = fmt.Fprintln(w, "### Components")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "| Component | Declared | Verdict | P1 | P2 | P3 | P4 | Failing controls |")
-	_, _ = fmt.Fprintln(w, "|---|---|---|---:|---:|---:|---:|---|")
+	_, _ = fmt.Fprintln(w, "| Component | Exposure | Criticality | Verdict | P1 | P2 | P3 | P4 | Failing controls |")
+	_, _ = fmt.Fprintln(w, "|---|---|---|---|---:|---:|---:|---:|---|")
 	for _, c := range d.Components {
-		v := "pass"
-		if c.Verdict == norn.Fail {
-			v = "**FAIL**"
-		}
-		// A component nothing was able to look at has not passed. Its scans failed, so a row of
-		// four zeros beside the word "pass" is the report asserting something no scanner
-		// established, and a table is where that reads most like a result.
+		// A row of counts beside the word "pass" for a component with a target no scanner read
+		// asserts something no scanner established, and a table is where that reads most like a
+		// result. So it reads ERROR, and says what was missed.
+		v := componentVerdictWord(d, c)
 		var notes []string
 		if len(c.Controls) > 0 {
 			notes = append(notes, strings.Join(c.Controls, ", "))
 		}
 		if len(c.Unscanned) > 0 {
-			if c.Findings == 0 {
-				v = "**ERROR**"
-			}
 			notes = append(notes, unscannedDetail(c.Unscanned, c.Declared))
 		}
-		_, _ = fmt.Fprintf(w, "| %s | %s | %s | %d | %d | %d | %d | %s |\n",
-			c.Name, dash(classification(c.Exposure, c.Criticality)), v,
+		exposure, criticality := rankedClass(c)
+		_, _ = fmt.Fprintf(w, "| %s | %s | %s | %s | %d | %d | %d | %d | %s |\n",
+			c.Name, exposure.markdown(), criticality.markdown(), v,
 			c.Priorities[0], c.Priorities[1], c.Priorities[2], c.Priorities[3],
 			dash(strings.Join(notes, "; ")))
 	}
@@ -366,6 +537,15 @@ func writeComponentTable(w io.Writer, d Data) {
 		_, _ = fmt.Fprintf(w, "_%s not tied to a component (project-wide controls)._\n\n",
 			english.Count(d.UnattributedFindings, "finding"))
 	}
+}
+
+// markdown writes a half of the classification as a cell. Plain text carries no dimming, so a half
+// the ranking assumed says so in words.
+func (h classHalf) markdown() string {
+	if h.Assumed {
+		return h.Value + " (assumed)"
+	}
+	return h.Value
 }
 
 // writeExploitability records the datasets that raised severities in this run.
@@ -391,78 +571,56 @@ func writeExploitability(w io.Writer, d Data) {
 	_, _ = fmt.Fprintln(w)
 }
 
-// ruleLink renders a rule id, linked to whatever the scanner published about it.
-//
-// The same thing the console does with the same fact: a reader deciding whether a finding matters
-// is one click from the advisory rather than one search, and in a pull-request comment the link is
-// the only way there.
-func ruleLink(f finding) string {
-	id := "`" + f.ruleID + "`"
-	if f.helpURI == "" {
-		return id
-	}
-	return "[" + id + "](" + f.helpURI + ")"
-}
-
-// varies reports whether a column would say something different on any two rows.
-//
-// A column repeating one value answers nothing and costs the width the rows it sits beside need.
-// The console drops one for the same reason, and this is the table that gets pasted into a pull
-// request where width is scarcest.
-func varies(fs []finding, of func(finding) string) bool {
-	var first string
-	for i, f := range fs {
-		v := of(f)
-		if i == 0 {
-			first = v
-			continue
-		}
-		if v != first {
-			return true
-		}
-	}
-	return false
-}
-
-// writeSignalRows records what argued with this run's ranking.
+// writeSignalRows records what argued with this run's ranking, how each signal moves a finding,
+// and what it did.
 //
 // Absent from the file reports entirely, which made them the one place a reader could not find out
-// that a finding was raised because CISA lists it as exploited. The console names each signal and
-// how many findings it moved; so does this, in the same words.
+// that a finding was raised because CISA lists it as exploited. The rows are the console's and the
+// HTML report's, from the same table, so the three cannot disagree about what moved a run.
+//
+// The movement in bold, where the HTML report draws the mark a finding row wears: a pull-request
+// comment has no outline to draw, and bold is what keeps the change apart from its condition.
 func writeSignalRows(w io.Writer, d Data, s summary) {
-	type sig struct{ name, did string }
-	var sigs []sig
-	for _, name := range []string{"kev", "epss"} {
-		n := s.bySignal[name]
-		if n == 0 && !consulted(d, name) {
-			continue
-		}
-		did := "nothing raised"
-		if n > 0 {
-			did = fmt.Sprintf("%s raised", english.Count(n, "finding"))
-		}
-		sigs = append(sigs, sig{strings.ToUpper(name), did})
-	}
-	if n := s.floored; n > 0 {
-		sigs = append(sigs, sig{"floor", fmt.Sprintf("%s raised by a control's own rule", english.Count(n, "finding"))})
-	}
-	rows, notes := reachabilityBlock(d)
-	for _, row := range rows {
-		analyzer, did, _ := strings.Cut(row, "  ")
-		sigs = append(sigs, sig{"reachability", strings.TrimSpace(analyzer) + " · " + strings.TrimSpace(did)})
-	}
-	if len(sigs) == 0 {
+	rows, notes := signals(d, s)
+	if len(rows) == 0 {
 		return
 	}
 	_, _ = fmt.Fprintln(w, "### Signals")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "| Signal | Effect |")
-	_, _ = fmt.Fprintln(w, "|---|---|")
-	for _, x := range sigs {
-		_, _ = fmt.Fprintf(w, "| %s | %s |\n", x.name, x.did)
+	_, _ = fmt.Fprintln(w, "| Signal | How it moves a finding | This run |")
+	_, _ = fmt.Fprintln(w, "|---|---|---|")
+	for _, x := range rows {
+		m := x.Moves
+		how := fmt.Sprintf("**%s %s** %s", m.Glyph(), m.Change, m.Condition)
+		if m.Value != "" {
+			how += " `" + m.Value + "`"
+		}
+		how += m.Rest
+		_, _ = fmt.Fprintf(w, "| %s | %s | %s |\n", x.Name, how, x.Did)
 	}
 	_, _ = fmt.Fprintln(w)
 	for _, note := range notes {
 		_, _ = fmt.Fprintf(w, "_%s_\n\n", note)
 	}
+}
+
+// excludeSaid is the Markdown cell for config.exclude: what it suppressed, and each entry past its
+// date with where it is written and when it lapsed. Empty when it did neither.
+func excludeSaid(d Data) string {
+	var parts []string
+	if line := suppressionLine(d, true); line != "" {
+		parts = append(parts, strings.TrimPrefix(line, "config.exclude: "))
+	}
+	if lapsed := d.Run.LapsedExclusions; len(lapsed) > 0 {
+		var entries []string
+		for _, e := range lapsed {
+			entry := "expired " + e.Expires
+			if where := whereWritten(e.Source, e.Line); where != "" {
+				entry += " at `" + where + "`"
+			}
+			entries = append(entries, entry)
+		}
+		parts = append(parts, lapsedCount(len(lapsed))+": "+strings.Join(entries, "; "))
+	}
+	return strings.Join(parts, " · ")
 }

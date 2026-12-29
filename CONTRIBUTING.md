@@ -20,7 +20,7 @@ scanner/controller integrations, and code.
 
 ## Development
 
-Requires **Go 1.26+** and the external scanners for whatever controls you touch (or run
+Requires **Go 1.27.1+** and the external scanners for whatever controls you touch (or run
 `draugr tools install` to fetch pinned, verified copies).
 
 ```bash
@@ -31,25 +31,25 @@ make gate    # full local gate: fmt, vet, golangci-lint, race tests + coverage, 
 
 Please run `make gate` before opening a pull request. CI runs the same checks.
 
-### Editing the CHANGELOG
+### Editing the changelog
 
-New entries go under `## [Unreleased]`. Released sections are a record of what shipped. Once a
-version is tagged, editing its notes rewrites history that release notes and the published site
-already quote.
-
-You can edit the file by hand. It is Markdown, and nothing here is mandatory. There is a helper for
-the parts that are easy to get quietly wrong:
+Each change gets its own file under `changelog.d/`, and the release assembles them into
+`CHANGELOG.md`. Write one with the helper rather than by hand:
 
 ```bash
+printf -- '- **What you can now do.** And why it matters.\n' | ./scripts/changelog.sh add added
 make changelog                      # check it (also part of `make gate` and CI)
-make changelog-show                 # print what a tag would publish
-echo "- **What you can now do.**" | ./scripts/changelog.sh add fixed
+make changelog-show                 # print what the next release would publish
 ```
 
-`add` puts the entry under the right heading in `[Unreleased]`, creating the heading in
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) order and clearing `_Nothing yet._`. The
-sections it accepts are Added, Changed, Deprecated, Removed, Fixed and Security; `### Fix` reads
-fine and lands nowhere the release notes look.
+`add` takes the section as its argument, one of `added`, `changed`, `deprecated`, `removed`,
+`fixed` or `security`, and writes `changelog.d/<slug>.<section>.md`. A third argument sets the
+file name, without the `.<section>.md` suffix. [`changelog.d/README.md`](changelog.d/README.md)
+has the rules a fragment is held to, among them a user-first bullet of at most sixty words, not
+counting link URLs.
+
+**Do not edit `CHANGELOG.md`.** `make changelog` rejects an entry written into `[Unreleased]`, and
+a released section is a record that release notes and the published site already quote.
 
 **What `make changelog` catches**. It runs in `make gate` and in CI, so a heading nobody recognizes
 never reaches `main`. Every one of these produces a file that looks right:
@@ -57,6 +57,9 @@ never reaches `main`. Every one of these produces a file that looks right:
 - **Two `### Fixed` blocks under one version.** The published notes contain whichever the
   extractor reaches first, and there is no way to tell from the release page that half is missing.
 - **A heading that is not one of the six.** Entries under it are simply not published.
+- **A fragment whose name ends in no section**, such as `fix.md` for `fixed.md`. It sits in
+  `changelog.d/` looking queued and ships in no release.
+- **An entry over sixty words.** The reasoning belongs in the pull request.
 - **A released version with no link reference**, which renders as a bare `[0.58.0]`.
 - **A released section that has changed since its tag**. The original guard, still run as part of
   this. The failure it exists for is aim rather than malice: an entry meant for `[Unreleased]`
@@ -67,11 +70,9 @@ never reaches `main`. Every one of these produces a file that looks right:
 Heading checks apply to `[Unreleased]` only. Released sections are held to what their tag said, and
 the earliest history predates this convention. A check that can never pass is a check nobody reads.
 
-**Releasing.** `./scripts/changelog.sh promote X.Y.Z` moves `[Unreleased]` into a dated section
-and updates the compare links, then prints what the tag will publish. Read that output. It
-**refuses to promote an empty `[Unreleased]`**, which is the case worth refusing: an entry that
-was written but never landed produces a release nobody can describe, and the only moment that is
-cheap to fix is before the tag exists.
+**Releasing.** `./scripts/changelog.sh promote X.Y.Z`, which the `Release prepare` workflow runs,
+assembles every fragment into a dated section, clears `changelog.d/` and updates the compare links,
+then prints what the tag will publish. It **refuses to promote when there is nothing to release**.
 
 #### On the file's size
 
@@ -127,6 +128,53 @@ make changelog-show      # exactly what a tag would publish
 ./scripts/changelog.sh next    # the version that implies
 ```
 
+**Everything after the publish is a workflow of its own.** The release workflow calls
+`Release post-publish`, which moves the `v0` tag, attaches the MCP Bundle, rebuilds the docs site,
+renders the sample report and publishes to the MCP Registry. Each is a separate job, so one that
+fails turns the run red and the others still run.
+
+To finish a published release whose post-publish jobs failed, dispatch that workflow for the tag.
+Re-running the release workflow instead publishes the release a second time.
+
+```bash
+gh workflow run "Release post-publish" -f tag=vX.Y.Z
+```
+
+It refuses a tag with no published release, builds and signs nothing, and moves `v0` only when the
+tag is the newest release of its major version.
+
+The release GitHub App holds these repository permissions, each read and write:
+
+- **Contents**, to push the release tag, move `v0`, and push the branches behind the release,
+  scanner bump and live-tier pull requests.
+- **Pull requests**, to open those pull requests.
+- **Workflows**, to move `v0`. Without it, GitHub refuses the move whenever no branch holds the
+  tag's version of a workflow file, which is the case once `main` has changed one.
+
+Each job that mints a token from the App names the permissions it uses, and the token holds those
+and nothing else the App is granted. A token that names none receives every permission the App
+holds, and one holding Workflows can rewrite `.github/workflows/`, which changes what every later
+run executes. Only the job that moves `v0` asks for Workflows.
+`TestEveryAppTokenNamesItsPermissions` in `internal/ciguard` fails on a token that names no
+permission, and on a Workflows grant to any job missing from its allow-list, where each entry states
+why that job needs it.
+
+### Changing the Claude Code plugin
+
+`contrib/claude-plugin` is the plugin Anthropic's plugin directory lists in Claude Code and Cowork.
+The directory reads the folder from `main` on every push and publishes each new `version` in its
+`plugin.json` once that version passes the directory's review, with no step on our side. A merge
+into the folder is a change to a published listing, and the next version carries it to everybody
+who installs the plugin.
+
+The version comes from the release. `Release prepare` sets it with `scripts/set-plugin-version.sh`,
+so merging the release pull request is what publishes a new plugin version. Leave it to the
+release; a version set by hand publishes the folder as it stands on `main`, with no release behind
+it.
+
+A change that could alter what a tool returns or how a model uses it runs the affected cases of the
+plugin's [eval suite](contrib/claude-plugin/evals/README.md) before it merges.
+
 ### Why the OpenSSF Scorecard says `SAST: 0`
 
 It is not a gap and it is not going to be fixed by adding a tool.
@@ -157,7 +205,8 @@ silences only the first, so a codebase using it passes `make gate` and fails the
 same line.
 
 Name the rule, and give a reason after `--`. A bare `#nosec` silences every gosec rule on that
-line, including one nobody has reviewed.
+line, including one nobody has reviewed. `scripts/check-gosec-suppressions.sh`, in `make gate` and
+CI, refuses `//nolint:gosec` and a `#nosec` without both.
 
 ### Writing the comment that explains a guard
 
@@ -201,15 +250,36 @@ it is text, so a stale one shows up in a diff.
 Two blog posts on the website quote console output as well. They live in a different repository,
 so no test here can catch them; the golden's failure message names them so they don't get missed.
 
+### Recording the tutorial
+
+`docs/getting-started/tutorial.tape` records the terminal half of the
+[tutorial](docs/getting-started/tutorial.md) with [VHS](https://github.com/charmbracelet/vhs),
+which types each command the page shows and runs it. Render it from a fresh home with VHS, ttyd
+and ffmpeg on `PATH`:
+
+```bash
+scripts/record-tutorial.sh <out>    # writes <out>/tutorial.mp4 and tutorial.ascii
+```
+
+The fresh home is `~/dev`, made anew on each render, because its path shows wherever a tool or a
+feed is installed. The script refuses to start when `~/dev` holds a folder it did not make; set
+`DRAUGR_TUTORIAL_HOME` to render from another path.
+
+The tape types the version and demo commit the page pins, so a re-pin edits both.
+`scripts/check-tutorial-tape.py`, in `make gate`, fails when the tape's commands differ from the
+page's.
+
 ### Adding a field to the Saga
 
 The JSON schema is what an editor answers with before Draugr does, so any place it is looser than
 the loader is a place somebody is told a descriptor is fine and finds out from CI that it is not.
-It is **generated** from the registry (`internal/schemagen`), so the authority is always the Go
-side rather than a list maintained by hand in the JSON:
+It is **generated** from `pkg/saga`'s types and the registry (`internal/schemagen`), so the
+authority is always the Go side rather than a list maintained by hand in the JSON. A new field
+needs its description in `internal/schemagen/sagafields.go`, and generation fails until it has one
+([docs/contributing/schema.md](docs/contributing/schema.md)):
 
 ```bash
-go generate ./pkg/saga/...     # after registering a plugin or changing a vocabulary
+go generate ./pkg/saga/...     # after adding a field, registering a plugin or changing a vocabulary
 go test ./internal/schemagen/
 ```
 
@@ -227,8 +297,9 @@ The same holds for objects and `additionalProperties: false`, which is what make
 misspelled key where it is typed rather than leaving a block Draugr never reads.
 
 A scalar is closed with an `anyOf` of `const`, each carrying its own `description`, because that is
-what makes an editor show help beside every completion; an array uses `items.enum`. Copy `exposure`
-or `criticality` for the first and `allowEffects` for the second.
+what makes an editor show help beside every completion; an array uses `items.enum`. In
+`sagafields.go` the first is a `vocab` call over the Go list the loader checks, as `exposure` and
+`criticality` are written.
 
 The reason is not a formality. *"It is a name"* and *"we have not got round to it"* look identical
 in a list of paths, and only one of them should survive review.
@@ -260,6 +331,21 @@ make build
 DRAUGR_BIN="$PWD/bin/draugr" go test -tags integration ./test/integration/...
 ```
 
+A test that cannot run skips and names what it was missing: a tool, a registry, or a fixture
+whose advisories no longer show the difference the test measures. The workflow sets
+`DRAUGR_INTEGRATION_STRICT=1`, which makes a missing tool or registry a failure on every run.
+`DRAUGR_INTEGRATION_DRIFT_FAILS=1` does the same for a drifted fixture, and the workflow sets it
+only on `main` and the nightly run, where a red suite raises an issue. Advisory data moves with no
+change to the tree, so drift gates no pull request and no release.
+
+The Notary Project signing test pushes to a registry on a loopback port, which the workflow starts.
+To run it locally, start one and name it:
+
+```bash
+docker run -d --rm --name draugr-registry -p 127.0.0.1::5000 registry:2.8.3
+export DRAUGR_INTEGRATION_REGISTRY="localhost:$(docker port draugr-registry 5000/tcp | cut -d: -f2)"
+```
+
 In CI they run in the dedicated **Integration** workflow, on every pull request, on `main`, nightly,
 on demand, and against a release tag. It is a required check, so expect a pull request to spend
 several minutes on a kind cluster before it can merge, unless its diff is nothing but prose,
@@ -273,8 +359,9 @@ cannot reach the suite rather than what can: a path it has never heard of runs t
 [`test/integration/testdata/ecosystems/`](test/integration/testdata/ecosystems/README.md) in a
 container started with `--network none`, against advisory databases generated from
 `advisories.yaml`, and asserts exact results: what `draugr init` proposes, every finding, and a
-normalized copy of `results.sarif` and `report.json`. It runs in the integration job and needs
-Docker plus the scanners `draugr tools install --all` provides:
+normalized copy of `results.sarif` and `report.json`. In CI it is a required job of its own,
+`Integration (sealed scenarios)`, which runs beside the kind job. Locally it needs Docker plus
+the scanners `draugr tools install --all` provides:
 
 ```bash
 make build
@@ -285,6 +372,16 @@ PATH="$HOME/.draugr/bin:$PATH" DRAUGR_BIN="$PWD/bin/draugr" \
 `-update-sealed` rewrites the golden reports after an intended change. It never rewrites
 `expected.yaml`: that file states what the scan has to find, and changing it is a decision to make
 in review.
+
+A `diff-` scenario also compares this tree's scan with a base report an earlier release wrote, as a
+pull request is compared on the day its pipeline upgrades. The base follows the releases: once it is
+older than the two newest in `CHANGELOG.md`, `TestEachSealedBaseIsFromARecentRelease` fails until
+`base.release` names the newest one and the base is written again by it:
+
+```bash
+DRAUGR_BIN=<that release's draugr> PATH="$HOME/.draugr/bin:$PATH" \
+  go test -tags integration -run 'TestSealedScenarios/diff-' ./test/integration/ -write-sealed-base
+```
 
 ### Live and air-gapped runs
 

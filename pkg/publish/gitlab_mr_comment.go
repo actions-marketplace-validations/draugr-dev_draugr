@@ -37,12 +37,15 @@ type gitlabMRCommentPublisher struct {
 }
 
 func newGitLabMRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
-	tokenEnv := firstNonEmpty(cfg.TokenEnv, "GITLAB_TOKEN")
+	tokenEnv, token, err := tokenFor(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	p := gitlabMRCommentPublisher{
 		apiURL:  gitlabAPIURL(),
 		project: firstNonEmpty(cfg.Repo, os.Getenv("CI_PROJECT_ID")),
-		token:   os.Getenv(tokenEnv),
+		token:   token,
 		marker:  firstNonEmpty(cfg.Marker, defaultPRMarker),
 		mr:      cfg.PR,
 		client:  newRetryingClient(http.DefaultClient),
@@ -52,7 +55,7 @@ func newGitLabMRCommentPublisher(cfg saga.PublisherConfig) (Publisher, error) {
 	}
 	// A branch pipeline, or a laptop. Nothing to comment on is not a failure.
 	if p.mr == 0 && os.Getenv("GITLAB_CI") != "true" {
-		return skipPublisher{kind: "gitlab-mr-comment", reason: "not a GitLab CI environment"}, nil
+		return skipPublisher{kind: "gitlab-mr-comment", reason: reasonNotGitLabCI}, nil
 	}
 	if p.mr == 0 {
 		return skipPublisher{kind: "gitlab-mr-comment", reason: "no merge request in context"}, nil

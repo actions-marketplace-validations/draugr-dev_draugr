@@ -15,6 +15,26 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "options-gitleaks",
+            "fields": {
+              "controls": "[\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-gitleaks\"]",
+              "repositoryScopes": "[{\"url\":\"./options-gitleaks\"}]",
+              "settings": "{\"secrets\":{\"gitleaks\":\"c5578666b245d5bc\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"./gitleaks.toml\",\"digests\":[\"fac304b41405adca\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./options-gitleaks",
               "revision": "<cleared>"
@@ -44,18 +64,23 @@
             "text": "aws-access-token has detected secret for file old/aws.env at commit <commit>."
           },
           "partialFingerprints": {
-            "author": "Draugr fixture",
-            "commitMessage": "fixture",
-            "commitSha": "<commit>",
-            "date": "2026-01-01T00:00:00Z",
-            "email": "fixture@draugr.dev"
+            "commitSha": "<commit>"
           },
           "properties": {
             "component": "options-gitleaks",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "historical": true,
             "priority": "P1",
             "repository": "./options-gitleaks",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -79,18 +104,22 @@
             "text": "draugr-fixture-token has detected secret for file settings.py."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "options-gitleaks",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./options-gitleaks",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "draugr-fixture-token"
@@ -114,18 +143,22 @@
             "text": "draugr-fixture-token has detected secret for file settings.py."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "options-gitleaks",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./options-gitleaks",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "draugr-fixture-token",

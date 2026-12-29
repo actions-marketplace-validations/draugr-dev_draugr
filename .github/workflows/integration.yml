@@ -2,7 +2,8 @@ name: Integration
 
 # Integration tests exercise real external dependencies, a real Trivy binary and an
 # ephemeral kind cluster, that the unit tests stub out (see issue #39). They run on every pull
-# request, on main, on a nightly schedule, on demand, and against a release tag.
+# request, on every merge queue entry, on main, on a nightly schedule, on demand, and against a
+# release tag.
 #
 # Being required is what makes running unconditionally part of the same decision. A required check
 # that never runs is never reported, and a pull request waiting on a report that will not arrive
@@ -12,14 +13,15 @@ name: Integration
 # and a real cluster rather than against fixtures, so it is the only place their failure is visible
 # before a release tag.
 #
-# The job always runs and always reports. What it decides first is whether it has anything to
-# judge: a pull request whose diff is nothing but prose, pictures and release notes reports in
-# seconds instead of spending several minutes on a kind cluster. scripts/integration-needed.sh
+# The pull request tier is two jobs, the kind cluster with the real scanners and the sealed
+# scenarios, both required. Each always runs and always reports. What it decides first is whether
+# it has anything to judge: a pull request whose diff is nothing but prose, pictures and release
+# notes reports in seconds instead of spending several minutes. scripts/integration-needed.sh
 # holds that decision, and it names what cannot reach the suite rather than what can, so anything
 # new runs by default and the list is only ever wrong about how long a pull request waits.
 #
-# The `live` and `airgapped` jobs run outside the pull request tier, because what they judge is not a
-# change:
+# The `live`, `airgapped` and `forges` jobs run outside the pull request tier, because what they
+# judge is not a change:
 #
 # - `live` scans the sealed scenarios and draugr-demo nightly against the latest advisory
 #   databases and real registries. Its answer moves as advisories are published, so a difference
@@ -28,6 +30,8 @@ name: Integration
 #   corpus offline from it, with no network, nightly and against every release tag. release.yml
 #   waits on this workflow before publishing, so a release that no longer works offline is not
 #   built.
+# - `forges` drives the issue publishers against sandbox repositories on the forges themselves,
+#   nightly and on demand.
 
 on:
   push:
@@ -36,6 +40,11 @@ on:
     - cron: "23 6 * * *" # nightly at 06:23 UTC
   workflow_dispatch:
   pull_request:
+  # A merge queue entry, which is the pull request merged onto main and onto every entry ahead of
+  # it. Both pull request jobs are required, and the queue merges an entry once every required check
+  # has reported on it. Unfiltered for the reason the pull request trigger is.
+  merge_group:
+    types: [checks_requested]
   # Called by release.yml against the tag.
   workflow_call:
     inputs:
@@ -47,14 +56,40 @@ on:
         required: false
         default: ""
         type: string
+      suite:
+        description: >-
+          `pull-request` runs only the two jobs every pull request runs, the kind cluster and the
+          sealed scenarios, which is what a caller proving one change against them needs. Empty
+          runs whatever the caller's event selects.
+        required: false
+        default: ""
+        type: string
+      label:
+        description: >-
+          Appended to the name of anything this run uploads, so several calls in one run, each
+          proving something different, do not collide on one artifact name.
+        required: false
+        default: ""
+        type: string
+      toolchain:
+        description: >-
+          A Go release, as go1.27.6, to build and test with in place of GO_VERSION, for a caller
+          proving a move of the Go that builds Draugr. Go fetches it as GOTOOLCHAIN. Empty builds
+          with GO_VERSION.
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 # The event is part of the group so that a push to main cancels an earlier push rather than the
-# nightly run, which carries the only live and air-gapped verdicts of the day.
+# nightly run, which carries the only live and air-gapped verdicts of the day. A merge queue entry's
+# ref is a temporary branch of its own, so one entry never cancels another's run.
 concurrency:
-  group: integration-${{ github.event_name }}-${{ github.ref }}
+  # And the ref a caller asked for, so several calls from one run, each proving its own branch, do
+  # not cancel each other.
+  group: integration-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}
   cancel-in-progress: true
 
 env:
@@ -62,39 +97,55 @@ env:
   # patch release, and setup-go's version manifest lags go.dev by a day or two, so the floating
   # minor resolves to yesterday's patch and every pull request goes red for something no pull
   # request did. Bump this when govulncheck names a newer one.
-  GO_VERSION: "1.26.6"
+  GO_VERSION: "1.27.5"
   # The kube-bench release whose benchmark definitions the CIS catalog is checked against.
-  # Keep in sync with defaultKubeBenchImage in internal/scanners/kube_bench_job.go, so that
-  # bumping the image is when a benchmark revision is discovered rather than later.
-  KUBE_BENCH_VERSION: "v0.15.6"
-  KUBE_BENCH_COMMIT: "92e522b9ac82d4253e8b7582de1e75f5dae1f4b5"
+  # The same release as defaultKubeBenchImage in internal/scanners/kube_bench_job.go and the
+  # kube-bench binary pin in internal/tools/install.go, so that moving kube-bench is when a
+  # benchmark revision is discovered rather than later. TestKubeBenchJobImageIsTheInstalledRelease
+  # fails while the three differ.
+  KUBE_BENCH_VERSION: "v0.17.0"
+  KUBE_BENCH_COMMIT: "acf34ecbf184fdb9e68be176d9e2e4435bb44f1e"
+  # The Go a caller asked for, or empty, which Go reads as its default and builds with GO_VERSION.
+  GOTOOLCHAIN: ${{ inputs.toolchain }}
 
 jobs:
   integration:
     name: Integration (kind + real scanners)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           # The whole history, because the step below diffs this branch against the commit it
           # branched from, and a shallow clone holds neither end of that.
           fetch-depth: 0
 
-      # Whether this run has anything to judge. Only a pull request has a diff to narrow; a push, a
-      # schedule, a dispatch and a release tag all run the suite, because the question they answer
-      # is about a tree rather than about a change.
-      - name: Decide whether the diff needs the suite
+      # Whether this run has anything to judge. A pull request and a merge queue entry each have a
+      # diff to narrow; a push, a schedule, a dispatch and a release tag all run the suite, because
+      # the question they answer is about a tree rather than about a change.
+      #
+      # A queue entry is narrowed against the commit the queue built it on, which is main or the
+      # entry ahead of it, and each of those has a run of its own. An entry that changes nothing in
+      # that commit but prose, pictures or release notes cannot change the suite's answer, and when
+      # an entry ahead fails, the queue rebuilds the ones behind it on a new base and each is
+      # decided again. Without this, every queued change to the docs would wait the ten minutes the
+      # suite takes.
+      - &decide
+        name: Decide whether the diff needs the suite
         id: needed
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "Running: $GITHUB_EVENT_NAME judges a tree, not a change." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          case "$GITHUB_EVENT_NAME" in
+            pull_request | merge_group) ;;
+            *)
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "Running: $GITHUB_EVENT_NAME judges a tree, not a change." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+          esac
           changed=$(git diff --name-only "$BASE" HEAD)
           run=$(printf '%s\n' "$changed" | ./scripts/integration-needed.sh)
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -109,7 +160,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.needed.outputs.run == 'true'
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -117,7 +168,7 @@ jobs:
 
       - name: Create kind cluster
         if: steps.needed.outputs.run == 'true'
-        uses: helm/kind-action@06c1ae10762d3b9c1644e7fe69596ae519e015a2 # v1.15.0
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
 
       - name: Fetch kube-bench's benchmark definitions
         if: steps.needed.outputs.run == 'true'
@@ -187,6 +238,39 @@ jobs:
           ./bin/draugr tools install -y --all
           echo "$HOME/.draugr/bin" >> "$GITHUB_PATH"
 
+      # The kics scanner runs KICS from its image, which `draugr tools install` does not pull. The
+      # reference is read from the one line that pins it, so the image pulled is the image a scan
+      # runs, and the pull fails the step if that line stops reading as one.
+      - name: Pull the KICS image
+        if: steps.needed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^[[:space:]]*KICSImage[[:space:]]*= "\(.*\)"$/\1/p' internal/tools/tools.go)
+          test -n "$image"
+          docker pull "$image"
+
+      # A registry the Notary Project test can push a signature to. No public image carries one
+      # from a certificate the test can trust, so it signs an image of its own here.
+      #
+      # On a loopback port Docker picks and under a name carrying the run, so two jobs on one
+      # machine cannot collide, and as localhost because notation speaks plain HTTP only to that
+      # name. The image is pinned, because how a registry stores a signature decides where notation
+      # looks for it.
+      - name: Start a registry for the signing test
+        if: steps.needed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          name="draugr-registry-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker run --detach --rm --name "$name" --publish 127.0.0.1::5000 registry:2.8.3
+          echo "REGISTRY_CONTAINER=$name" >> "$GITHUB_ENV"
+          port=$(docker port "$name" 5000/tcp | sed -n 1p | cut -d: -f2)
+          for _ in $(seq 30); do
+            curl --silent --fail "http://localhost:$port/v2/" >/dev/null && break
+            sleep 1
+          done
+          curl --silent --fail "http://localhost:$port/v2/" >/dev/null
+          echo "DRAUGR_INTEGRATION_REGISTRY=localhost:$port" >> "$GITHUB_ENV"
+
       - name: Run integration tests
         if: steps.needed.outputs.run == 'true'
         env:
@@ -197,10 +281,91 @@ jobs:
           # themselves and the job reports success for having run nothing, which is the failure
           # Draugr exists to catch, in Draugr's own pipeline.
           DRAUGR_INTEGRATION_STRICT: "1"
+          # A fixture whose advisory data no longer shows the difference a test measures fails on
+          # main and on the nightly run, where a red suite raises an issue, and skips everywhere
+          # else. The data moves with no change to the tree, so it gates no pull request, no merge
+          # queue entry, no release and no proposed scanner bump.
+          DRAUGR_INTEGRATION_DRIFT_FAILS: >-
+            ${{ inputs.suite != 'pull-request' && (github.event_name == 'schedule' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '' }}
         # internal/scanners carries the CIS catalog drift check, which needs the definitions
         # fetched above. It is listed explicitly because ./test/integration/... would not reach it,
         # and a drift guard that never runs is the failure it was written to prevent.
-        run: go test -tags integration -v -timeout 15m ./test/integration/... ./internal/scanners/...
+        #
+        # The sealed scenarios are the `sealed` job's.
+        run: >-
+          go test -tags integration -v -timeout 15m -skip '^TestSealedScenarios$'
+          ./test/integration/... ./internal/scanners/...
+
+      # Removed whether or not the tests passed, because a registry left running on a reused runner
+      # holds its port and its signatures into the next job.
+      - name: Remove the registry
+        if: always() && steps.needed.outputs.run == 'true'
+        run: |
+          if [ -n "${REGISTRY_CONTAINER:-}" ]; then
+            docker rm --force "$REGISTRY_CONTAINER"
+          fi
+
+  # The sealed scenarios, beside the kind job rather than inside it. They need no cluster, and they
+  # are CPU-bound: each one builds Go and runs the scanners in a container of its own, so running
+  # several at once on one runner makes each slower and saves nothing. A second runner brings its
+  # own CPUs, and the two jobs finish in about the time the longer one takes.
+  #
+  # Required, and decided the same way as the kind job: the job always runs and reports, and the
+  # shared step decides whether it does the work.
+  sealed:
+    name: Integration (sealed scenarios)
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout-history
+      - *decide
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.needed.outputs.run == 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: Build draugr
+        if: steps.needed.outputs.run == 'true'
+        run: make build
+
+      - name: Provision the scanners with draugr
+        if: steps.needed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          ./bin/draugr tools install -y --all
+          echo "$HOME/.draugr/bin" >> "$GITHUB_PATH"
+
+      - name: Run the sealed scenarios
+        if: steps.needed.outputs.run == 'true'
+        env:
+          DRAUGR_BIN: ${{ github.workspace }}/bin/draugr
+          DRAUGR_INTEGRATION_STRICT: "1"
+        run: go test -tags integration -v -timeout 15m -run '^TestSealedScenarios$' ./test/integration/
+
+      # What moved, when something did. The log names the golden that differs and not how, and
+      # whether a changed report is a scanner release's intended change or a regression is decided
+      # by reading the difference. Rewritten here and uploaded, never committed: accepting it is a
+      # person's call, made by running -update-sealed on a branch.
+      - name: Write what the scenarios now report, beside the goldens
+        if: failure() && steps.needed.outputs.run == 'true'
+        env:
+          DRAUGR_BIN: ${{ github.workspace }}/bin/draugr
+          DRAUGR_INTEGRATION_STRICT: "1"
+        run: |
+          go test -tags integration -timeout 15m -run '^TestSealedScenarios$' ./test/integration/ -update-sealed > /dev/null || true
+          git diff -- test/integration/testdata > "$RUNNER_TEMP/sealed-golden.diff"
+          git diff --stat -- test/integration/testdata
+
+      - name: Upload what the scenarios now report
+        if: failure() && steps.needed.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-golden-diff${{ inputs.label && format('-{0}', inputs.label) || '' }}
+          path: ${{ runner.temp }}/sealed-golden.diff
+          retention-days: 14
+          if-no-files-found: ignore
 
   # The sealed scenarios and draugr-demo against today's advisory databases and real registries.
   #
@@ -216,8 +381,9 @@ jobs:
   live:
     name: Live tier (latest databases, real registries)
     if: >-
+      inputs.suite != 'pull-request' && (
       github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && !inputs.ref && !startsWith(github.ref, 'refs/tags/'))
+      (github.event_name == 'workflow_dispatch' && !inputs.ref && !startsWith(github.ref, 'refs/tags/')))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     # Read only. The scans execute third-party scanners over fixture repositories, so no credential
@@ -231,7 +397,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -285,7 +451,7 @@ jobs:
 
       - name: Keep the drift for live-propose
         if: steps.drift.outputs.changed == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-drift
           path: |
@@ -298,11 +464,18 @@ jobs:
   # A job of its own so that the token able to push a branch is minted on a machine that never ran a
   # scanner. The live job executes third-party tools over fixture repositories, and a credential
   # minted after them in the same job shares a machine with anything they left running.
+  #
+  # In the `release` environment, which holds the release App's key and admits only main and v*
+  # tags, so no other branch's copy of this workflow can mint a token with it. The live tier runs on
+  # the schedule, which is main, and on a dispatch from any branch; from a branch this job skips
+  # rather than being refused by the environment, and the drift stays in the run's summary and its
+  # live-drift artifact.
   live-propose:
     name: Live tier drift as a pull request
     needs: live
-    if: needs.live.outputs.changed == 'true'
+    if: needs.live.outputs.changed == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 10
     permissions:
       contents: read
@@ -311,7 +484,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: live-drift
           path: ${{ runner.temp }}/live-drift
@@ -323,10 +496,16 @@ jobs:
       # opened with it would sit with no checks having run on it.
       - name: Mint an installation token
         id: app
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Requested by name, so the token holds what this job uses and nothing else the App is
+          # granted. Contents force-pushes live/expectations, and pull requests finds, edits or
+          # opens its pull request. The commit changes the live.yaml expectations, never a workflow
+          # file.
+          permission-contents: write
+          permission-pull-requests: write
 
       # One branch and one pull request, rewritten by each night that finds drift until somebody
       # merges or closes it. A pull request per night would be a week of near-duplicates about the
@@ -386,9 +565,10 @@ jobs:
   airgapped:
     name: Air-gapped (the fixture corpus, offline)
     if: >-
+      inputs.suite != 'pull-request' && (
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/')
+      startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -399,7 +579,7 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -420,6 +600,225 @@ jobs:
           DRAUGR_INTEGRATION_STRICT: "1"
         run: go test -tags integration -v -timeout 60m -run 'TestAirGapped' ./test/integration/
 
+  # The issue publishers against a real forge. The unit tests answer from a fake written to GitHub's
+  # documentation, and this job checks that GitHub still answers that way. The tests open and close
+  # issues in a private sandbox repository and confirm that GitHub keeps an issue's type and
+  # milestone, accepts the duplicate state reason, and shows a write in its issue list within the
+  # time the publisher allows for.
+  #
+  # Nightly and on demand, never on a pull request or a release tag. A pull request from a fork gets
+  # no secrets, and an API having a bad minute is the wrong thing to block a merge or a release on.
+  # The cloud control against a real Google Cloud project. Each run applies the misconfigured
+  # resources in testdata/cloud-fixture to the empty project draugr-ops keeps, scans it as two
+  # identities, and destroys the resources whatever happened in between. Signed in to without a
+  # key, through workload identity federation, which the project allows from main and from a
+  # workflow_dispatch, never from a pull request: a pull request's code runs before anybody has read
+  # it, and this repository is public.
+  cloud:
+    name: Live cloud (Google Cloud)
+    if: >-
+      inputs.suite != 'pull-request' && (
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.ref && !startsWith(github.ref, 'refs/tags/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # One run at a time: Prowler scans the whole project, and two runs' resources in it would each
+    # be the other's findings.
+    concurrency:
+      group: live-cloud
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.GCP_FIXTURE_PROJECT_ID }}
+      RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      # Nothing fails silently: without the project and its identities, a run that skipped every
+      # step would be green and would have checked nothing.
+      - name: The fixture's variables are set
+        env:
+          PROVIDER: ${{ vars.GCP_FIXTURE_WORKLOAD_IDENTITY_PROVIDER }}
+          SETUP_SA: ${{ vars.GCP_FIXTURE_SETUP_SERVICE_ACCOUNT }}
+          SCAN_SA: ${{ vars.GCP_FIXTURE_SCAN_SERVICE_ACCOUNT }}
+          NARROW_SA: ${{ vars.GCP_FIXTURE_SCAN_NARROW_SERVICE_ACCOUNT }}
+        run: |
+          missing=""
+          for v in PROJECT PROVIDER SETUP_SA SCAN_SA NARROW_SA; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::repository variables not set:$missing. draugr-ops applies the fixture project and its identities; its infrastructure playbook names the variables"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.12.6
+          tofu_wrapper: false
+
+      - name: Build draugr
+        run: make build
+
+      # Prowler 5.55.0, tools.ProwlerTablesVersion, so the live run checks the release the read
+      # tables come from. From its image, pinned by digest, rather than from PyPI with its two hundred
+      # dependencies resolved at install time, on a job holding credentials. As root in the
+      # container: the image's own user cannot write into the directory the scanner makes, which
+      # only the runner's user can, and the image's virtualenv is readable by nobody else.
+      - name: Put Prowler on PATH
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/prowler" <<'SH'
+          #!/bin/sh
+          exec docker run --rm --network host --user 0:0 -e HOME=/tmp \
+            -v /tmp:/tmp -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -e GOOGLE_APPLICATION_CREDENTIALS -e HTTPS_PROXY -e https_proxy -e NO_PROXY -e no_proxy \
+            prowlercloud/prowler@sha256:04538c3d4e52f7ec31317ed4f6e3869ab497a0ab8145ec76c480b25a0ab4f86f "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/bin/prowler"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Sign in to create the fixture
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_FIXTURE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_FIXTURE_SETUP_SERVICE_ACCOUNT }}
+
+      # A run that was canceled before its destroy step leaves resources behind, and they would be
+      # this run's findings too.
+      - name: Remove what an earlier run left
+        run: |
+          set -euo pipefail
+          for kind in "firewall-rules" "networks subnets" "networks"; do
+            extra=""
+            [ "$kind" = "networks subnets" ] && extra="--region=us-central1"
+            for name in $(gcloud compute $kind list --project "$PROJECT" --filter="name~^draugr-fixture-" --format="value(name)"); do
+              gcloud compute $kind delete "$name" $extra --project "$PROJECT" --quiet
+            done
+          done
+
+      - name: Apply the fixture
+        working-directory: test/integration/testdata/cloud-fixture
+        run: |
+          tofu init -input=false
+          tofu apply -input=false -auto-approve -var "project=$PROJECT" -var "run=$RUN"
+
+      - name: Sign in to scan with full read access
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_FIXTURE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_FIXTURE_SCAN_SERVICE_ACCOUNT }}
+
+      - name: Scan with full read access
+        env:
+          DRAUGR_BIN: ${{ github.workspace }}/bin/draugr
+          DRAUGR_INTEGRATION_STRICT: "1"
+          DRAUGR_CLOUD_LIVE_PROJECT: ${{ vars.GCP_FIXTURE_PROJECT_ID }}
+          DRAUGR_CLOUD_LIVE_EXPECT: full
+          DRAUGR_CLOUD_LIVE_RUN: ${{ env.RUN }}
+        run: go test -tags integration -v -count=1 -timeout 25m -run '^TestLiveCloudAccount$' ./test/integration/
+
+      - name: Sign in to scan with no service readable
+        if: ${{ success() || failure() }}
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_FIXTURE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_FIXTURE_SCAN_NARROW_SERVICE_ACCOUNT }}
+
+      - name: Scan with no service readable
+        if: ${{ success() || failure() }}
+        env:
+          DRAUGR_BIN: ${{ github.workspace }}/bin/draugr
+          DRAUGR_INTEGRATION_STRICT: "1"
+          DRAUGR_CLOUD_LIVE_PROJECT: ${{ vars.GCP_FIXTURE_PROJECT_ID }}
+          DRAUGR_CLOUD_LIVE_EXPECT: narrow
+          DRAUGR_CLOUD_LIVE_RUN: ${{ env.RUN }}
+        run: go test -tags integration -v -count=1 -timeout 25m -run '^TestLiveCloudAccount$' ./test/integration/
+
+      - name: Sign in to destroy the fixture
+        if: always()
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_FIXTURE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_FIXTURE_SETUP_SERVICE_ACCOUNT }}
+
+      - name: Destroy the fixture
+        if: always()
+        working-directory: test/integration/testdata/cloud-fixture
+        run: tofu destroy -input=false -auto-approve -var "project=$PROJECT" -var "run=$RUN"
+
+  forges:
+    name: Forges (issue publishers against real repositories)
+    if: >-
+      inputs.suite != 'pull-request' && (
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.ref && !startsWith(github.ref, 'refs/tags/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      # The tests skip without a sandbox, which is right on a laptop and wrong here: a nightly job
+      # that skipped everything would be green and would have checked nothing.
+      - name: Drive the GitHub issue publisher against the sandbox
+        env:
+          SANDBOX_GITHUB_TOKEN: ${{ secrets.SANDBOX_GITHUB_TOKEN }}
+          SANDBOX_GITHUB_REPO: ${{ vars.SANDBOX_GITHUB_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SANDBOX_GITHUB_TOKEN" ] || [ -z "$SANDBOX_GITHUB_REPO" ]; then
+            echo "::error::SANDBOX_GITHUB_TOKEN (secret) and SANDBOX_GITHUB_REPO (variable) must both be set"
+            exit 1
+          fi
+          go test -tags integration -v -count=1 -timeout 15m -run 'TestLiveGitHub' ./pkg/publish/
+
+      # Runs whether or not the GitHub step passed, so one forge's failure does not hide the other's.
+      - name: Drive the GitLab issue publisher against the sandbox
+        if: ${{ success() || failure() }}
+        env:
+          SANDBOX_GITLAB_TOKEN: ${{ secrets.SANDBOX_GITLAB_TOKEN }}
+          SANDBOX_GITLAB_PROJECT: ${{ vars.SANDBOX_GITLAB_PROJECT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SANDBOX_GITLAB_TOKEN" ] || [ -z "$SANDBOX_GITLAB_PROJECT" ]; then
+            echo "::error::SANDBOX_GITLAB_TOKEN (secret) and SANDBOX_GITLAB_PROJECT (variable) must both be set"
+            exit 1
+          fi
+          go test -tags integration -v -count=1 -timeout 15m -run 'TestLiveGitLab' ./pkg/publish/
+
+      - name: Drive the Azure work-item publisher against the sandbox
+        if: ${{ success() || failure() }}
+        env:
+          SANDBOX_AZURE_TOKEN: ${{ secrets.SANDBOX_AZURE_TOKEN }}
+          SANDBOX_AZURE_ORG_URL: ${{ vars.SANDBOX_AZURE_ORG_URL }}
+          SANDBOX_AZURE_PROJECT: ${{ vars.SANDBOX_AZURE_PROJECT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SANDBOX_AZURE_TOKEN" ] || [ -z "$SANDBOX_AZURE_ORG_URL" ] || [ -z "$SANDBOX_AZURE_PROJECT" ]; then
+            echo "::error::SANDBOX_AZURE_TOKEN (secret), SANDBOX_AZURE_ORG_URL and SANDBOX_AZURE_PROJECT (variables) must all be set"
+            exit 1
+          fi
+          go test -tags integration -v -count=1 -timeout 15m -run 'TestLiveAzure' ./pkg/publish/
+
   # A red run on main has to reach a person.
   #
   # Requiring the suite on pull requests narrows how main goes red without closing it: two pull
@@ -436,10 +835,12 @@ jobs:
   # push, say) leaves its issue as it is, because not running says nothing about whether it is fixed.
   notify:
     name: A red suite on main raises an issue
-    needs: [integration, live, live-propose, airgapped]
+    needs: [integration, sealed, live, live-propose, airgapped, forges, cloud]
     # Not on pull requests: the author is looking at the failing check already, and an issue would
     # be telling them what their own screen says.
-    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      inputs.suite != 'pull-request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -467,6 +868,11 @@ jobs:
                 title: "The integration suite is failing on main",
                 why: "**This suite is the only place several behaviors are checked against real tools, real registries and a real cluster rather than against fixtures.** Every pull request runs it and it is required to pass, so main going red means something reached it that the gate on each branch did not catch: a merge race, a nightly run against an upstream image that moved, or a registry answering differently than it did an hour ago.",
               },
+              sealed: {
+                label: "sealed-red",
+                title: "The sealed scenarios are failing on main",
+                why: "**The sealed scenarios scan each fixture under test/integration/testdata/ecosystems in a container with no network, against advisory databases generated for them, and assert exact results.** Every pull request runs them and they are required to pass, so main going red means something reached main that the gate on each branch did not catch, usually a merge race between two changes that each passed alone.",
+              },
               live: {
                 label: "live-tier-red",
                 title: "The live tier is failing on main",
@@ -476,6 +882,16 @@ jobs:
                 label: "live-propose-red",
                 title: "The live tier cannot propose its drift on main",
                 why: "**The live tier found drift and could not open the pull request that records it.** The drift is in the run's `live-drift` artifact. The usual causes are a patch that no longer applies to main, or an installation token the release app could not mint.",
+              },
+              forges: {
+                label: "forges-red",
+                title: "The issue publishers are failing against a real forge",
+                why: "**The forges job drives each issue publisher against a sandbox repository on the forge itself.** The unit tests answer from a fake written to the forge's documentation, so a red run here means the forge no longer answers the way the fake does, or that the sandbox token has expired. The failing test names the field the forge dropped or refused, the state it would not take, or the write its issue list did not show in time.",
+              },
+              cloud: {
+                label: "live-cloud-red",
+                title: "The cloud control is failing against a real Google Cloud project",
+                why: "**The live cloud job applies misconfigured resources to the fixture project, scans it with Prowler as an identity that can read everything and one that can read none of its services, and destroys the resources.** The unit tests drive a fake Prowler, so a red run here means Prowler's output, its log or a permission name moved under the scanner, or that the fixture's identities stopped signing in. The failing step says which.",
               },
               airgapped: {
                 label: "air-gapped-red",

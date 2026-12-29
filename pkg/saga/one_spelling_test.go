@@ -37,25 +37,21 @@ func TestAHostTypeIsOneDraugrKnows(t *testing.T) {
 	}
 }
 
-func TestAnInfrastructureKindHasOneSpelling(t *testing.T) {
-	got := loadErr(t, "    infrastructure:\n      - kind: Kubernetes\n        ref: prod\n")
-	if !strings.Contains(got, `"Kubernetes" must be lowercase: kubernetes`) {
-		t.Errorf("error %q", got)
+// A label YAML reads as a number or a boolean keeps its text, in a descriptor and in a fragment
+// alike: labels are compared as text and never reach the verdict.
+func TestALabelKeepsItsText(t *testing.T) {
+	m, err := Load([]byte(oneSpellingBase + "    labels:\n      tier: 01\n      pci: true\n"))
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// A label YAML reads as a number or a boolean is refused with the quoted form to write, in a
-// descriptor and in a fragment alike.
-func TestALabelIsAString(t *testing.T) {
-	got := loadErr(t, "    labels:\n      tier: 1\n      team: payments\n")
-	if !strings.Contains(got, `labels.tier is 1, not a string: write tier: "1"`) {
-		t.Errorf("error %q", got)
+	if got := m.Components[0].Labels; got["tier"] != "01" || got["pci"] != "true" {
+		t.Errorf("labels = %v, want tier 01 and pci true as written", got)
 	}
-	if got := loadErr(t, "    labels:\n      tier: \"1\"\n"); got != "" {
-		t.Errorf("a quoted label was refused: %s", got)
+	f, err := LoadFragment([]byte("components:\n  - name: w\n    labels:\n      tier: 1.10\n"), "f.yaml")
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err := LoadFragment([]byte("components:\n  - name: w\n    labels:\n      pci: true\n"), "f.yaml")
-	if err == nil || !strings.Contains(err.Error(), `pci: "true"`) {
-		t.Errorf("fragment: %v", err)
+	if got := f.Components[0].Labels["tier"]; got != "1.10" {
+		t.Errorf("fragment label = %q, want 1.10", got)
 	}
 }

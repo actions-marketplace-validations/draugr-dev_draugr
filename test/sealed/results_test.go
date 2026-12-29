@@ -300,7 +300,7 @@ func TestInit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "draugr.saga.yaml")
 	writeFixture(t, path, "project: demo\nrelease:\n  version: \"1.0\"\nconfig:\n  controllers:\n    sca:\n      enabled: true\n    sast:\n      enabled: true\n    iac:\n      enabled: false\ncomponents:\n  - name: demo\n    repositories:\n      - url: .\n")
-	got, err := ObserveInit(path)
+	got, err := ObserveInit(path, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestInit(t *testing.T) {
 		"  controls:\n    sast:\n      enabled: true\n      gosec:\n        enabled: true\n      semgrep:\n        enabled: false\n"+
 		"components:\n  - name: demo\n    repositories:\n      - url: .\n        ignore: [web/]\n"+
 		"  - name: web\n    repositories:\n      - url: .\n        paths: [web]\n")
-	got, err = ObserveInit(path)
+	got, err = ObserveInit(path, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestInit(t *testing.T) {
 	writeFixture(t, path, "project: demo\nconfig:\n  controls:\n    sca:\n      enabled: true\ncomponents:\n  - name: demo\n"+
 		"    repositories:\n      - url: .\n    # hosts:\n    #   - name: api\n    #     url: https://api.example.com\n"+
 		"    #     type: api\n    #     spec:\n    #       path: ./openapi.yaml\n")
-	got, err = ObserveInit(path)
+	got, err = ObserveInit(path, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,8 +357,23 @@ func TestInit(t *testing.T) {
 		t.Errorf("problems = %v, want the spec named", p)
 	}
 
+	// A descriptor that sets config.detect turns on what the files in the directory init ran in call
+	// for, which is what a scan of it runs.
+	writeFixture(t, filepath.Join(dir, "go.mod"), "module demo\n\ngo 1.22\n")
+	writeFixture(t, filepath.Join(dir, "main.go"), "package main\n")
+	writeFixture(t, path, "project: demo\nconfig:\n  detect: true\ncomponents:\n  - name: demo\n    repositories:\n      - url: .\n")
+	got, err = ObserveInit(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp = InitExpectation{Controls: []string{"sast", "sca", "secrets"}, Scanners: []string{"sast.gosec"},
+		Reachability: []string{"govulncheck"}, Components: []ComponentExpectation{{Name: "demo", Repositories: []string{"."}}}}
+	if p := CheckInit(exp, got); len(p) != 0 {
+		t.Errorf("a detect descriptor reported %v", p)
+	}
+
 	writeFixture(t, path, "project: [\n")
-	if _, err := ObserveInit(path); err == nil || !strings.Contains(err.Error(), "does not load") {
+	if _, err := ObserveInit(path, dir); err == nil || !strings.Contains(err.Error(), "does not load") {
 		t.Errorf("err = %v", err)
 	}
 	_ = os.Remove(path)
@@ -401,5 +416,46 @@ func TestCheckHoldsTheSuppression(t *testing.T) {
 	}
 	if len(problems) != 2 {
 		t.Errorf("problems = %v, want the active finding missing and the suppressed one unexpected", problems)
+	}
+}
+
+func TestCheckHoldsWhereAFindingIsCounted(t *testing.T) {
+	// A copy of a flaw another scanner's finding is counted for carries the scanner it is counted
+	// under. An expectation naming it holds the copy to it; one that names none accepts the copy
+	// counted or not, as an annotation does.
+	const reported = `{"runs":[{"results":[
+ {"ruleId":"DS-0002","locations":[{"physicalLocation":{"artifactLocation":{"uri":"Dockerfile"},"region":{"startLine":1}}}],
+  "properties":{"tool":"Trivy","control":"iac","correlation":{"alsoFoundBy":[{"tool":"Semgrep OSS"}]}}},
+ {"ruleId":"missing-user","locations":[{"physicalLocation":{"artifactLocation":{"uri":"Dockerfile"},"region":{"startLine":5}}}],
+  "properties":{"tool":"Semgrep OSS","control":"sast","correlation":{"countedUnder":"Trivy"}}}
+]}]}`
+	got, err := Observe([]byte(reported))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].CountedUnder != "" {
+		t.Errorf("the counted copy read as counted under %q", got[0].CountedUnder)
+	}
+	if want := "sast Semgrep OSS missing-user at Dockerfile:5 (counted under Trivy)"; got[1].String() != want {
+		t.Errorf("finding = %q, want %q", got[1], want)
+	}
+	exp := Expected{Findings: []FindingExpectation{
+		{Control: "iac", Rule: "DS-0002", Location: "Dockerfile:1"},
+		{Control: "sast", Rule: "missing-user", Location: "Dockerfile:5", CountedUnder: "Trivy"},
+	}}
+	if problems, err := Check(exp, nil, got); err != nil || len(problems) != 0 {
+		t.Fatalf("a matching scan reported %v (%v)", problems, err)
+	}
+	exp.Findings[1].CountedUnder = ""
+	if problems, err := Check(exp, nil, got); err != nil || len(problems) != 0 {
+		t.Errorf("an expectation naming no scanner refused the counted-under copy: %v (%v)", problems, err)
+	}
+	exp.Findings[1].CountedUnder = "KICS"
+	problems, err := Check(exp, nil, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 2 {
+		t.Errorf("problems = %v, want the copy under KICS missing and the one under Trivy unexpected", problems)
 	}
 }

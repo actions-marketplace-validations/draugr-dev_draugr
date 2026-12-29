@@ -74,13 +74,13 @@ The plugin and the binary update separately:
 | Tool | What it answers |
 | --- | --- |
 | `list_controls` | Which controls exist, what each checks, which scanner backs it |
-| `get_saga_schema` | The descriptor schema **this build** enforces, for writing a Saga correctly |
+| `get_saga_schema` | The descriptor schema **this build** enforces, one field at a time, for writing a Saga correctly |
 | `validate_saga` | Whether a descriptor is valid, by path or by content, and why not |
 | `propose_saga` | The descriptor `draugr init` would write for a directory, and the descriptors it already holds; writes nothing |
 | `check_tools` | Which scanners are present, what's missing, and the command that fixes it |
 | `feeds_status` | Whether each feed (KEV, EPSS, the Go vulnerability database) is cached and current, and the command that fetches any missing or stale one |
 | `summarize_report` | An existing `results.sarif`, ranked by priority, each finding carrying its remediation and what to upgrade to |
-| `fix_list` | The same report as **things to do**, most urgent first, each saying how many findings it clears and which release clears them |
+| `fix_list` | The same report as **things to do**, one list per kind of work, each most urgent first, each action saying how many findings it clears, which release clears them and what it ranks by |
 | `explain_rule` | What a rule means and how to fix it, from the report the scan already wrote |
 | `diff_reports` | What a change introduced and resolved, and whether a pull-request gate would fail |
 | `list_surveyors` | What can be discovered, and what each surveyor reads |
@@ -119,10 +119,22 @@ judgement about what to do sits with the reader, human or otherwise.
 
 ## The verdict states its own scope
 
-A `scan` result names the controls that ran, any surface your descriptor declares that no enabled
-control looked at, the dependency files no scanner took packages from, and the classes a
-control-based scan does not cover at all, trust boundaries, build-context hygiene, how credentials
-reach a subprocess, protocol assumptions:
+A `scan` result names:
+
+- the controls that ran
+- any surface your descriptor declares that no enabled control looked at
+- the files no scanner read: dependency files no scanner took packages from, Terraform files
+  calling a module no scanner loaded, and files the secrets scanner skipped
+- under `notChecked`, the files that called for a scanner `config.detect` turned on and this machine
+  cannot run, such as a `go.mod` on a machine without Go, each with what is missing. The scan turns
+  that scanner off and passes or fails on the rest, as `draugr scan` does. A scanner your descriptor
+  names still fails its control when it cannot run.
+- under `failedCaveats`, the caveats of a kind
+  [`config.gate.failOnCaveats`](../reference/saga-schema.md#configgate) lists, each with its
+  component, kind and why. One is enough to fail the verdict, as it fails `draugr scan`, even with
+  no finding over the gate.
+- the classes a control-based scan does not cover at all: trust boundaries, build-context hygiene,
+  how credentials reach a subprocess, protocol assumptions
 
 ```json
 {
@@ -143,32 +155,48 @@ your verdict, and spends its attention on the design questions no scanner comput
 
 ## Evidence
 
-Each finding from `scan`, `summarize_report` and `diff_reports` carries the evidence behind its
-rank as fields: the exploitability signal that raised it, a reachability analyzer's verdict with
-one call path, and the other scanners that reported the same flaw. A finding that a recorded
-decision took out of the ranking comes back in `accepted`, never in `findings`, with who decided,
-why, until when, and whether the analysis was this project's or a supplier's VEX statement.
-`suppressed` is the full count and `accepted` is capped at `limit`. `feeds` names the
-exploitability datasets the scan consulted, dated, and marks any older than the scan's `maxAge`.
+Each finding from `scan`, `summarize_report` and `diff_reports` carries two severities.
+`rankedSeverity` is the severity the finding was ranked at, after the control's minimum severity and
+every signal, which the report prints and a severity gate such as `--fail-on high` or `failOnNew`
+judges ([how the gate decides](../concepts/verdict-and-gating.md)). `severity` is the scanner's own
+rating, before the control's minimum severity or any signal moved it. A leaked credential its scanner rated `medium` carries
+`severity: medium`, `severityFloor: high` and `rankedSeverity: high`, and fails a gate set to
+`high`. `counts` tallies findings by `rankedSeverity`.
+
+A finding also carries the evidence behind its rank as fields: `severityFloor` where the control's
+floor raised the scanner's rating, the exploitability signal that raised it, a reachability
+analyzer's verdict with one call path, and the other scanners that reported the same flaw. A
+finding that a recorded decision took out of the ranking comes back in `accepted`, never in
+`findings`, with why, until when, the file and line that record the decision, and whether the
+analysis was this project's or a supplier's VEX statement. The git history of a descriptor rule's line records who wrote it, and
+`report.json` carries that history in `descriptor.exclusions[].gitHistory`. `suppressed` is the
+full count and `accepted` is capped at `limit`. `feeds` names the exploitability datasets the scan
+consulted, dated, and marks any older than the scan's `maxAge`.
+The scan reads those datasets from the feed cache and never fetches them, whether
+`config.exploitability` says `cache` or `auto`. A feed the cache does not hold fails the call, and
+the error names the `draugr feeds update` command that fetches it.
 An empty `feeds` means no finding was checked against KEV or EPSS. `next` names the first thing to
-do.
+do, quoting the title of an action in `fix_list`: of the first action at or above `minPriority` in
+each list, the one with the highest priority, the earlier list on a tie. Where the action's
+exploitation signal comes from KEV or EPSS, `next` ends with `and leads because <rule> is on KEV` or
+`has EPSS 0.87`.
 
 ```json
 {
   "findings": [{
-    "priority": "P1", "severity": "high", "ruleId": "CVE-2021-44228",
+    "priority": "P1", "severity": "high", "rankedSeverity": "critical", "ruleId": "CVE-2021-44228",
     "location": "api/pom.xml:12", "action": "upgrade", "fixedVersion": "2.17.1",
     "escalation": {"from": "high", "to": "critical", "signal": "kev",
-                   "detail": "on CISA's Known Exploited Vulnerabilities list", "asOf": "2026-09-24"},
+                   "detail": "on KEV", "asOf": "2026-09-24"},
     "alsoFoundBy": ["grype"]
   }],
   "accepted": [{
-    "ruleId": "CVE-2023-0001", "severity": "medium", "location": "api/pom.xml",
-    "justification": "test scope only", "acceptedBy": "sec@example.com", "expires": "2026-12-31",
+    "ruleId": "CVE-2023-0001", "severity": "medium", "rankedSeverity": "medium", "location": "api/pom.xml",
+    "justification": "test scope only", "expires": "2026-12-31",
     "origin": "saga", "source": "fragments/api.saga.yaml"
   }],
   "feeds": [{"signal": "epss", "asOf": "2026-09-01", "stale": true, "entries": 2, "threshold": 0.5}],
-  "next": "Start with CVE-2021-44228 in api/pom.xml:12: upgrade log4j-core to 2.17.1. Then scan again to confirm it is gone."
+  "next": "Start with \"Upgrade log4j-core 2.14.1 → 2.17.1\" in api/pom.xml:12, which clears 1 finding and leads because CVE-2021-44228 is on KEV. Then scan again to confirm it is gone."
 }
 ```
 
@@ -185,8 +213,16 @@ the exact command that fixes it:
 }
 ```
 
-Given a descriptor it narrows to what that descriptor actually needs, so a Saga enabling only
-`sca` doesn't demand Semgrep.
+Given a descriptor, it checks the tools `draugr doctor` requires for it:
+
+- the scanner each enabled control selects, so `semgrep` and not `gosec` for a descriptor that
+  selects Semgrep for `sast`;
+- `git`, for a repository;
+- `syft`, when `config.sbom` is on.
+
+A tool needed only by a scanner that `config.detect` turned on is marked `optional`, as `draugr
+doctor` marks it, and is never in `missing`: without it, the scan names that scanner's files as not
+checked.
 
 **There is no install tool, deliberately.** Installing binaries is a write to your machine, and your
 assistant's client already has a permission model for running commands, one you already understand
@@ -198,7 +234,7 @@ The other commands with no tool follow the same line:
 
 | Command | Why it has no tool |
 | --- | --- |
-| `draugr tools install`, `draugr self-update` | Replace binaries on your machine |
+| `draugr tools install`, `draugr tools uninstall`, `draugr self-update` | Add, replace or remove binaries on your machine |
 | `draugr feeds update` | Downloads datasets and writes them to your cache for every project on the machine |
 | `draugr config` | Holds settings and credentials shared by every project on the machine, not the one the assistant is working in |
 | `draugr classify` | Records a component's exposure and criticality, which come from how your organization runs it and cannot be read from the code |
@@ -222,12 +258,14 @@ draugr mcp --scan=always   # never asks
 draugr mcp --scan=off      # the tool isn't offered
 ```
 
-Under `effects`, a scan asks first when either of these holds:
+Under `effects`, a scan asks first when any of these holds:
 
 - a planned scanner declares an [effect](../reference/saga-schema.md#configalloweffects): it probes
   a live host, sends data to a third party, changes something, or needs elevated access
 - a publisher delivers the report off this machine. `file` writes a local directory; every other
   kind sends the report to a service somebody else operates
+- the descriptor enables [dependency health](../reference/saga-schema.md#dependency-health-configdependencyhealth),
+  which sends package URLs to api.deps.dev
 
 A scan of repositories with read-only controls and a `file` publisher runs without a prompt.
 
@@ -241,7 +279,7 @@ Draugr wants to scan app.saga.yaml.
 Controls: dast, tls, over 1 component.
 
 These do more than read:
-  draugr-tls (network): opens TLS connections to the endpoint, one handshake per protocol version tested
+  draugr-tls (network): opens TLS connections to the endpoint, one handshake per protocol version tested, retries without a post-quantum key exchange when one offering TLS 1.3 fails, one per weak cipher-suite family (RC4, 3DES, RSA key exchange, CBC), plus one offering insecure cipher suites if the endpoint refuses the current ones
   nuclei (network): sends probe traffic to the endpoint, which is lawful only against systems you own or have written permission to test
 
 This sends traffic to a live service you have declared: draugr-tls, nuclei. Only approve it for a host you are authorized to probe.
@@ -263,7 +301,7 @@ command that runs it outside the assistant:
 
 ```
 scan needs your approval, but this client can't prompt for it (no elicitation support). This scan does more than read a local copy:
-  draugr-tls (network): opens TLS connections to the endpoint, one handshake per protocol version tested
+  draugr-tls (network): opens TLS connections to the endpoint, one handshake per protocol version tested, retries without a post-quantum key exchange when one offering TLS 1.3 fails, one per weak cipher-suite family (RC4, 3DES, RSA key exchange, CBC), plus one offering insecure cipher suites if the endpoint refuses the current ones
   nuclei (network): sends probe traffic to the endpoint, which is lawful only against systems you own or have written permission to test
 Run it outside the assistant with `draugr scan app.saga.yaml`.
 ```
@@ -282,8 +320,12 @@ Every other tool reads, and is safe to call freely.
 
 ### The scan honors your reports and publishers
 
-A scan through MCP runs the descriptor's `config.publishers` exactly as
-`draugr scan` does, and the result names where each one landed:
+A scan through MCP reads the `draugr.config.yaml` that `draugr scan` reads in the server's working
+directory, or the file `--config` or `DRAUGR_CONFIG` names, and refuses a malformed one with the same
+error. The `scan` tool takes no flags, so its `scan.jobs`, `scan.limitToolThreads`,
+`scan.shareWorkers` and `scan.toolMemory` are how to set what `--jobs`, `--limit-tool-threads`,
+`--share-workers` and `--tool-memory` set for `draugr scan`. It runs the descriptor's `config.publishers` exactly as `draugr scan` does, and
+the result names where each one landed:
 
 ```json
 { "verdict": "fail", "delivered": ["file: out/reports"] }
@@ -297,8 +339,30 @@ gone. A saved SARIF file is something your assistant can point you at, or read b
 `fix_list` answers "what should I do?", one row per remediation rather than per finding, because one
 change usually clears many, and each row names the release to move to. Eight vulnerabilities in one
 library are one upgrade, and every vulnerable package inside an image somebody else publishes is one
-newer image. It uses the same grouping `draugr scan --view actions` prints, so an assistant and a
-terminal cannot describe the same report differently.
+newer image. It returns the lists `draugr scan --view actions` prints, one per
+[kind of work](../concepts/what-to-fix-first.md), from the same grouping, so an assistant and a
+terminal cannot describe the same report differently. Each row is an
+[action as `report.json` carries it](../reference/report-schema.md#what-each-action-carries), without
+the list of findings under it, and carries the keys it ranks by: `exploitation`, the CVE on KEV
+whether or not KEV raised it, or else the CVE EPSS raised, and `severity`, the worst ranked severity,
+with `severityFrom` where a minimum severity, KEV, EPSS or reachability analysis moved it.
+
+The lists are in a fixed order of kind, which [says nothing about
+urgency](../concepts/what-to-fix-first.md), so a reply names the head of each list that applies.
+Every action in every list is returned; the console shows three per list. `limit` caps each list
+except `image`, which is never cut.
+
+`kind` returns one of the lists: `image`, `bump`, `code`, `infrastructure`, `credential`, `wait` or
+`decide`. `limit` then applies to that list, and `totalActions` and `totalClears` count it. Any
+other value is an error naming the valid kinds.
+
+| Field | What it counts |
+|---|---|
+| `lists[].totalActions` | actions in that list, returned or not |
+| `lists[].totalClears` | findings that list's actions clear between them, each counted once |
+| `clears` | findings the rows returned clear between them, each counted once |
+| `totalActions` | actions in every list, returned or not |
+| `totalClears` | findings every action clears between them, each counted once |
 
 `explain_rule` answers "what does this mean and what do I change?". The remediation the scanner
 published is already in the report, so an assistant should read it rather than fetch a rule's help
@@ -347,6 +411,10 @@ The assistant could run Trivy and Semgrep itself. Three things it won't get that
 This is where `get_saga_schema` earns its place. The schema comes from the binary you have
 installed, not from the web, so it matches what will actually be enforced, and it rejects unknown
 keys, which means a hallucinated field name fails loudly rather than being ignored.
+
+It answers one field at a time. Asked for `components.exposure`, it returns what exposure means and
+the values it takes; asked for nothing, it returns an outline of every field, one line each, to
+choose from.
 
 A sensible loop: `list_controls` to see what exists → write the descriptor →
 `validate_saga` with the content before writing it to disk.

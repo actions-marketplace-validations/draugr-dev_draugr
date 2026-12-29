@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "python-uv",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./python-uv\"]",
+              "repositoryScopes": "[{\"url\":\"./python-uv\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./python-uv",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "python-uv",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "uv",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./python-uv",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

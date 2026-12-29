@@ -4,16 +4,20 @@
 package report
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"path"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/draugr-dev/draugr/internal/english"
+	"github.com/draugr-dev/draugr/internal/nonshipping"
 	"github.com/draugr-dev/draugr/pkg/ci"
 	"github.com/draugr-dev/draugr/pkg/engine"
+	"github.com/draugr-dev/draugr/pkg/exploit"
 	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/prioritization"
@@ -75,6 +79,9 @@ type Data struct {
 	//
 	// Nil for a scan with no descriptor, which is a real case and not an error.
 	Descriptor *skald.DescriptorRef
+	// Policy is what the run's pre-flight learned of the organization's policy, nil where the
+	// descriptor publishes to no draugr-api server or the run did not ask.
+	Policy *skald.PolicyCheck
 	// CI is the job the scan ran in, and nil outside one.
 	//
 	// It exists once, in the process doing the work, and is gone when that process exits. A
@@ -88,27 +95,83 @@ type Data struct {
 	// it was measured against, the same gap that suppression closes for findings, where the question
 	// is never "did the scanner run" but "who decided this was acceptable".
 	Gate GateSettings
+	// Requested is the scope as the caller asked for it, before labels, exposure and criticality
+	// were resolved to component names. Scope holds the resolved form, which changes whenever a
+	// component gains or loses a label; anything keyed on what was asked for reads this one.
+	Requested engine.Scope
+	// Incomplete reports a run that failed because a scanner could not finish: an error nothing
+	// waived, or a waivable one without --allow-scan-errors. The verdict already says fail; this
+	// says the failure is about what was not looked at.
+	Incomplete bool
+	// Labels holds each declared component's labels by component name, with an entry for every
+	// component the descriptor declares, labeled or not. A publisher covering part of a run by
+	// label reads it, and report.json carries it as componentLabels; the reports a person reads do
+	// not.
+	Labels map[string]map[string]string
 
 	// View is what the report shows and how densely, one setting rather than two that have to be
 	// combined. The zero value is ViewFindings.
 	View View
 	// Uncovered is what this descriptor declares and no enabled control examines.
 	Uncovered []Gap
+	// Unexamined are the files that called for a scanner this machine cannot run, on a run whose
+	// controls were read off its repositories, which turned that scanner off. Each is a not-checked
+	// caveat.
+	Unexamined []Unexamined
+	// Found is what a run read from its repositories to turn its controls on, a row per kind of
+	// file: a run with no descriptor, or one whose descriptor sets config.detect. Nil for a run whose
+	// descriptor names its controls itself. The report does not read the tree; the caller that did
+	// passes what it found.
+	Found []Found
+	// FailOnCaveats is the kinds of caveat the gate fails the run on, as gate.failOnCaveats or
+	// --fail-on-caveats set them. A caveat of a listed kind is reported with the errors.
+	FailOnCaveats []saga.CaveatKind
+	// FailOnCaveatsFrom names the setting that listed them, config.gate.failOnCaveats or
+	// --fail-on-caveats, so the caveats block can say where to change it.
+	FailOnCaveatsFrom string
 	// Suggestions are the things this particular run makes worth trying, decided by the caller
 	// because they depend on how it was invoked rather than on what it found.
 	Suggestions []Suggestion
+	// ReportsDir is the directory this run writes its report files into, as -o names it, and empty
+	// where it writes none. Reports are the formats it writes there. The console reads both to offer
+	// the HTML report where it cut a block short, naming only the flags the run lacks.
+	ReportsDir string
+	Reports    []string
+	// PublishedSARIF is the file a `file` publisher writes this run's full SARIF to, on a run with
+	// no -o that publishes, and empty otherwise. The console is rendered before those publishers
+	// write, so the caller names it from the descriptor, and the `draugr explain` row hands it over
+	// rather than sending the reader to a folder this run did not write.
+	PublishedSARIF string
+	// Published are the runs the draugr-api servers recorded, set once the run has gone to them and
+	// empty where it went to none. The report a server receives is rendered before it is recorded,
+	// so only what this machine shows and writes afterwards can name them.
+	Published []PublishedRun
+	// Publishing names where the run's other publishers deliver its reports, as the descriptor
+	// names each destination, and is empty where none will. They deliver once the console is
+	// printed, so the caller names them from the descriptor, and one that cannot deliver logs why.
+	// Only the verdict view prints them, as the place its findings went.
+	Publishing []string
 	// Unclassified reports that no component declares exposure or criticality.
 	//
 	// A caveat on every band in the report: with nothing declared, each component is read as public
-	// and critical, which is the most severe reading, so the bands rank severity alone. A reader
-	// who does not know that is reading a ranking as though it described their application.
+	// and critical, which is the most severe reading. A reader who does not know that is reading a
+	// ranking as though it described their application.
 	Unclassified bool
+	// NoDescriptor reports that the run read no descriptor and scanned what the tree called for,
+	// as `draugr scan` does with no draugr.saga.yaml. Such a reader has no descriptor and no config,
+	// so a line naming one of their keys points at a file they do not have: the report says what
+	// the run did in other words, and offers `draugr init`, which writes the file.
+	NoDescriptor bool
 	// Generated and Version stamp a report with when it ran and what produced it. A report
 	// offered as evidence has to answer both; a reader who cannot tell whether they are looking
 	// at today's scan or last quarter's has nothing they can rely on. Zero values are omitted,
 	// so a caller that does not set them still renders a valid report.
 	Generated time.Time
 	Version   string
+	// Commit is the commit the Draugr binary was built from, empty when it was not stamped. A
+	// version alone does not identify a development build, and those produce most runs of an
+	// unreleased change.
+	Commit string
 	// VEX names the author and product for the "vex" format. Nil falls back to the release,
 	// which is enough for a valid document and not enough for a publishable one.
 	VEX *saga.VEXConfig
@@ -133,10 +196,21 @@ type Data struct {
 	// But a report that cannot say which build produced its findings cannot be reproduced, so the
 	// answer is to record it.
 	Tools []ToolBuild
-	// UnattributedFindings counts findings that belong to no component, a project-scoped control like
-	// `infrastructure` produces them. Reported alongside the component breakdown, because a breakdown
+	// UnattributedFindings counts findings that belong to no component, which a project-scoped
+	// control produces. Reported alongside the component breakdown, because a breakdown
 	// that silently omits them makes the parts look like the whole.
 	UnattributedFindings int
+	// AcceptedErrors is a run whose scan errors --allow-scan-errors accepted, which passes covering
+	// less than it was asked to.
+	AcceptedErrors bool
+	// Change draws the run's comparison with its base, on a run the gate on new findings judged.
+	// Nil on any other run, and the console then prints the scan's own layout.
+	Change ChangeView
+	// Declared is where each image the run scanned is declared in the repository it ran in, as
+	// ImageDeclarations finds it. The copy of the report that goes to code scanning places a finding
+	// on an image there; every other report keeps the image reference as its location. Nil where the
+	// caller found none, and a finding on an image then goes to code scanning with no location.
+	Declared sarif.Declarations
 }
 
 // ToolBuild is the build of one external scanner, as this run found it.
@@ -166,11 +240,48 @@ type Gap struct {
 	Controls []string
 }
 
-// UncoveredColumns are the column names the "Not checked" block is headed with.
+// Unexamined is a set of files that called for a scanner the machine running the scan cannot run.
 //
-// Exported so `doctor` renders the same block as the scan report rather than a second one. The two
-// answer the same question and diverging would leave a reader comparing them with no way to tell
-// which is stale.
+// Only a run whose controls were read off its repositories has them: one with no descriptor, or
+// one whose descriptor sets config.detect. A scanner a descriptor names that cannot run is an error,
+// because somebody asked for it. One the files chose is reported as what went unexamined rather
+// than failing over a tool nobody asked for.
+type Unexamined struct {
+	// Component holds the files.
+	Component string
+	// Files are the files that called for the scanner, joined into one list for a reader, which may
+	// name only the first of them.
+	Files string
+	// Paths are the same files, every one by its own path.
+	Paths []string
+	// Why names what the machine is missing, and the command that installs it where Draugr can.
+	Why string
+}
+
+// Found is one kind of file a run read from its repositories to turn its controls on: its kind, the
+// files, and what the run did with them.
+type Found struct {
+	// Kind names what was found, an ecosystem or a kind of file: go, copied JavaScript, Dockerfile.
+	Kind string
+	// Files are the files, joined into one list.
+	Files string
+	// Paths are the same files, every one of them, from which a console too narrow for Files cuts
+	// a shorter list.
+	Paths []string
+	// Did is what the run did with them: the controls and scanners it turned on, and each one it
+	// left off, written `<name> off`.
+	Did string
+}
+
+// uncoveredColumns label the two vocabularies doctor's "Not checked" block puts side by side.
+//
+// A surface is a word the reader wrote in their own descriptor and a control is a word from
+// Draugr's, and for `images`, `hosts` and `repositories` they are spelled the same. Unlabeled and
+// adjacent they read as one word repeated, and `api images … images` says nothing about which is
+// which.
+var uncoveredColumns = []string{"Component", "Surface", "Controls off"}
+
+// UncoveredColumns are the column names doctor's "Not checked" block is headed with.
 func UncoveredColumns() []string { return append([]string{}, uncoveredColumns...) }
 
 // Suggestion is something a reader may try, and the reason it is worth trying.
@@ -215,7 +326,45 @@ const (
 	// For a reader who already knows what they are looking at and is asking how much there is, and
 	// for a consumer that parses rather than reads.
 	ViewCompact View = "compact"
+	// ViewVerdict is the verdict, the count in each band and where the findings went, and no
+	// finding: no rule, location, package or message.
+	//
+	// For a log somebody other than the people who can fix the findings can read, such as a public
+	// repository's CI log. It changes only what the console prints: json, sarif and every file a run
+	// writes or publishes are the findings view's, so code scanning still receives every finding.
+	ViewVerdict View = "verdict"
 )
+
+// Filed is d as a report written to a file or delivered by a publisher is rendered from: under
+// --view verdict, the findings view, and otherwise d. The verdict view keeps findings out of a log;
+// a file is read by whoever the run hands it to, and a report that left them out would read as a
+// scan that found none, which code scanning, for one, takes as every alert fixed.
+func (d Data) Filed() Data {
+	if d.View == ViewVerdict {
+		d.View = ViewFindings
+	}
+	return d
+}
+
+// Views lists every view, the default first. The one list `draugr config validate` checks
+// `output.view` against and the config schema offers, so the two cannot name different sets.
+func Views() []View { return []View{ViewFindings, ViewActions, ViewCompact, ViewVerdict} }
+
+// Summary is one line on what the view shows, for a schema or a list of choices. "" for a name that
+// is not a view.
+func (v View) Summary() string {
+	switch v {
+	case ViewFindings:
+		return "A row per finding, with what argued with its band underneath."
+	case ViewActions:
+		return "A row per thing to do, each saying how many findings it clears."
+	case ViewCompact:
+		return "One line per finding."
+	case ViewVerdict:
+		return "The verdict, the count in each band and where the findings went, naming no finding."
+	}
+	return ""
+}
 
 // RepositoryProvenance is one repository as this run read it.
 //
@@ -278,6 +427,41 @@ type ComponentVerdict struct {
 	// established. The same reasoning already keeps a component the scope excluded out of the pass
 	// list; a component the scan could not reach is the same situation arrived at later.
 	Unscanned []engine.Unscanned
+	// FailedCaveats are this component's caveats of a kind gate.failOnCaveats lists. Like a finding
+	// past the gate, each fails the component, which reads FAIL unless the run accepts its errors.
+	FailedCaveats []FailedCaveat
+}
+
+// Errored reports whether a target of this component went unread by every scanner, which leaves it
+// without a verdict the gate accepts. ERROR means that and nothing else: a caveat that fails the
+// run is a reason to FAIL, said by the caveat block, rather than a scanner that broke.
+func (c ComponentVerdict) Errored() bool { return len(c.Unscanned) > 0 }
+
+// componentFails reports whether a component reads FAIL: a finding past the gate, or a caveat of
+// its that fails the run. Under --allow-scan-errors a caveat fails nothing, so only findings count.
+func componentFails(d Data, c ComponentVerdict) bool {
+	return c.Verdict == norn.Fail || len(c.FailedCaveats) > 0 && !d.AcceptedErrors
+}
+
+// classHalf is one half of a component's classification, exposure or criticality, as the ranking
+// read it.
+type classHalf struct {
+	// Value is the level the component's findings were ranked with.
+	Value string
+	// Assumed marks a half the descriptor did not declare, so Value is the level the ranking put
+	// in its place.
+	Assumed bool
+}
+
+// rankedClass returns the exposure and criticality a component's findings were ranked with.
+//
+// Read through prioritization rather than restated here, so the classification a reader sees is
+// the one the bands beside it were computed from. A copy of the fallback in this package would be a
+// second rule free to drift from the first.
+func rankedClass(c ComponentVerdict) (exposure, criticality classHalf) {
+	e, assumedE := prioritization.RankedExposure(saga.Exposure(c.Exposure))
+	cr, assumedC := prioritization.RankedCriticality(saga.Criticality(c.Criticality))
+	return classHalf{Value: string(e), Assumed: assumedE}, classHalf{Value: string(cr), Assumed: assumedC}
 }
 
 // Reporter renders Data in one format.
@@ -302,11 +486,13 @@ var formatSummaries = map[string]string{
 	"evidence": "The console report plus what makes it defensible: tools, revisions, and what each control measured against.",
 	"html":     "A self-contained page, for attaching to a ticket or an audit.",
 	"json":     "The whole run as one document, for a platform or a script.",
-	"junit":    "One failed test per finding, for a CI test panel.",
+	"junit":    "One failed test per finding, or per new finding that met a gate on new findings, and one test in error per control with a scan error, for a CI test panel.",
 	"markdown": "The report as prose and tables, for a merge request comment or a wiki.",
 	"sarif":    "SARIF 2.1.0, which code scanning and editors read.",
 	"template": "Your own layout, from --template or --template-file.",
 	"vex":      "An OpenVEX document saying which vulnerabilities apply to this product.",
+
+	CodeScanningFormat: "The sarif report as GitHub code scanning accepts it, for an upload-sarif step: a finding on an image is on the line that declares it, and one with no file, such as a host's, has no location.",
 
 	"gitlab-codequality":         "GitLab Code Quality: every finding, in the merge request, on any tier.",
 	"gitlab-sast":                "GitLab's own security schema, for its Vulnerability Report. A build artifact rather than an upload.",
@@ -331,6 +517,8 @@ var reporters = map[string]Reporter{
 	"json":     jsonReporter{},
 	"sarif":    sarifReporter{},
 	"vex":      vexReporter{},
+
+	CodeScanningFormat: codeScanningReporter{},
 
 	// GitLab's own schemas. Delivered as build artifacts the runner collects, which is why they are
 	// reporters and not a publisher. GitLab has no endpoint to upload to.
@@ -382,6 +570,8 @@ var documentFormats = map[string]bool{
 	"gitlab-container-scanning":  true,
 	"evidence":                   true,
 	"gitlab-cyclonedx":           true,
+	// Uploaded from a path. `--format sarif` is the SARIF to print.
+	CodeScanningFormat: true,
 }
 
 // StreamFormat reports whether a format may be written to stdout, and if not, why.
@@ -427,13 +617,29 @@ func (jsonReporter) Render(w io.Writer, d Data) error {
 }
 
 // JSONProvenance is what produced the run, as the JSON document records it: the descriptor, the CI
-// job and the gate.
+// job, the gate and the Draugr build.
 //
-// One function for every path that writes the document, the -o artifact and the reporter a
-// publisher uses, so a report.json on disk and the same run's --format json cannot record
-// different provenance.
+// One function for every path that writes the document, the -o artifact, --format json and the
+// reporter a publisher uses, so the same run cannot record different provenance depending on
+// where it was sent. A platform receiving the document by publisher reads the build from it to
+// know which Draugr produced the run.
 func (d Data) JSONProvenance() skald.Provenance {
-	return skald.Provenance{Descriptor: d.Descriptor, CI: d.CI, Gate: d.Gate.skald()}
+	gate := d.Gate.skald()
+	gate.FailOnCaveats = d.FailOnCaveats
+	p := skald.Provenance{Descriptor: d.Descriptor, CI: d.CI, Gate: gate, Policy: d.Policy, FailedCaveats: FailedCaveats(d), ComponentLabels: d.Labels}
+	p.NotChecked, p.UnboundImports = caveatsOfKinds(d)
+	for _, f := range d.Found {
+		p.Found = append(p.Found, skald.Found{Kind: f.Kind, Paths: f.Paths, Did: f.Did})
+	}
+	reports := make(map[string]sarif.Report, len(d.Run.Controls))
+	for name, cr := range d.Run.Controls {
+		reports[name] = cr.Report
+	}
+	p.Actions = ActionsFor(reports)
+	if d.Version != "" || d.Commit != "" {
+		p.Build = &skald.Build{Version: d.Version, Commit: d.Commit}
+	}
+	return p
 }
 
 // JSONFeeds is the exploitability data the run was ranked against, as the JSON document records it.
@@ -473,6 +679,38 @@ type sarifReporter struct{}
 func (sarifReporter) Format() string { return "sarif" }
 func (sarifReporter) Render(w io.Writer, d Data) error {
 	return skald.WriteSARIFNarrowed(w, FilterByPriority(d.Run, d.MinPriority), d.MinPriority, d.marshalOptions())
+}
+
+// codeScanningReporter writes the sarif report as GitHub code scanning accepts it, for a workflow that
+// uploads it with github/codeql-action/upload-sarif.
+//
+// A finding about something other than a file, an image or a host, carries that thing as its location
+// in the sarif report, and code scanning refuses a whole upload over one location it cannot parse.
+// The sarif report keeps it, because `draugr diff` and `draugr explain` take a finding's identity from
+// it; this one writes it into the finding's properties instead. See sarif.ForCodeScanning.
+type codeScanningReporter struct{}
+
+// CodeScanningFormat is the report a workflow uploads to GitHub code scanning itself.
+const CodeScanningFormat = "code-scanning"
+
+func (codeScanningReporter) Format() string { return CodeScanningFormat }
+func (codeScanningReporter) Render(w io.Writer, d Data) error {
+	return WriteCodeScanning(w, d.Declared, func(w io.Writer) error { return sarifReporter{}.Render(w, d) })
+}
+
+// WriteCodeScanning writes what render writes, a sarif report, as GitHub code scanning accepts it,
+// with a finding on an image placed on the line declared names for it.
+func WriteCodeScanning(w io.Writer, declared sarif.Declarations, render func(io.Writer) error) error {
+	var buf bytes.Buffer
+	if err := render(&buf); err != nil {
+		return err
+	}
+	doc, _, err := sarif.ForCodeScanning(buf.Bytes(), declared)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(doc)
+	return err
 }
 
 // FilterByPriority drops findings below the requested band, returning a copy so the caller's run is
@@ -530,14 +768,6 @@ func erroredControls(d Data) []string {
 	return out
 }
 
-func (d Data) marshalOptions() sarif.MarshalOptions {
-	return sarif.MarshalOptions{
-		Compact:      d.View == ViewCompact,
-		AutomationID: AutomationID(d.Project, d.Run.Scope),
-		ToolVersion:  d.Version,
-	}
-}
-
 // AutomationID is what a run writes to SARIF's runs[].automationDetails.id, and it decides
 // whether two analyses of one commit can coexist.
 //
@@ -587,10 +817,71 @@ func automationList(names []string) string {
 // in the whole id.
 func automationSegment(s string) string { return strings.ReplaceAll(s, "/", "-") }
 
+// importedVulnerability reports a finding read from another tool's file that is about a
+// vulnerability, by an advisory id or a package, the findings KEV and EPSS could be asked about. A
+// rule of the tool's own about a line of code, such as Bandit's B602, is not one.
+func importedVulnerability(res sarif.Result) bool {
+	return res.Scanner == plugin.ImportScanner && (res.Package != nil || res.VulnerabilityID() != "")
+}
+
+// scannerShown is the name the HTML report gives the scanner behind a finding: Draugr's name for
+// it, as `draugr controls` lists it, so `trivy-config` and `trivy-fs` read as the two scanners they
+// are rather than as one tool spelled `Trivy` and `trivy`. A finding imported from another tool's
+// SARIF, and one read from a file that recorded no scanner, keep the tool's own name: an import is
+// about that tool, and `sarif-import` would name nobody's tool. The console and the markdown report
+// print the tool, as they always have, so text quoted from them stays true.
+func scannerShown(res sarif.Result) string {
+	if res.Scanner == "" || res.Scanner == plugin.ImportScanner {
+		return res.Tool
+	}
+	return res.Scanner
+}
+
+// controlFloor reports whether a control's context floor set the finding's band, which the `↑ floor`
+// mark and the Signals row count. A declared converter's raise is explained in the same field, and
+// is said under the row in the converter's own words instead.
+func (f finding) controlFloor() bool {
+	return f.priorityFloor != "" && f.priorityFloor != f.converter.RaiseNote()
+}
+
+// scannerName is the name the HTML report shows for the finding's scanner: scannerShown's, or the
+// tool's own where the finding records no scanner.
+func (f finding) scannerName() string {
+	if f.scanner != "" {
+		return f.scanner
+	}
+	return f.tool
+}
+
 // --- shared summary used by the human reporters ---
 
 type finding struct {
+	// repeats is how many further findings a row of the findings view stands for (foldFindings), and
+	// repeatFiles how many files they and the row's own finding are in. Zero on a finding not folded.
+	repeats, repeatFiles int
+	// priorityCap is why the band was held below what severity and context gave
+	// (sarif.Result.PriorityCap), empty where nothing held it down.
+	priorityCap string
+	// scanner is the name the HTML report gives the scanner behind the finding (scannerShown), where
+	// tool is the name the tool gives itself and stays the finding's identity.
+	scanner string
+	// reporter is who gave this account of the finding (sarif.Result.Reporter), which the other
+	// copies of a correlated flaw are named by.
+	reporter string
+	// module is the downloaded Terraform module the finding lies in, nil where it lies in none.
+	module *sarif.Module
+	// privilegeDrop is the line of the image's entrypoint script that starts the application as
+	// another user, on a finding saying the image runs as root. It lists the finding after the rest of
+	// its band, which is unchanged; the scanner's detail sentence names the line.
+	privilegeDrop *sarif.PrivilegeDrop
+	// detail is the scanner's sentence about this occurrence, where the message is the rule's title.
+	detail                                             string
 	control, ruleID, tool, priority, location, message string
+	// fingerprint identifies the finding across runs.
+	fingerprint string
+	// failsGate says this finding is one the gate failed the run on. Set by summarize, on a run that
+	// failed, and nowhere else: the fix list and report.json rank without it.
+	failsGate bool
 	// component is which part of the application the finding belongs to, empty for a
 	// project-scoped control. A location alone is ambiguous once a descriptor has more than one.
 	component string
@@ -609,18 +900,64 @@ type finding struct {
 	acceptedVia string
 	// justification is why a suppressed finding was set aside. Empty for an active finding.
 	justification string
+	// dismissedBy is who dismissed an imported finding in the service it was read from, where the
+	// service records a person. Empty for every other finding.
+	dismissedBy string
+	// decision is decisionKey of a suppressed finding, so the HTML report lists it under the
+	// decision that covers it. recorded is recordedIn, and expires when its suppression lapses.
+	// All three empty for an active finding.
+	decision, recorded, expires string
 	// escalation is why this finding's severity was raised, if it was.
 	escalation *sarif.Escalation
+	// exploited is the KEV listing of this finding's CVE, whether or not it raised the severity.
+	exploited *sarif.Match
+	// rating is the scanner's own rating where it decided the severity, so the severity column can
+	// be checked against what the scanner said.
+	rating *sarif.Rating
+	// distroRating is the distribution's own, lower rating (sarif.Result.DistroRating), nil where it
+	// gave none or agrees with the score.
+	distroRating *sarif.DistroRating
 	// reachability is what analysis concluded about this finding, when an analyzer covered it.
 	reachability *sarif.Reachability
+	// shipped is what the binaries built from the finding's dependency file install of its package,
+	// where the component's images hold one.
+	shipped *sarif.Shipped
+	// shipsWouldLower is set where `ships: images` on the finding's component would lower it.
+	shipsWouldLower bool
 	// alsoFoundBy is what the other scanners said about this same flaw, when more than one did.
 	alsoFoundBy []sarif.Observation
 	// priorityFloor is why this finding outranks what the component's classification alone would
 	// give it. Empty when the classification accounts for the band.
 	priorityFloor string
+	// converter is the declared converter that wrote the finding and what it set on it, nil for a
+	// finding no converter wrote.
+	converter *sarif.Converter
+	// severityFloor is the control's minimum severity where it raised the scanner's rating, and empty
+	// where the rating was at or above it.
+	severityFloor sarif.Severity
 	// historical marks a finding that describes a commit rather than the current tree, so its
 	// location is a path that may no longer exist.
 	historical bool
+	// nonShipping is the kind of directory, docs, example or test, the finding's file sits under,
+	// empty for a finding in shipped code. It is the label the finding wears beside its location, and
+	// it lists the finding after every one in shipped code.
+	nonShipping string
+	// aside is why a counted finding is listed after the rest though it is not under docs, examples
+	// or tests (sarif.Result.Aside): generated, tooling, pinned, kernel-headers or write-access. Shown
+	// beside the location in the words asideNote gives it.
+	aside string
+	// writeAccess is what Draugr read in the workflow of a GitHub Actions shell-injection finding
+	// (sarif.Result.WriteAccess). Its values are named under a row marked `↓ write access only`; the
+	// reason a finding kept its band is report.json's alone.
+	writeAccess *sarif.WriteAccess
+	// uses is the `uses:` reference a GitHub Actions mutable-tag finding is on (sarif.Result.Uses),
+	// which decides the finding a folded row shows (foldLead). Never printed.
+	uses string
+	// platforms are the platforms whose build alone holds the code the finding lies in, as
+	// GOOS/GOARCH, where a Go analyzer read that code in a run for a platform beside the machine's
+	// own (sarif.Result.Platforms). Shown beside the location, because the reader's own build may
+	// never have compiled that file.
+	platforms []string
 	// remediation is what kind of action would resolve this, which decides whether it belongs in
 	// a list of things to fix at all.
 	remediation sarif.Remediation
@@ -634,10 +971,27 @@ type finding struct {
 	// operatingSystem is the release an image finding came from, for the same reason: moving off
 	// a release past end of service life is one action for everything in that layer.
 	operatingSystem string
-	level           sarif.Level
-	severity        sarif.Severity
-	score           float64
-	hasScore        bool
+	// upgradePolicy is the component's fixes.upgrade, patch or minor, which the fix list splits this
+	// finding's upgrade by. Empty for the default, major.
+	upgradePolicy string
+	// policyFrom is the descriptor key that set upgradePolicy, `config.fixes.upgrade` or the
+	// component's own. Empty in a report written before it was recorded.
+	policyFrom string
+	// image is the container image a finding was found in, for the controls that scan one. The
+	// location is not always the image: a license Trivy read from a file is located at the file.
+	image string
+	// ruleSummary is the one-line description the scanner published for the rule, when it
+	// published one. A finding's message describes this occurrence; this describes every
+	// occurrence, which is what a row standing for several of them needs.
+	ruleSummary string
+	level       sarif.Level
+	// severity is the scanner's own rating, before the control's floor and any signal.
+	severity sarif.Severity
+	// ranked is the severity the band was computed from, sarif.Result.RankedSeverity, and the one
+	// every human format prints beside the band.
+	ranked   sarif.Severity
+	score    float64
+	hasScore bool
 }
 
 // sevCounts tallies findings by normalized severity band.
@@ -657,6 +1011,8 @@ func (c *sevCounts) add(s sarif.Severity) {
 }
 
 type summary struct {
+	// folded says the findings view put several findings on one row (foldFindings).
+	folded bool
 	// minPriority is the band the listing was filtered to, and hidden how many findings that removed,
 	// reported so a short list next to large counts isn't mystifying.
 	minPriority    string
@@ -670,13 +1026,79 @@ type summary struct {
 	// bands, and the control rows were the one place still answering in what a scanner called the
 	// flaw rather than in what Draugr decided about it.
 	controlBands map[string][4]int
-	findings     []finding // sorted most-urgent first
+	// controlFindings counts each control's findings, suppressed ones aside, whatever their band
+	// or severity, so a control with none says so rather than describing empty counts.
+	controlFindings map[string]int
+	findings        []finding // sorted most-urgent first
+	// copies are the findings correlation counted under another, suppressed ones aside. Nothing
+	// counts them, and the fix list reads them for their locations, because a copy in a second
+	// manifest is a second place to make the change.
+	copies []finding
 	// bySignal is how many findings each dataset moved up a band, and floored how many a control's
 	// own rule raised. Counted over every finding, not only the ones shown: --top and
 	// --min-priority narrow the listing, and "nothing raised" has to mean nothing in the run
 	// rather than nothing on this page.
 	bySignal map[string]int
 	floored  int
+	// notShipped is how many findings were lowered because no binary in their component's images
+	// installs their version. Counted over every finding, for the reason bySignal is.
+	notShipped int
+	// kernelHeaders is how many findings are kernel advisories a scanner matched to a kernel headers
+	// package through its kernel source (sarif.AsideKernelHeaders), each ranked P4. Counted over every
+	// finding, for the reason bySignal is.
+	kernelHeaders int
+	// writeAccess is how many findings are workflow shell injections whose step inserts only values
+	// people with write access set (sarif.AsideWriteAccess), each ranked P4. Counted over every
+	// finding, for the reason bySignal is.
+	writeAccess int
+	// shipsUnset counts, by component, the findings `ships: images` would lower: no binary in the
+	// component's images installs their version, and the component does not declare its images are
+	// everything it ships. Counted over every finding, for the reason bySignal is.
+	shipsUnset map[string]int
+	// matchable is how many findings name a CVE, in the rule id or among the aliases, the findings
+	// KEV and EPSS could raise. Counted over every finding, for the reason onKEV is.
+	matchable int
+	// needsLookup is how many findings name no CVE and do name a Go or GitHub advisory id, the
+	// findings KEV and EPSS reach only through the Go vulnerability database. Counted over every
+	// finding, for the reason onKEV is.
+	needsLookup int
+	// importedNoCVE is how many findings read from another tool's file are about a vulnerability or
+	// a package and name no CVE, which KEV and EPSS therefore never see. Counted over every finding,
+	// for the reason matchable is.
+	importedNoCVE int
+	// importedNeedsLookup is how many of those importedNoCVE counts also need the lookup, so a run
+	// whose lookup note already counts them does not count them twice.
+	importedNeedsLookup int
+	// byEcosystem counts the findings that name no CVE and do name an advisory id, by the OSV.dev
+	// ecosystem whose advisories could give them one (exploit.OSVEcosystem). importedByEcosystem
+	// counts the imported ones among them, for the reason importedNeedsLookup does.
+	byEcosystem, importedByEcosystem map[string]int
+	// bySource counts the findings whose CVE an OSV.dev record gave, by the record's source and
+	// license, for the attribution those licenses ask for.
+	bySource map[sourceLicense]int
+	// onKEV is how many findings KEV lists, whether or not it raised them. Counted over every
+	// finding, for the reason bySignal is.
+	onKEV int
+	// nonShipping is how many counted findings sit under docs, examples or tests. Counted over every
+	// finding, for the reason bySignal is: the listing names the ones it shows, and a cut listing
+	// cannot say how many of the rest there are.
+	nonShipping int
+	// nonShippingTests is how many of those are in tests, so a note over tests alone can say so.
+	nonShippingTests int
+	// aside is how many counted findings are listed after the rest for a reason of their own, such
+	// as code a generator wrote, so the heading does not call the order priority alone.
+	aside int
+	// gateFailing is how many counted findings fail the gate on a run that failed, and
+	// gateFailingNonShipping and gateFailingTests how many of them sit under docs, examples or tests,
+	// and in tests. gateFailingControls counts those non-shipping ones by the control they were
+	// reported under, since only some controls take the setting that sets them aside.
+	// Counted over every finding, for the reason bySignal is: a listing cut at ten rows still has to
+	// say what fails the run.
+	gateFailing, gateFailingNonShipping, gateFailingTests int
+	gateFailingControls                                   map[string]int
+	// gateFirst says the findings view moved what fails the gate ahead of findings that do not
+	// (gateFailingFirst), which the heading then names as the order.
+	gateFirst bool
 
 	// What the run could not do, and what it set aside. A report that omits these describes a thinner
 	// run rather than a broken one. And a reader cannot tell the difference, which is the reading that
@@ -699,14 +1121,16 @@ type summary struct {
 // summarize collects priority counts and a ranked finding list from a run.
 func summarize(d Data) summary {
 	s := summary{
-		verdict:    d.Verdict.Verdict,
-		bands:      map[string]sevCounts{},
-		scanErrors: d.Run.ScanErrors,
-		effects:    d.Run.Effects,
-		errored:    erroredControls(d),
-		suppressed: d.Run.Suppressed,
-		sboms:      len(d.Run.SBOMs),
+		verdict:         d.Verdict.Verdict,
+		bands:           map[string]sevCounts{},
+		scanErrors:      d.Run.ScanErrors,
+		controlFindings: map[string]int{},
+		effects:         d.Run.Effects,
+		errored:         erroredControls(d),
+		sboms:           len(d.Run.SBOMs),
 	}
+	// What config.exclude set aside, in findings as the bands count them.
+	s.suppressed, _ = excludedCounts(d)
 	if s.sboms > 0 {
 		s.sbomFormat = string(d.Run.SBOMs[0].Format)
 	}
@@ -715,13 +1139,20 @@ func summarize(d Data) summary {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// The gate's own test, applied per finding, and only on a run it failed: on a passing run no
+	// finding fails it, and asking would only cost the time.
+	gate, judged := d.Gate.skald().Policy, d.Verdict.Verdict == norn.Fail
 
 	for _, name := range names {
 		rep := d.Run.Controls[name].Report
 		for _, res := range rep.Results {
-			// A flaw another scanner is already counted for. In the report, deliberately not a second row in
-			// the list of things to fix. The row that is there names it.
+			// A flaw another finding is already counted for. In the report, deliberately not a second row
+			// in the list of things to fix. The row that is there names it, and the action that clears it
+			// names the copy's file as well as its own.
 			if res.Correlated() {
+				if !res.Suppressed() {
+					s.copies = append(s.copies, findingOf(name, rep, res))
+				}
 				continue
 			}
 			// Suppressed by a Saga exclusion: still in the report, deliberately not in the
@@ -729,14 +1160,20 @@ func summarize(d Data) summary {
 			// findings were set aside rather than never found.
 			if res.Suppressed() {
 				s.excluded = append(s.excluded, finding{
-					control: name, ruleID: res.RuleID, tool: res.Tool, priority: res.Priority,
+					control: name, ruleID: res.RuleID, tool: res.Tool, scanner: scannerShown(res), priority: res.Priority,
 					component:  res.Component,
 					repository: res.Repository,
 					location:   locationOf(res), message: res.Message,
 					severity:      res.Severity(""),
+					ranked:        res.RankedSeverity(),
 					acceptedVia:   acceptedVia(res),
 					justification: res.Suppression.Justification,
+					dismissedBy:   dismissedBy(res.Suppression),
+					decision:      decisionKey(res),
+					recorded:      recordedIn(res),
+					expires:       res.Suppression.Expires,
 					helpURI:       rep.HelpURI(res.RuleID),
+					pkg:           findingPackage(name, res.Package),
 				})
 				continue
 			}
@@ -762,10 +1199,9 @@ func summarize(d Data) summary {
 				}
 				s.controlBands[name] = at
 			}
-			loc := locationOf(res)
-			sev := res.Severity("")
+			s.controlFindings[name]++
 			b := s.bands[name]
-			b.add(sev)
+			b.add(res.RankedSeverity())
 			s.bands[name] = b
 			if res.Escalation != nil {
 				if s.bySignal == nil {
@@ -773,30 +1209,67 @@ func summarize(d Data) summary {
 				}
 				s.bySignal[res.Escalation.Signal]++
 			}
-			if res.PriorityFloor != "" {
+			if exploitedOf(res) != nil {
+				s.onKEV++
+			}
+			if exploit.CVE(res) != "" {
+				s.matchable++
+			} else if importedVulnerability(res) {
+				s.importedNoCVE++
+				if exploit.NeedsLookup(res) {
+					s.importedNeedsLookup++
+				}
+			}
+			if eco := exploit.OSVEcosystem(res); eco != "" {
+				s.byEcosystem = countUp(s.byEcosystem, eco)
+				if importedVulnerability(res) {
+					s.importedByEcosystem = countUp(s.importedByEcosystem, eco)
+				}
+			}
+			if l := res.CVELookup; l != nil && l.Source != "" {
+				if s.bySource == nil {
+					s.bySource = map[sourceLicense]int{}
+				}
+				s.bySource[sourceLicense{l.Source, l.License}]++
+			}
+			if exploit.NeedsLookup(res) {
+				s.needsLookup++
+			}
+			// A converter's raise explains its band in the same field and is no control's floor, which
+			// is what the Signals row counts.
+			if res.PriorityFloor != "" && !res.RaisedByConverter() {
 				s.floored++
 			}
-			s.findings = append(s.findings, finding{
-				control: name, ruleID: res.RuleID, tool: res.Tool, priority: res.Priority,
-				escalation:    res.Escalation,
-				reachability:  res.Reachability,
-				alsoFoundBy:   alsoFoundBy(res),
-				priorityFloor: res.PriorityFloor,
-				historical:    res.Historical,
-				component:     res.Component,
-				repository:    res.Repository,
-				location:      loc, message: res.Message,
-				level: res.Level, severity: sev,
-				helpURI: rep.HelpURI(res.RuleID),
-				score:   res.Score, hasScore: res.HasScore,
-				remediation:     res.Remediation(),
-				builtUpstream:   res.BuiltUpstream,
-				pkg:             res.Package,
-				operatingSystem: res.OperatingSystem,
-			})
+			if sh := res.Shipped; sh != nil && sh.State == sarif.ShippedAbsent && sh.RankedAs != "" {
+				s.notShipped++
+			}
+			if res.Aside == sarif.AsideKernelHeaders {
+				s.kernelHeaders++
+			}
+			if res.Aside == sarif.AsideWriteAccess {
+				s.writeAccess++
+			}
+			if shipsWouldLower(res) {
+				s.shipsUnset = countUp(s.shipsUnset, res.Component)
+			}
+			if res.NonShipping != "" {
+				s.nonShipping++
+				if res.NonShipping == nonshipping.Test {
+					s.nonShippingTests++
+				}
+			} else if res.Aside != "" {
+				s.aside++
+			}
+			f := findingOf(name, rep, res)
+			if judged && gate.FindingFails(f.control, res) {
+				f.failsGate = true
+				s.countGateFailing(f)
+			}
+			s.findings = append(s.findings, f)
 		}
 	}
 	sortFindings(s.findings)
+	sortFindings(s.copies)
 	// --min-priority narrows the listing, not the counts: you still see that 13 P3s exist while
 	// working on the P1s. This matches the JSON report, so every format answers alike.
 	if d.MinPriority != "" {
@@ -813,6 +1286,90 @@ func summarize(d Data) summary {
 	return s
 }
 
+// countGateFailing counts a finding that fails the gate, and where it sits.
+func (s *summary) countGateFailing(f finding) {
+	s.gateFailing++
+	if f.nonShipping == "" {
+		return
+	}
+	s.gateFailingNonShipping++
+	if f.nonShipping == nonshipping.Test {
+		s.gateFailingTests++
+	}
+	if s.gateFailingControls == nil {
+		s.gateFailingControls = map[string]int{}
+	}
+	s.gateFailingControls[f.control]++
+}
+
+// findingOf is one result as the human reporters and the fix list hold it.
+//
+// One constructor for the console, the HTML report, report.json's actions and the MCP server's
+// fix list. The grouping keys on these fields, so two copies of this conversion are two answers
+// to "what does this change clear" for the same scan.
+//
+// The control is the one the result names where it names one, and otherwise the report it was
+// filed under. A run files results by control and leaves the field empty; a merged results.sarif
+// has one report and every result carries its own, stamped when the run's reports were merged.
+// findingPackage is the package a finding of control is about, as the reports read it. A license
+// finding's package keeps its development mark and loses its name and version: every report reads a
+// named package as one to upgrade, and no version changes a license. licensePackage names it from the
+// rule id instead, as it does for a report written before the scanner named it.
+func findingPackage(control string, p *sarif.Package) *sarif.Package {
+	if control != "licenses" || p == nil {
+		return p
+	}
+	kept := *p
+	kept.Name, kept.Version, kept.PURL = "", "", ""
+	return &kept
+}
+
+func findingOf(control string, rep sarif.Report, res sarif.Result) finding {
+	if res.Control != "" {
+		control = res.Control
+	}
+	return finding{
+		control: control, ruleID: res.RuleID, tool: res.Tool, scanner: scannerShown(res), reporter: res.Reporter(),
+		priority:        res.Priority,
+		fingerprint:     res.Fingerprint(),
+		escalation:      res.Escalation,
+		exploited:       exploitedOf(res),
+		rating:          res.Rating,
+		distroRating:    res.DistroRating,
+		reachability:    res.Reachability,
+		shipped:         res.Shipped,
+		shipsWouldLower: shipsWouldLower(res),
+		alsoFoundBy:     alsoFoundBy(res),
+		priorityFloor:   res.PriorityFloor,
+		converter:       res.Converter,
+		priorityCap:     res.PriorityCap,
+		severityFloor:   res.SeverityFloor,
+		historical:      res.Historical,
+		nonShipping:     res.NonShipping,
+		aside:           res.Aside,
+		writeAccess:     res.WriteAccess,
+		uses:            res.Uses,
+		platforms:       res.Platforms,
+		component:       res.Component,
+		repository:      res.Repository,
+		location:        locationOf(res), message: res.Message,
+		level: res.Level, severity: res.Severity(""), ranked: res.RankedSeverity(),
+		helpURI: rep.HelpURI(res.RuleID),
+		score:   res.Score, hasScore: res.HasScore,
+		remediation:     res.Remediation(),
+		builtUpstream:   res.BuiltUpstream,
+		pkg:             findingPackage(control, res.Package),
+		module:          res.Module,
+		privilegeDrop:   res.PrivilegeDrop,
+		operatingSystem: res.OperatingSystem,
+		upgradePolicy:   res.UpgradePolicy,
+		policyFrom:      res.UpgradePolicyFrom,
+		image:           res.Image,
+		ruleSummary:     rep.Rules[res.RuleID].ShortDescription,
+		detail:          res.Detail,
+	}
+}
+
 // atOrAbove reports whether a finding's priority is at least the requested band. An unprioritized
 // finding has no band to compare, so a priority filter excludes it rather than guessing.
 func atOrAbove(got, want string) bool {
@@ -824,38 +1381,155 @@ func atOrAbove(got, want string) bool {
 	return g >= order[strings.ToUpper(want)]
 }
 
-// sortFindings orders most-urgent first: by priority, then numeric score, then SARIF level.
+// maxLaterRank is laterRank's last place, a finding under docs, examples or tests.
+const maxLaterRank = 2
+
+// laterRank places a finding in the order before its band does: 0 for the rest, 1 for a finding set
+// aside (generated code, a tool's dependency, a pinned action, an image's kernel headers, a workflow
+// step only people with write access set the values of), 2 for one under docs, examples or tests.
+// The aside findings come before docs and tests because generated code and the tools that run in CI
+// are still part of what runs, kernel headers ship in the image, and the workflow still runs; a test
+// fixture is not.
+//
+// groupActions ranks an action by the least of its findings' ranks, so the fix lists and the findings
+// agree on what comes last.
+func laterRank(f finding) int {
+	switch {
+	case f.nonShipping != "":
+		return maxLaterRank
+	case f.aside != "":
+		return 1
+	}
+	return 0
+}
+
+// droppedOrder places a finding inside its band: 1 where the image's entrypoint script starts the
+// application as another user (sarif.Result.PrivilegeDrop), which lists it after the rest, and 0
+// otherwise. groupActions ranks an action by the least of its findings', so an action clearing one
+// finding without that evidence ranks as that finding does.
+func droppedOrder(f finding) int {
+	if f.privilegeDrop != nil {
+		return 1
+	}
+	return 0
+}
+
+// reachabilityOrder ranks what reachability analysis said of a finding, for ordering inside a band:
+// 2 where a call path reaches the vulnerable code, 1 where no analysis gave an answer, and 0 where a
+// verdict says nothing reaches it. A not-built mark is evidence that moves nothing, so it ranks as
+// no answer.
+func reachabilityOrder(f finding) int {
+	switch {
+	case f.reachability == nil:
+		return 1
+	case f.reachability.State == sarif.ReachabilityReachable:
+		return 2
+	case f.reachability.State == sarif.ReachabilityUnreachable:
+		return 0
+	}
+	return 1
+}
+
+// sortFindings orders most-urgent first: shipped code before docs, examples and tests, then by
+// priority, then numeric score, then SARIF level.
 func sortFindings(fs []finding) {
 	sort.SliceStable(fs, func(i, j int) bool {
 		a, b := fs[i], fs[j]
-		if ra, rb := prioritization.Priority(a.priority).Rank(), prioritization.Priority(b.priority).Rank(); ra != rb {
-			return ra > rb
+		if c := rankOrder(a, b); c != 0 {
+			return c < 0
 		}
-		// Within a band, what somebody can act on comes first.
-		//
-		// Not by changing the band. Priority feeds the gate, and demoting a finding because nobody here
-		// can fix it would weaken a build gate as a side effect of annotating a descriptor, a policy
-		// change arriving as metadata, where the mechanism for "we accept this" already exists and
-		// records who decided. The risk is also unchanged: a vulnerable control plane is exactly as
-		// dangerous whether or not the fix is yours to apply.
-		//
-		// Ordering is the honest half of it. Two findings that matter equally, and one of them
-		// has somewhere for the reader to start.
-		if ao, bo := actionableRank(a), actionableRank(b); ao != bo {
-			return ao > bo
+		// Then by where, so two findings that rank alike keep one order whichever order the scanner
+		// wrote them in. A tool that reports concurrently writes them differently on every run, and
+		// a list that reorders between two runs of the same commit reads as a change.
+		if a.component != b.component {
+			return a.component < b.component
 		}
-		// Severity before the number behind it. Not every scanner publishes a score, and ordering
-		// on the number alone sinks a critical nothing scored below every high that was, which on
-		// a list headed "fix first" is the one place that cannot be wrong. The rating the band was
-		// computed from is the comparable thing; the score refines it where both have one.
-		if sa, sb := severityRank(rankedSeverity(a)), severityRank(rankedSeverity(b)); sa != sb {
-			return sa > sb
+		if a.repository != b.repository {
+			return a.repository < b.repository
 		}
-		if a.score != b.score {
-			return a.score > b.score
+		if a.location != b.location {
+			return a.location < b.location
 		}
-		return levelRank(a.level) > levelRank(b.level)
+		return a.ruleID < b.ruleID
 	})
+}
+
+// rankOrder compares two findings on everything sortFindings ranks by before where they are:
+// negative where a comes first, positive where b does, and zero where only their places would
+// order them.
+func rankOrder(a, b finding) int {
+	// Every finding in shipped code before any under docs, examples or tests, whatever their bands.
+	//
+	// Not within each band. A band reads the component's exposure and criticality, which describe
+	// what the component ships, so a P1 in a test fixture is ranked for a place it does not run.
+	// Ordered within bands, the fixtures of a chart repository fill every row of the list ten
+	// thousand to one, and the shipped chart's findings are on a page nobody reaches. The band is
+	// unchanged and so is the gate, which counts both.
+	if ma, mb := laterRank(a), laterRank(b); ma != mb {
+		return firstIf(ma < mb)
+	}
+	if ra, rb := prioritization.Priority(a.priority).Rank(), prioritization.Priority(b.priority).Rank(); ra != rb {
+		return firstIf(ra > rb)
+	}
+	// Within a band, a finding the image's own entrypoint already answers comes after the rest: a
+	// Dockerfile that sets no USER, whose entrypoint script starts the application as another user on
+	// every path a start as root takes.
+	//
+	// Not by changing the band, which is only the evidence of one script that Draugr read, and the
+	// finding is still counted where the scanner put it. Before every other key in the band, because
+	// a finding whose fix is already in place is not the one to start on, however its severity reads.
+	if da, db := droppedOrder(a), droppedOrder(b); da != db {
+		return firstIf(da < db)
+	}
+	// Within a band, what somebody can act on comes first.
+	//
+	// Not by changing the band. Priority feeds the gate, and demoting a finding because nobody here
+	// can fix it would weaken a build gate as a side effect of annotating a descriptor, a policy
+	// change arriving as metadata, where the mechanism for "we accept this" already exists and
+	// records who decided. The risk is also unchanged: a vulnerable control plane is exactly as
+	// dangerous whether or not the fix is yours to apply.
+	//
+	// Ordering is the honest half of it. Two findings that matter equally, and one of them
+	// has somewhere for the reader to start.
+	if ao, bo := actionableRank(a), actionableRank(b); ao != bo {
+		return firstIf(ao > bo)
+	}
+	// Then what is being exploited, as the fix list ranks its actions: a finding on KEV before one
+	// EPSS scored, before neither. A critical on KEV is not raised, so its severity does not set it
+	// apart from the critical beside it, and the catalog listing it is the reason to fix it first.
+	if xa, xb := exploitationSignal(a), exploitationSignal(b); xa != xb {
+		return firstIf(xa > xb)
+	}
+	// Then what reachability analysis found: a call path to the vulnerable code before no answer,
+	// and no answer before a verdict that nothing reaches it. Before severity, because an unreachable
+	// finding was lowered a level and can still share a band and a severity with a reachable one,
+	// and then its higher score from before the verdict would put it first. The bands are unchanged.
+	if ra, rb := reachabilityOrder(a), reachabilityOrder(b); ra != rb {
+		return firstIf(ra > rb)
+	}
+	// Severity before the number behind it. Not every scanner publishes a score, and ordering
+	// on the number alone sinks a critical nothing scored below every high that was, which on
+	// a list headed "fix first" is the one place that cannot be wrong. The rating the band was
+	// computed from is the comparable thing; the score refines it where both have one.
+	if sa, sb := severityRank(rankedSeverity(a)), severityRank(rankedSeverity(b)); sa != sb {
+		return firstIf(sa > sb)
+	}
+	if a.score != b.score {
+		return firstIf(a.score > b.score)
+	}
+	if la, lb := levelRank(a.level), levelRank(b.level); la != lb {
+		return firstIf(la > lb)
+	}
+	return 0
+}
+
+// firstIf is rankOrder's answer for a comparison that has decided: -1 where a comes first, 1 where
+// b does.
+func firstIf(aFirst bool) int {
+	if aFirst {
+		return -1
+	}
+	return 1
 }
 
 // severityRank orders the four ratings, with an unrated finding below all of them: a scanner that
@@ -894,6 +1568,9 @@ type provenanceLine struct {
 	Tool    string
 	Version string
 	Detail  string
+	// Unsettled is the count of checks the scanner left for a person as Detail words it, which the
+	// console follows with where they are listed. Empty where it left none.
+	Unsettled string
 }
 
 // provenanceLines collects what each scanner said about the run, in control order.
@@ -919,6 +1596,7 @@ func provenanceLines(d Data) []provenanceLine {
 	var out []provenanceLine
 	for _, name := range names {
 		for _, p := range d.Run.Controls[name].Report.Provenance {
+			p.Fields = withUnsettled(d, name, p, coverageNamed(d, p))
 			if analyzers[p.Tool] {
 				p.Fields = withoutField(p.Fields, "coverage")
 			}
@@ -926,6 +1604,11 @@ func provenanceLines(d Data) []provenanceLine {
 			// five controls reading one checkout is one fact, and repeating it five times in a
 			// block headed "measured against" is how a useful section becomes wallpaper.
 			p.Fields = withoutRepositoryFields(p.Fields)
+			// The analyses an import of GitHub's alerts found at another commit are counted in its
+			// commit field; their names are for a reader checking that count.
+			if p.Tool == plugin.ImportScanner && !d.Evidence {
+				p.Fields = withoutField(p.Fields, sarif.ImportAnalysesElsewhere)
+			}
 			// A version with nothing else to say does not earn a line here. This block answers what
 			// a control was measured against, which for a compliance control is the standard it
 			// applied, and a row per scanner carrying only a build string turns that into a
@@ -937,7 +1620,26 @@ func provenanceLines(d Data) []provenanceLine {
 			}
 			out = append(out, provenanceLine{
 				Control: name, Tool: p.Tool, Version: p.Version, Detail: detail,
+				Unsettled: unsettledNote(d, name, p),
 			})
+		}
+	}
+	return out
+}
+
+// coverageNamed is p's fields with its coverage note naming the component it is about, in a run
+// with more than one component. One component's tree holding no Go module says nothing about
+// another's, and unnamed, the note reads as the control's beside findings it made elsewhere. With
+// one component there is nothing to tell apart.
+func coverageNamed(d Data, p sarif.Provenance) []sarif.Field {
+	if p.Component == "" || len(d.Components) < 2 {
+		return p.Fields
+	}
+	out := make([]sarif.Field, len(p.Fields))
+	copy(out, p.Fields)
+	for i := range out {
+		if out[i].Key == "coverage" {
+			out[i].Value = p.Component + ": " + out[i].Value
 		}
 	}
 	return out
@@ -962,7 +1664,7 @@ func analyzerCoverage(d Data, analyzer string) string {
 			if p.Tool != analyzer {
 				continue
 			}
-			for _, f := range p.Fields {
+			for _, f := range coverageNamed(d, p) {
 				if f.Key == "coverage" {
 					said = append(said, f.Value)
 				}
@@ -1026,11 +1728,11 @@ func dedupeMessages(msgs []string) []string {
 // acceptable, is asked of the evidence rather than of a scan somebody is reading to find out what
 // to fix. It stays in report.json and in the SARIF beside the result it justifies either way.
 func suppressionLine(d Data, full bool) string {
-	n := d.Run.Suppressed
+	n, locations := excludedCounts(d)
 	if n == 0 {
 		return ""
 	}
-	line := fmt.Sprintf("config.exclude: %s suppressed", english.Count(n, "finding"))
+	line := "config.exclude: " + suppressedCount(n, locations)
 	if !full {
 		return line
 	}
@@ -1044,15 +1746,15 @@ func suppressionLine(d Data, full bool) string {
 		// is a set they scan past, and the fragments are sorted by weight so the ones named are the
 		// ones carrying most of the exclusions.
 		if len(sources) > mostSourcesNamed {
-			line = fmt.Sprintf("config.exclude: %s suppressed · across %s",
-				english.Count(n, "finding"), english.Count(len(sources), "file"))
+			line = fmt.Sprintf("config.exclude: %s · across %s",
+				suppressedCount(n, locations), english.Count(len(sources), "file"))
 			return line
 		}
 		for _, src := range sources {
 			where = append(where, fmt.Sprintf("%d from %s", src.n, src.name))
 		}
-		line = fmt.Sprintf("config.exclude: %s suppressed · %s",
-			english.Count(n, "finding"), strings.Join(where, ", "))
+		line = fmt.Sprintf("config.exclude: %s · %s",
+			suppressedCount(n, locations), strings.Join(where, ", "))
 	}
 	// Who accepted what used to be appended here, and it is a table now: one row per decision,
 	// carrying the reason as well as the name, which a clause in a sentence has no room for. A
@@ -1100,7 +1802,7 @@ func importedLine(d Data, full bool) string {
 // comment or in the scanner's own configuration, and nobody else necessarily knows it is there.
 // Which is exactly why it is the one most worth printing.
 func silencedLine(d Data) string {
-	n := d.Run.Silenced
+	n := nativeSilenced(d)
 	if n == 0 {
 		return ""
 	}
@@ -1109,6 +1811,312 @@ func silencedLine(d Data) string {
 	// argument for printing it rather than something to print on it: the label says which row this
 	// is and the documentation says what the label means.
 	return fmt.Sprintf("scanner exclusions: %s suppressed", english.Count(n, "finding"))
+}
+
+// unlistedRow is one scanner's configuration file that kept findings from it without listing them:
+// where is the file, with its repository where the run read more than one, and said what it did.
+type unlistedRow struct{ where, said string }
+
+// unlistedRows are the rows for the configuration files that kept findings from a scanner and left
+// no record of them, one per repository, file and scanner. Silenced counts what a scanner reported
+// as set aside; these reported nothing, so the row names the file in place of a count.
+func unlistedRows(d Data) []unlistedRow {
+	repos := map[string]bool{}
+	for _, c := range d.Run.Declared.Components {
+		for _, r := range c.Repositories {
+			repos[r] = true
+		}
+	}
+	out := make([]unlistedRow, 0, len(d.Run.Unlisted))
+	for _, u := range d.Run.Unlisted {
+		where := u.File
+		if len(repos) > 1 {
+			where += " in " + path.Base(strings.TrimRight(u.Repository, "/"))
+		}
+		said := "kept some files from " + u.Scanner + "; what it covered is not listed"
+		if path.Base(u.File) == ".gitleaks.toml" {
+			said = "its allowlist kept some findings from " + u.Scanner + "; what it covered is not listed"
+		}
+		out = append(out, unlistedRow{where: where, said: said})
+	}
+	return out
+}
+
+// nativeSilenced counts what the scanners this run started set aside on their own: the engine's
+// count of every scanner's exclusion, less the ones an imported file's tool recorded, which
+// toolAsides names by that tool.
+func nativeSilenced(d Data) int {
+	n := d.Run.Silenced
+	for _, row := range toolAsides(d) {
+		n -= row.n
+	}
+	return max(n, 0)
+}
+
+// toolAside is what Draugr set aside because the tool that wrote an imported file suppressed it:
+// the tool as the report names its findings (sarif.Result.Reporter), how many, and each place and
+// reason the tool recorded.
+type toolAside struct {
+	reporter string
+	n        int
+	reasons  []toolReason
+	// service is where a person set the findings aside, for a row no tool suppressed: GitHub's
+	// alerts, or another service an import reads, such as SonarQube. Empty for a tool's row.
+	service string
+}
+
+// asideLabel names the ACCEPTED row a set-aside imported finding is counted on: the tool as the
+// report names its findings, or for an alert dismissed in GitHub the service and the tool whose
+// analysis raised it, `GitHub code scanning (CodeQL)`, or the service alone where the tool is it.
+func asideLabel(res sarif.Result) string {
+	s := res.Suppression
+	if s == nil || s.Service == "" {
+		return res.Reporter()
+	}
+	if res.Tool == "" || res.Tool == s.Service {
+		return s.Service
+	}
+	return s.Service + " (" + res.Tool + ")"
+}
+
+// toolReason is one place and reason a tool recorded for findings it suppressed: where
+// (sarif.SuppressedIn), the justification as the file wrote it, empty for none, how many, and the
+// rules.
+type toolReason struct {
+	in, why string
+	// who is who dismissed the findings, where the service they were dismissed in records a person,
+	// and empty where the tool records nobody.
+	who   string
+	n     int
+	rules []string
+}
+
+// recordedWhere is where the tool recorded the suppression as a reason line says it: in the code or in
+// its settings for a file's tool, and dismissed in the service for an alert dismissed there.
+func recordedWhere(s *sarif.Suppression) string {
+	if s.Service != "" {
+		return s.Where()
+	}
+	return sarif.SuppressedIn(s.Kind)
+}
+
+// dismissedBy is who dismissed a finding in the service an import read it from, empty where the
+// suppression was read from a file, which has no field for a person.
+func dismissedBy(s *sarif.Suppression) string {
+	if s == nil || s.Service == "" {
+		return ""
+	}
+	return s.Author
+}
+
+// whoOf is who a reason's findings were dismissed by as the Who column shows it, or that the tool
+// recorded nobody.
+func (r toolReason) whoOf() string {
+	if r.who == "" {
+		return whoCell
+	}
+	return r.who
+}
+
+// reason is the justification as a cell shows it, under a heading that already says it is one.
+func (r toolReason) reason() string {
+	if strings.TrimSpace(r.why) == "" {
+		return sarif.GivenReason("")
+	}
+	return findingSummary(r.why)
+}
+
+// said is the row's statement: what the tool did, and what Draugr did with it.
+func (t toolAside) said() string {
+	switch {
+	case t.service == "":
+		return english.Count(t.n, "finding") + " the tool suppressed, not counted"
+	case sarif.GitHubService(t.service):
+		return english.Count(t.n, "alert") + " dismissed in GitHub, not counted"
+	}
+	return english.Count(t.n, "finding") + " set aside in " + t.service + ", not counted"
+}
+
+// evidenceHint ends the console's row where the reasons are not under it, saying where they are.
+const evidenceHint = "--evidence lists why"
+
+// whoCell is sarif.WhoNotRecorded under a column already headed Who.
+var whoCell = strings.TrimPrefix(sarif.WhoNotRecorded, "who: ")
+
+// notes are the row's reasons, one line each, as --evidence shows them under it, after a line
+// saying who suppressed them is unrecorded. Said rather than left out, because a SARIF suppression
+// has no field for a person, and a reader should not take a missing name for one the report
+// dropped. Once for the tool rather than on every line, since it holds for every finding the file
+// holds, and a reason line that carried it too would run past the edge of the screen.
+//
+// A service that records who dismissed an alert, as GitHub does, names them on each reason line
+// instead, and the line saying nobody is recorded is left out where every reason names someone.
+func (t toolAside) notes() []string {
+	out := make([]string, 0, len(t.reasons)+1)
+	if slices.ContainsFunc(t.reasons, func(r toolReason) bool { return r.who == "" }) {
+		out = append(out, sarif.WhoNotRecorded)
+	}
+	for _, r := range t.reasons {
+		in := r.in
+		if r.who != "" {
+			in += " by " + r.who
+		}
+		parts := []string{in, findingSummary(sarif.GivenReason(r.why)), english.Count(r.n, "finding")}
+		if rules := decisionRules(r.rules); rules != "" {
+			parts = append(parts, rules)
+		}
+		out = append(out, strings.Join(parts, " · "))
+	}
+	return out
+}
+
+// toolAsides groups the findings an imported file's tool suppressed by that tool, most first, then
+// by name, and within a tool by where and why, most first.
+//
+// By tool, because the tool is where a reader goes to see or undo the decision, and two files the
+// same tool wrote are one place to look. Every copy counts, as the engine's count of the scanners'
+// own exclusions does, so the rows and the scanner exclusions line together sum to that count.
+func toolAsides(d Data) []toolAside {
+	type at struct{ in, why, who string }
+	byTool := map[string]*toolAside{}
+	reasons := map[string]map[at]*toolReason{}
+	var order []*toolAside
+	for _, cr := range d.Run.Controls {
+		for _, res := range cr.Report.Results {
+			if !res.SetAsideInImport() {
+				continue
+			}
+			who := asideLabel(res)
+			row := byTool[who]
+			if row == nil {
+				row = &toolAside{reporter: who, service: res.Suppression.Service}
+				byTool[who], reasons[who] = row, map[at]*toolReason{}
+				order = append(order, row)
+			}
+			row.n++
+			// Where, with the last day it holds where the tool recorded one, so an acceptance written to end
+			// says when beside where it was written.
+			where := recordedWhere(res.Suppression)
+			if res.Suppression.Expires != "" {
+				where += " until " + res.Suppression.Expires
+			}
+			k := at{where, strings.TrimSpace(res.Suppression.Justification), dismissedBy(res.Suppression)}
+			r := reasons[who][k]
+			if r == nil {
+				r = &toolReason{in: k.in, why: k.why, who: k.who}
+				reasons[who][k] = r
+			}
+			r.n++
+			if res.RuleID != "" && !slices.Contains(r.rules, res.RuleID) {
+				r.rules = append(r.rules, res.RuleID)
+			}
+		}
+	}
+	out := make([]toolAside, 0, len(order))
+	for _, row := range order {
+		for _, r := range reasons[row.reporter] {
+			slices.Sort(r.rules)
+			row.reasons = append(row.reasons, *r)
+		}
+		sort.Slice(row.reasons, func(i, j int) bool {
+			a, b := row.reasons[i], row.reasons[j]
+			if a.n != b.n {
+				return a.n > b.n
+			}
+			if a.in != b.in {
+				return a.in < b.in
+			}
+			if a.why != b.why {
+				return a.why < b.why
+			}
+			return a.who < b.who
+		})
+		out = append(out, *row)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].n != out[j].n {
+			return out[i].n > out[j].n
+		}
+		return out[i].reporter < out[j].reporter
+	})
+	return out
+}
+
+// settingRow is what one setting set aside: the key that decided, the reason each finding carries,
+// and how many.
+type settingRow struct {
+	key, reason string
+	// n counts findings as the bands and report.json do, a flaw that correlation counts once
+	// counted once; locations counts every scanner's copy, one per file it was found in.
+	n, locations int
+}
+
+// said is the row's statement, in the words the other rows use.
+func (r settingRow) said() string {
+	return fmt.Sprintf("%s · %s", suppressedCount(r.n, r.locations), r.reason)
+}
+
+// suppressedCount is a count of suppressed findings, in the unit the bands and report.json use,
+// with the locations they were found at where those are more: one advisory on a package two
+// lockfiles hold is one finding at two locations.
+func suppressedCount(findings, locations int) string {
+	if locations > findings {
+		return fmt.Sprintf("%s suppressed at %s", english.Count(findings, "finding"), english.Count(locations, "location"))
+	}
+	return english.Count(findings, "finding") + " suppressed"
+}
+
+// where is the row's key with the value it holds, `config.controls.sca.devDependencies: suppress`,
+// which is what a reader reads to see why these were set aside and edits to count them again.
+func (r settingRow) where() string {
+	return r.key + ": " + settingValue(r.key)
+}
+
+// settingValue is the value a setting holds when it sets findings aside. A setting that counts them
+// sets nothing aside, so the row only ever states the one value: suppress, or false for the
+// deprecated includeDevDeps it is read from.
+func settingValue(key string) string {
+	if strings.HasSuffix(key, ".includeDevDeps") {
+		return "false"
+	}
+	return "suppress"
+}
+
+// settingRows counts the findings a control's setting set aside, one row per key and reason, most
+// first, then by key so a report is reproducible.
+//
+// A row per key because the key is what a reader edits, and a component that set its own is a
+// different line from the project's. A flaw correlation counts once is one finding here too, so
+// the rows sum to report.json's suppressed total, and every scanner's copy counts as a location.
+func settingRows(d Data) []settingRow {
+	type at struct{ key, reason string }
+	findings, locations := map[at]int{}, map[at]int{}
+	for _, cr := range d.Run.Controls {
+		for _, res := range cr.Report.Results {
+			if !res.SetAsideBySetting() {
+				continue
+			}
+			k := at{res.Suppression.Source, res.Suppression.Justification}
+			locations[k]++
+			if !res.Correlated() {
+				findings[k]++
+			}
+		}
+	}
+	out := make([]settingRow, 0, len(locations))
+	for k, n := range locations {
+		out = append(out, settingRow{key: k.key, reason: k.reason, n: findings[k], locations: n})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].n != out[j].n {
+			return out[i].n > out[j].n
+		}
+		if out[i].key != out[j].key {
+			return out[i].key < out[j].key
+		}
+		return out[i].reason < out[j].reason
+	})
+	return out
 }
 
 // alsoFoundBy is what the other scanners said about this same flaw.
@@ -1190,6 +2198,11 @@ func reachabilityPath(r *sarif.Reachability) string {
 		return ""
 	}
 	out := "reachable"
+	// A path from code only another platform builds is one the reader's own build may never compile,
+	// so the build it is in is named: "reachable in the windows/amd64 build".
+	if note := platformNote(r.Platforms); note != "" {
+		out += " in the " + note
+	}
 	if p := shortestCallPath(r.Paths); p != "" {
 		out += ": " + p
 	}
@@ -1210,7 +2223,49 @@ func unreachableCredit(r *sarif.Reachability) string {
 	if r == nil || r.State != sarif.ReachabilityUnreachable || r.RankedAs == "" {
 		return ""
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(attribution(r), " ("), ")")
+	credit := strings.TrimSuffix(strings.TrimPrefix(attribution(r), " ("), ")")
+	if r.Build == nil || len(r.Build.Platforms) == 0 || credit == "" {
+		return credit
+	}
+	// The build the call graph covered, beside who drew it: a verdict of no path holds for the
+	// platforms analyzed, and a binary for another may still make the call.
+	return strings.Replace(credit, r.Analyzer, r.Analyzer+" on "+english.And(r.Build.Platforms), 1)
+}
+
+// notBuiltWord is the facts line's word for a finding on a module the analyzed build does not
+// compile, or "" for any other. It says what was read and carries no arrow: the band did not move,
+// because the platforms analyzed may not be all that ship.
+func notBuiltWord(r *sarif.Reachability) string {
+	if r == nil || r.State != sarif.ReachabilityNotBuilt {
+		return ""
+	}
+	return "not built"
+}
+
+// notBuiltEvidence names the build a module is missing from, and who read it, for the line under the
+// row: "not in the linux/amd64 build analyzed, no extra build tags (govulncheck, 2026-11-16)". Only
+// the build that was read, because a module compiled only for another platform or under a tag nobody
+// set is still in somebody's binary. "" for any other state.
+func notBuiltEvidence(r *sarif.Reachability) string {
+	if r == nil || r.State != sarif.ReachabilityNotBuilt {
+		return ""
+	}
+	return notBuiltNote(r.Build) + attribution(r)
+}
+
+// notBuiltNote names the build a module is missing from: its platforms and the build tags set.
+func notBuiltNote(b *sarif.AnalyzedBuild) string {
+	if b == nil || len(b.Platforms) == 0 {
+		return "not in the build analyzed"
+	}
+	out := "not in the " + platformNote(b.Platforms) + " analyzed"
+	if len(b.Platforms) > 1 {
+		out = "in none of the " + platformNote(b.Platforms) + " analyzed"
+	}
+	if len(b.Tags) == 0 {
+		return out + ", no extra build tags"
+	}
+	return out + ", " + english.Choose(len(b.Tags), "build tag ", "build tags ") + english.And(b.Tags)
 }
 
 // unreachableStanding reports an unreachable verdict that left the band where it was.
@@ -1257,20 +2312,11 @@ func attribution(r *sarif.Reachability) string {
 // shortestCallPath renders the shortest route as one line, which is what a reader needs before
 // deciding whether to open the full evidence in the JSON or the SARIF.
 func shortestCallPath(paths []sarif.CallPath) string {
-	if len(paths) == 0 {
+	shortest, ok := sarif.ShortestCallPath(paths)
+	if !ok {
 		return ""
 	}
-	shortest := paths[0]
-	for _, p := range paths {
-		if len(p.Frames) < len(shortest.Frames) {
-			shortest = p
-		}
-	}
-	names := make([]string, 0, len(shortest.Frames))
-	for _, f := range shortest.Frames {
-		names = append(names, f.Function)
-	}
-	return strings.Join(names, " → ")
+	return shortest.String()
 }
 
 // importedAttribution counts imported suppressions by the author who asserted them.
@@ -1320,7 +2366,9 @@ func suppressionSources(d Data) []sourceCount {
 			// The scanner's own carry a file too, and it is the scanner's file rather than a
 			// fragment of this descriptor. Counted here it read as a `config.exclude` rule, which
 			// says this project signed something it never saw.
-			if res.Imported() || res.SetAsideByScanner() {
+			//
+			// A setting's Source is the key that decided, not a file, and settingRows counts it.
+			if res.Imported() || res.SetAsideByScanner() || res.SetAsideBySetting() || res.Correlated() {
 				continue
 			}
 			counts[res.Suppression.Source]++
@@ -1371,6 +2419,12 @@ func withoutRepositoryFields(fields []sarif.Field) []sarif.Field {
 // Three steps rather than a boolean, because "upgrade this" and "move the release underneath you"
 // are both actions and the first is smaller. Nothing here changes what a finding is worth, only
 // which of two equally urgent ones is worth reading first.
+//
+// A finding about no package, in the reader's own code, configuration, Dockerfile or a committed
+// secret, ranks with an upgrade (editFixed). sarif.Result.Remediation gives it RemediationNone, because no
+// package version clears it, but an edit the reader makes does, and that is as much somewhere to
+// start as an upgrade is. Ranked with a package nobody has fixed, every advisory with a fixed
+// version would come before it in its band, whatever exploitation, reachability and severity say.
 func actionableRank(f finding) int {
 	switch f.remediation {
 	case sarif.RemediationUpgrade:
@@ -1378,6 +2432,9 @@ func actionableRank(f finding) int {
 	case sarif.RemediationUpstream:
 		return 2
 	case sarif.RemediationNone:
+		if editFixed(f) {
+			return 3
+		}
 		return 1
 	case sarif.RemediationExternal:
 		// Still reported, still counted, still failing the gate if policy says so, last within its band
@@ -1386,6 +2443,23 @@ func actionableRank(f finding) int {
 	default:
 		return 1
 	}
+}
+
+// editFixed reports whether a finding is cleared by an edit the reader makes rather than by a
+// package version: one about no package, from a control that reads the reader's own code,
+// configuration or credentials. Like the fix column, it goes by the control rather than by whether a
+// package came with it: a dependency or image scanner that reported no package metadata has still
+// reported a dependency, and a license is a decision about one. Something somebody else builds is not
+// the reader's to edit.
+func editFixed(f finding) bool {
+	if f.pkg != nil && f.pkg.Name != "" || f.builtUpstream {
+		return false
+	}
+	switch f.control {
+	case "sca", "images", "licenses":
+		return false
+	}
+	return true
 }
 
 // GateSettings is the policy a verdict was produced under, as the report states it.
@@ -1406,7 +2480,39 @@ type GateSettings struct {
 	PerControlBand map[string]string
 	// Disabled is --no-gate: the verdict is reported and the command still exits 0.
 	Disabled bool
+	// FailOnNew is the gate on new findings in force, from config.gate.failOnNew or --fail-on-new,
+	// and empty where neither set one.
+	FailOnNew string
+	// FailOnNewFrom names the setting FailOnNew came from, config.gate.failOnNew or --fail-on-new,
+	// for the line that states the gate.
+	FailOnNewFrom string
+	// DeclaredNew is the descriptor's own config.gate.failOnNew, whatever --fail-on-new said, and
+	// empty where it sets none. The sarif report records it, so a later comparison reading this scan
+	// as its base holds a change to at least the gate its base committed to.
+	DeclaredNew string
+	// HeldToBase is set where FailOnNew is the base scan's recorded config.gate.failOnNew, applied
+	// because this scan's descriptor sets a weaker one or none.
+	HeldToBase bool
+	// HeldNotes say what the base's declaration decided beyond this scan's, a sentence each: a
+	// control the base ran that this scan does not, new findings ranked by the base's
+	// classification, and findings excused by an exclusion the change adds. Empty where nothing.
+	HeldNotes []string
+	// New is the run's comparison with a base scan, nil where none ran.
+	New *skald.NewFindings
+	// BasePath is the file --base named, which names the base where its SARIF records no revision.
+	BasePath string
+	// WholeRun is the outcome of the gate above over every finding, on a run the gate on new
+	// findings judged instead. Empty on any other run, whose verdict is that outcome.
+	WholeRun norn.Verdict
 }
+
+// judgesChange reports whether the gate on new findings decides this run's verdict: a --base was
+// compared and a threshold for what it introduced is set. The whole run's outcome is then recorded
+// in WholeRun and decides nothing.
+func (g GateSettings) judgesChange() bool { return g.New != nil && g.FailOnNew != "" }
+
+// baseName is the base as the report quotes it.
+func (g GateSettings) baseName() string { return BaseName(g.New.Base, g.BasePath) }
 
 // GateForReport is the run's gate in the shape the JSON document states it, for a caller writing
 // that document through skald rather than through this package's reporters.
@@ -1426,7 +2532,10 @@ func (g GateSettings) skald() *skald.Gate {
 			FailOnPriority: g.FailOnPriority,
 			PerControlBand: g.PerControlBand,
 		},
-		Disabled: g.Disabled,
+		Disabled:  g.Disabled,
+		FailOnNew: g.FailOnNew,
+		New:       g.New,
+		WholeRun:  g.WholeRun,
 	}
 }
 
@@ -1460,10 +2569,19 @@ func (g GateSettings) chosen() bool {
 	return g.FailOnPriority != "" && g.FailOnPriority != norn.DefaultPriority
 }
 
-// decision is one acceptance: who made it, what it covers, why, when it lapses, and how many
-// findings it covers.
+// decision is one acceptance: where it is written, git's record of that line, why, when it lapses,
+// and how many findings it covers.
 type decision struct {
-	by      string
+	// key is decisionKey of every finding this decision covers.
+	key string
+	// entry is the exclusion as the report's descriptor block records it, every field it set, nil
+	// where the block holds no entry at this file and line, as in a report built from a model.
+	entry *skald.Exclusion
+	// where is the exclusion's file and line as `file:line`, its file alone where the line is not
+	// known, or empty where the suppression names neither.
+	where string
+	// history is what git's history says about that line, nil where the report carries none.
+	history *saga.LineHistory
 	reason  string
 	expires string
 	n       int
@@ -1487,43 +2605,53 @@ func acceptedVia(res sarif.Result) string {
 	switch {
 	case res.Imported():
 		return "VEX"
+	case res.SetAsideInImport():
+		// The tool that wrote the file and where it recorded the suppression, which is where a
+		// reader goes to see or undo it.
+		if res.Suppression.Service != "" {
+			// The row's own name, which already names the service it was set aside in.
+			return asideLabel(res)
+		}
+		return res.Reporter() + ", " + res.Suppression.Where()
 	case res.SilencedInSource():
 		return "source directive"
 	case res.SetAsideByScanner():
 		return "scanner config"
+	case res.SetAsideBySetting():
+		// The key, because it is what a reader changes to count these again.
+		return res.Suppression.Source
 	default:
 		return "config.exclude"
 	}
 }
 
-// decisions groups suppressed findings by the decision that set them aside.
+// decisions groups suppressed findings by the exclusion that set them aside.
 //
-// The account an auditor comes for, and the one a single count cannot give: "4 findings suppressed
-// · 2 accepted by A, 1 accepted by B, 1 unattributed" is four facts in one sentence and says
-// nothing about why any of them was acceptable, though every suppressed finding carries the reason.
+// The account an auditor comes for, and the one a single count cannot give: a count says how much
+// was set aside and nothing about why any of it was acceptable, though every suppressed finding
+// carries the reason.
 //
-// Keyed on who, why and until when together, because those three are what makes two suppressions
-// one decision. Two rules with the same reason and the same signature really are one decision
-// spelled twice; the same reason accepted by two people is two.
+// Keyed on where the exclusion is written, why and until when together. Each exclusion is a line
+// somebody wrote in one commit, and its history is that line's, so two entries with the same reason
+// are two decisions with two histories. A suppression that names no line, as one read from an
+// older report, falls back to the reason and the date alone.
+//
+// Who wrote the exclusion is git's record of its line, from the report's descriptor block.
 //
 // Only what this project decided. A supplier's analysis and a comment in the source are both
 // reasons a finding stopped counting, and neither is a decision anybody here recorded: counting
-// either among them answers the auditor's question with the wrong name. The comment is the one
-// worth naming twice, because it carries no author at all, so it lands in this table as an
-// unattributed decision and reads as a gap in our own records rather than as what it is.
+// either among them answers the auditor's question with the wrong name.
 func decisions(d Data) []decision {
+	entries := exclusionEntries(d)
 	index := map[string]*decision{}
 	var order []*decision
 	for _, cr := range d.Run.Controls {
 		for _, res := range cr.Report.Results {
-			if !res.Suppressed() || res.Imported() || res.SetAsideByScanner() {
+			key := decisionKey(res)
+			if key == "" {
 				continue
 			}
-			by := res.Suppression.AcceptedBy
-			if by == "" {
-				by = "unattributed"
-			}
-			key := by + "\x00" + res.Suppression.Justification + "\x00" + res.Suppression.Expires
+			sup := res.Suppression
 			if got, ok := index[key]; ok {
 				got.n++
 				if !slices.Contains(got.rules, res.RuleID) && res.RuleID != "" {
@@ -1532,8 +2660,11 @@ func decisions(d Data) []decision {
 				continue
 			}
 			dec := &decision{
-				by: by, reason: res.Suppression.Justification,
-				expires: res.Suppression.Expires, n: 1,
+				key: key, where: whereWritten(sup.Source, sup.Line),
+				reason: sup.Justification, expires: sup.Expires, n: 1,
+			}
+			if e := entries[exclusionKey{sup.Source, sup.Line}]; e != nil {
+				dec.entry, dec.history = e, e.GitHistory
 			}
 			if res.RuleID != "" {
 				dec.rules = []string{res.RuleID}
@@ -1542,17 +2673,156 @@ func decisions(d Data) []decision {
 			order = append(order, dec)
 		}
 	}
-	// Most findings first, then by who, so the order is a property of the run rather than of map
+	// Most findings first, then by where, so the order is a property of the run rather than of map
 	// iteration and two readings of one report agree.
 	sort.SliceStable(order, func(i, j int) bool {
 		if order[i].n != order[j].n {
 			return order[i].n > order[j].n
 		}
-		return order[i].by < order[j].by
+		if order[i].where != order[j].where {
+			return order[i].where < order[j].where
+		}
+		if order[i].reason != order[j].reason {
+			return order[i].reason < order[j].reason
+		}
+		return order[i].expires < order[j].expires
 	})
 	out := make([]decision, 0, len(order))
 	for _, dec := range order {
 		out = append(out, *dec)
 	}
 	return out
+}
+
+// exclusionKey names an exclusion by the file and line it is written at, as a suppression does.
+type exclusionKey struct {
+	source string
+	line   int
+}
+
+// decisionKey names the decision a finding was set aside by, or nothing for a finding no decision
+// of this project's set aside: an open one, a supplier's claim, a scanner's own exclusion, or a
+// setting, which names a kind of finding and has no line anybody wrote about this one.
+//
+// Where the exclusion is written, why and until when together, for the reason decisions gives. One
+// function, so a finding and the decision it is listed under cannot disagree about which that is.
+func decisionKey(res sarif.Result) string {
+	if !res.Suppressed() || res.Imported() || res.SetAsideByScanner() || res.SetAsideBySetting() {
+		return ""
+	}
+	sup := res.Suppression
+	return whereWritten(sup.Source, sup.Line) + "\x00" + sup.Justification + "\x00" + sup.Expires
+}
+
+// Where a suppression is recorded, as the Accepted tab's Recorded in menu offers it. The
+// authorities the console's ACCEPTED block counts apart.
+const (
+	recordedExclude = "exclude"
+	recordedVEX     = "vex"
+	recordedScanner = "scanner"
+	recordedSetting = "setting"
+	recordedImport  = "import"
+)
+
+// recordedIn names where a suppressed finding's suppression is recorded. A directive in the source
+// and a scanner's own ignore file are both the scanner's, as the console counts them. The tool of an
+// imported file is apart from both, as the console names it apart.
+func recordedIn(res sarif.Result) string {
+	switch {
+	case res.Imported():
+		return recordedVEX
+	case res.SetAsideInImport():
+		return recordedImport
+	case res.SetAsideByScanner():
+		return recordedScanner
+	case res.SetAsideBySetting():
+		return recordedSetting
+	}
+	return recordedExclude
+}
+
+// exclusionEntries indexes the report's descriptor block by where each exclusion is written: its
+// fields as the descriptor wrote them, and git's record of its line.
+func exclusionEntries(d Data) map[exclusionKey]*skald.Exclusion {
+	out := map[exclusionKey]*skald.Exclusion{}
+	if d.Descriptor == nil {
+		return out
+	}
+	for i, e := range d.Descriptor.Exclusions {
+		if e.Line > 0 {
+			out[exclusionKey{e.Source, e.Line}] = &d.Descriptor.Exclusions[i]
+		}
+	}
+	return out
+}
+
+// whereWritten names an exclusion by its file and line as `file:line`, or its file alone where the
+// line is not known, or nothing.
+func whereWritten(source string, line int) string {
+	if source != "" && line > 0 {
+		return fmt.Sprintf("%s:%d", source, line)
+	}
+	return source
+}
+
+// excludedCounts counts what config.exclude set aside, in findings as the bands count them and in
+// locations, every scanner's copy. A run whose results carry no such suppression falls back to the
+// engine's total, which a report built from a summary rather than from results holds alone.
+func excludedCounts(d Data) (findings, locations int) {
+	for _, cr := range d.Run.Controls {
+		for _, res := range cr.Report.Results {
+			if !res.Suppressed() || res.Imported() || res.SetAsideByScanner() || res.SetAsideBySetting() {
+				continue
+			}
+			locations++
+			if !res.Correlated() {
+				findings++
+			}
+		}
+	}
+	if locations == 0 {
+		return d.Run.Suppressed, d.Run.Suppressed
+	}
+	return findings, locations
+}
+
+// shippedEvidence names the version of a finding's package each binary built from its dependency
+// file installs, for the line under a row the `↓ not shipped` mark lowered: "dockerd in docker:dind
+// installs v1.46.0", "app in app:1.2 does not install it". Every binary where two at most were built from the file, and
+// their count beyond that. "" for a finding the verdict did not lower: one a binary installs stands
+// where it is, and so does one an unread image leaves in doubt, whose image the run's errors name.
+func shippedEvidence(s *sarif.Shipped) string {
+	if s == nil || s.State != sarif.ShippedAbsent || s.RankedAs == "" {
+		return ""
+	}
+	if len(s.Binaries) > 2 {
+		return fmt.Sprintf("in none of the %d binaries built from it", len(s.Binaries))
+	}
+	parts := make([]string, 0, len(s.Binaries))
+	for _, b := range s.Binaries {
+		installs := "does not install it"
+		if b.Version != "" {
+			installs = "installs " + b.Version
+		}
+		parts = append(parts, path.Base(b.Path)+" in "+shortImage(b.Image)+" "+installs)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// shortImage is an image reference without its digest, which is 71 characters a reader does not
+// compare by eye, or the digest's first twelve hex digits where the image is named by digest alone.
+func shortImage(ref string) string {
+	if name, _, ok := strings.Cut(ref, "@"); ok && name != "" {
+		return name
+	}
+	if d, ok := strings.CutPrefix(ref, "sha256:"); ok && len(d) > 12 {
+		return "sha256:" + d[:12]
+	}
+	return ref
+}
+
+// lapsedCount says how many exclusions passed their date, in the words the console and the
+// Markdown report share.
+func lapsedCount(n int) string {
+	return fmt.Sprintf("%d expired and no longer suppressing", n)
 }

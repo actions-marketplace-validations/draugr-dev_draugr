@@ -47,7 +47,9 @@ parameters:
     default: true
 
   # Fail a pull request on a new finding at or above this priority. Priority rather than severity
-  # so the component's declared exposure and criticality decide. Empty reports without gating.
+  # so the component's declared exposure and criticality decide. Set it empty to apply the
+  # descriptor's config.gate.failOnNew instead; with none set, or a release
+  # whose diff takes no --saga, the step reports without gating.
   - name: failOnNewPriority
     type: string
     default: P1
@@ -59,6 +61,12 @@ parameters:
     type: string
     default: findings
     values: [findings, actions, compact]
+
+  # The digest a failing diff printed for a pull request's descriptor, which then decides the gate in
+  # place of the base's. Names one descriptor; remove it once merged.
+  - name: trustDescriptorChange
+    type: string
+    default: ""
 
   # Publish the JUnit findings to the Tests tab and the reports as a build artifact.
   - name: publishResults
@@ -73,9 +81,9 @@ steps:
   - script: |
       set -euo pipefail
       if [ -n "${DRAUGR_VERSION:-}" ]; then
-        curl -fsSL https://draugr.dev/install.sh | DRAUGR_VERSION="$DRAUGR_VERSION" sh
+        curl -fsSL 'https://draugr.dev/install.sh?ci' | DRAUGR_VERSION="$DRAUGR_VERSION" sh
       else
-        curl -fsSL https://draugr.dev/install.sh | sh
+        curl -fsSL 'https://draugr.dev/install.sh?ci' | sh
       fi
       # Two directories: install.sh writes Draugr to the first, Draugr writes the scanners it
       # provisions to the second. Neither is on a hosted agent's PATH.
@@ -94,12 +102,22 @@ steps:
   - ${{ if ne(parameters.mode, 'diff') }}:
       - script: |
           set -euo pipefail
-          draugr scan "${{ parameters.saga }}" --report junit,sarif,html \
+          # A pull request's code has not merged, so its build publishes nothing: the descriptor's
+          # publishers act on push builds, and the pull request's comment comes from the diff step.
+          # The reports are still written, for the Tests tab and the artifact. Build.Reason is read
+          # from the environment at run time, as the diff step reads the pull request's target branch.
+          publish=""
+          if [ "${BUILD_REASON:-}" = "PullRequest" ]; then
+            publish="--no-publish"
+          fi
+          # shellcheck disable=SC2086 # publish is a deliberate word-split, empty on a push build
+          draugr scan "${{ parameters.saga }}" --report junit,sarif,html $publish \
             -o "$(Build.ArtifactStagingDirectory)"
         displayName: Scan
         env:
           # Azure does not expose the build's own token to a script step unless it is mapped.
-          # Needed only by the azure-pr-comment publisher, and harmless otherwise.
+          # Needed only by the azure-work-item publisher, which this step runs on a push build, and
+          # harmless otherwise.
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
   - ${{ if ne(parameters.mode, 'scan') }}:
@@ -109,39 +127,83 @@ steps:
 
           # --no-gate on both: these two scans exist to produce reports, and the diff is the
           # gate. Without it the base scan's FAIL — which any repository with a backlog
-          # produces — takes the step down before the comparison runs.
+          # produces — takes the step down before the comparison runs. --no-publish on both, since
+          # the diff posts the one comment and nothing else publishes from a pull request.
           git checkout -q --detach "origin/$target"
-          draugr scan "${{ parameters.saga }}" --no-gate --report sarif -o "$(Pipeline.Workspace)/draugr-base"
+          # A pull request that adds the descriptor has none at the base, and is compared against
+          # no findings instead, so the first pull request that turns Draugr on is gated like any
+          # other.
+          base_report="$(Pipeline.Workspace)/draugr-base/results.sarif"
+          no_base=""
+          if [ ! -e "${{ parameters.saga }}" ]; then
+            # `grep >/dev/null`, never `grep -q`, after a pipe: -q exits at the first match, the writer
+            # then gets SIGPIPE, and under pipefail the test reads as false on a binary that has the
+            # feature. TestNoTemplateEndsAPipeInGrepQ holds this.
+            if draugr help diff 2>&1 | grep -F '[base.sarif]' >/dev/null; then
+              echo "The target branch has no ${{ parameters.saga }}, so every finding at the head is new."
+              no_base=1
+              base_report=""
+            else
+              echo "##vso[task.logissue type=warning]The target branch has no ${{ parameters.saga }}. Comparing against no base needs a Draugr release whose diff takes the head report alone."
+            fi
+          fi
+          if [ -z "$no_base" ]; then
+            # A target-branch descriptor this release refuses, such as one still carrying a key a
+            # release removed, would fail every pull request until the target branch changes, the
+            # one correcting the descriptor included. The target branch is scanned with this pull
+            # request's copy instead, which compares the two trees under one descriptor.
+            if ! refusal=$(draugr validate "${{ parameters.saga }}" 2>&1 >/dev/null); then
+              echo "##vso[task.logissue type=warning]This Draugr release refuses the target branch's ${{ parameters.saga }}, so the target branch is scanned with this pull request's copy, whose config.gate.failOnNew then stands for the target branch's. Refusal: $(printf '%s\n' "$refusal" | sed -n 1p)"
+              git show "$BUILD_SOURCEVERSION:./${{ parameters.saga }}" > "${{ parameters.saga }}"
+            fi
+            draugr scan "${{ parameters.saga }}" --no-gate --no-publish --report sarif -o "$(Pipeline.Workspace)/draugr-base"
+            git checkout -q -- "${{ parameters.saga }}"
+          fi
 
           # A pull-request build checks out refs/pull/N/merge, which is on no branch, so
           # `git checkout -` cannot find its way home.
           git checkout -q --detach "$BUILD_SOURCEVERSION"
-          draugr scan "${{ parameters.saga }}" --no-gate --report sarif -o "$(Pipeline.Workspace)/draugr-head"
+          draugr scan "${{ parameters.saga }}" --no-gate --no-publish --report sarif -o "$(Pipeline.Workspace)/draugr-head"
 
           gate=""
           if [ -n "${FAIL_ON_NEW_PRIORITY:-}" ]; then
             gate="--fail-on-new-priority $FAIL_ON_NEW_PRIORITY"
           fi
+          # The descriptor the head was scanned with, so its config.gate.failOnNew is the gate
+          # when failOnNewPriority is empty. Asked for, as --view is below.
+          saga=""
+          if draugr help diff 2>&1 | grep -- '--saga' >/dev/null; then
+            saga="--saga ${{ parameters.saga }}"
+          fi
           # Asked for rather than assumed: `version` pins any published release and this template
           # moves independently of them, so the binary may predate the flag. Without it the comment
           # is what it always was, and the step carries on rather than dying under set -e.
+          trust=""
+          if [ -n "${TRUST_DESCRIPTOR_CHANGE:-}" ]; then
+            if draugr help diff 2>&1 | grep -- '--trust-descriptor-change' >/dev/null; then
+              trust="--trust-descriptor-change $TRUST_DESCRIPTOR_CHANGE"
+            else
+              echo "##vso[task.logissue type=warning]trustDescriptorChange has no effect: this Draugr release does not hold a pull request to its base's descriptor. Update Draugr or remove the parameter."
+            fi
+          fi
           view=""
           if [ -n "${DIFF_VIEW:-}" ] && [ "${DIFF_VIEW}" != "findings" ]; then
-            if draugr help diff 2>&1 | grep -q -- '--view'; then
+            if draugr help diff 2>&1 | grep -- '--view' >/dev/null; then
               view="--view ${DIFF_VIEW}"
             else
               echo "##vso[task.logissue type=warning]diffView needs a Draugr release with 'diff --view'; this one is older, so the comment lists findings."
             fi
           fi
-          # shellcheck disable=SC2086 # gate and view are deliberate word-splits, empty when unset
-          draugr diff "$(Pipeline.Workspace)/draugr-base/results.sarif" \
+          # shellcheck disable=SC2086 # base_report, gate, saga, trust and view are deliberate word-splits, empty when unset
+          draugr diff $base_report \
                       "$(Pipeline.Workspace)/draugr-head/results.sarif" \
-                      --publish $gate $view
+                      --publish $gate $saga $trust $view
         displayName: Gate on new findings
         condition: eq(variables['Build.Reason'], 'PullRequest')
         env:
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           FAIL_ON_NEW_PRIORITY: ${{ parameters.failOnNewPriority }}
+          TRUST_DESCRIPTOR_CHANGE: ${{ parameters.trustDescriptorChange }}
           DIFF_VIEW: ${{ parameters.diffView }}
 
   - ${{ if eq(parameters.publishResults, true) }}:

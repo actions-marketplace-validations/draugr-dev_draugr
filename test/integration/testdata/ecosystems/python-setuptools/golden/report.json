@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "python-setuptools",
+      "control": "sca",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "17ca65fd6b209119",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 1,
+          "path": "setup.py",
+          "repository": "./python-setuptools"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656-flask"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "setup.py:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "python-setuptools": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -16,6 +54,14 @@
     {
       "component": "python-setuptools",
       "control": "sca",
+      "missed": [
+        {
+          "path": "setup.py",
+          "reason": "no packages read",
+          "repository": "./python-setuptools",
+          "scanner": "trivy-fs"
+        }
+      ],
       "read": 1,
       "scanners": [
         "grype-fs",
@@ -35,6 +81,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -52,6 +103,22 @@
     {
       "revision": "<cleared>",
       "url": "./python-setuptools"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    },
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "grype",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -75,7 +142,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "python-setuptools"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./python-setuptools"
+    }
+  ],
   "verdict": "fail"
 }

@@ -11,6 +11,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # A merge queue entry, which is the pull request merged onto main and onto every entry ahead of
+  # it. The queue merges an entry once every required check has reported on it. No branch filter,
+  # for the reason ci.yml gives.
+  merge_group:
+    types: [checks_requested]
+  # A new advisory can fail a dependency nobody has touched, so main is scanned on weekdays as
+  # well as on every push. The notify job raises an issue when that scan is red.
+  schedule:
+    - cron: "11 6 * * 1-5"
   workflow_dispatch:
   # Called by release.yml before anything is built. A release is a claim about the whole
   # artifact, so the tree being tagged has to be acceptable as a whole, and asking that here
@@ -37,7 +46,7 @@ env:
   # Pinned to an exact patch for the reason ci.yml gives: govulncheck reports stdlib
   # vulnerabilities fixed in a patch release, and a floating minor resolves to whatever
   # setup-go's manifest has today. Keep this in step with ci.yml.
-  GO_VERSION: "1.26.6"
+  GO_VERSION: "1.27.5"
 
 jobs:
   # Mirrors ci.yml: one cheap job decides whether there is anything to scan, and the scan job
@@ -53,19 +62,23 @@ jobs:
           ref: ${{ inputs.ref }}
           # Need the base commit to diff against; a shallow clone has only the tip.
           fetch-depth: 0
+      # A merge queue entry is narrowed against the commit the queue built it on, the same way its
+      # pull request was narrowed against main, because the scan below asks the entry the pull
+      # request's question, which is whether the change adds a P1.
       - id: filter
         run: |
           set -euo pipefail
-          base="${{ github.event.pull_request.base.sha }}"
+          base="${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
           if [ -z "$base" ]; then
-            # A push to main, or anything without a PR base: assume code and scan.
+            # A push to main, or anything without a base to compare against: assume code and scan.
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           # Anything that is not documentation is treated as code. Erring this way means a new
           # kind of file gets scanned rather than silently skipped, which is the whole point of
           # a gate.
-          if git diff --name-only "$base" HEAD \
-             | grep -qvE '^(docs/|LICENSE$|.*\.md$)'; then
+          # Listed first and searched second, for the reason ci.yml's filter gives.
+          changed=$(git diff --name-only "$base" HEAD)
+          if grep -qvE '^(docs/|LICENSE$|.*\.md$)' <<<"$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -84,6 +97,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+          # Full history, so the report names the last commit to change each exclusion's line. A
+          # shallow clone holds none of it, and every entry reads as history unavailable.
+          fetch-depth: 0
         if: needs.changes.outputs.code == 'true'
 
       # Which release the action will download, resolved here so the tool cache can be keyed on
@@ -141,7 +157,7 @@ jobs:
       # and names this install line instead. Before the scan rather than after, unlike the
       # provisioned scanners: this one does not need Draugr on PATH, and a control whose scanner is
       # missing reports an error, so getting it here keeps the failure about the code.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: needs.changes.outputs.code == 'true'
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -200,7 +216,7 @@ jobs:
           # everything is one people learn to route around.
           #
           # To accept a P1 that cannot be fixed now, add a `config.exclude` entry with a reason
-          # to .draugr/self.saga.yaml in the same pull request. The finding stays in the report
+          # to a file under .draugr/exclusions/ in the same pull request. The finding stays in the report
           # marked suppressed, so the decision is visible afterwards rather than invisible.
           fail-on: P1
           # The diff gate, and the reason there are two.
@@ -219,12 +235,21 @@ jobs:
           # branch is urgent enough to block the change that introduces it, and two thresholds
           # would mean a P1 that is allowed in and never allowed out.
           fail-on-new: P1
+          # A merge queue entry gets the pull request's gate, a diff against the commit the queue
+          # built it on, gated by fail-on-new above. `auto` would pick a full scan there, as it does
+          # for every event that is not a pull request, and a full scan judges the whole tree, so
+          # an advisory published against a dependency already on main would fail every entry
+          # until somebody dealt with it. The notify job below raises that case as an issue rather
+          # than a blocked merge. The diff posts no comment on a queue entry, which has no pull
+          # request to post it on, and uploads nothing to code scanning; the push to main after the
+          # merge does that.
+          mode: ${{ github.event_name == 'merge_group' && 'diff' || 'auto' }}
 
       - name: Upload evidence
         # always(), not the code filter: the evidence is most wanted when the gate failed, and
         # a step skipped on failure uploads nothing exactly then.
         if: always() && needs.changes.outputs.code == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draugr-selfscan
           path: draugr-out/
@@ -248,9 +273,9 @@ jobs:
   notify:
     name: A red default branch raises an issue
     needs: [changes, selfscan]
-    # Pushes to main only. On a pull request the author is already looking at the failing check,
-    # and an issue would be telling them what their own screen says.
-    if: always() && github.event_name == 'push' && needs.changes.outputs.code == 'true'
+    # Main only, from a push or the schedule. On a pull request the author is already looking at
+    # the failing check, and an issue would be telling them what their own screen says.
+    if: always() && (github.event_name == 'push' || github.event_name == 'schedule') && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -258,7 +283,7 @@ jobs:
     steps:
       - name: Fetch the evidence
         if: needs.selfscan.result == 'failure'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: draugr-selfscan
           path: draugr-out
@@ -313,8 +338,8 @@ jobs:
               "",
               "| Control | Verdict | Highest | Open |",
               "|---|---|---|---|",
-              (.controls[] | select(.verdict == "fail")
-                | "| `\(.name)` | \(.verdict) | \(.highestPriority // .highest) | \(.total) |")
+              (.controls[] | select(.verdict == "fail" or ((.scanErrors // []) | length > 0))
+                | "| `\(.name)` | \(if ((.scanErrors // []) | length > 0) then "error" else .verdict end) | \(.highestPriority // .highest) | \(.total) |")
             ' draugr-out/report.json)
           fi
 
@@ -327,7 +352,7 @@ jobs:
 
           **This does not necessarily mean somebody broke something.** The pull-request gate blocks a new P1 from being merged, so the usual cause of a red branch is that the world changed underneath an unchanged tree: an advisory published against a dependency that was already here, a scanner shipping a rule it did not have last week, or a \`config.exclude\` entry reaching its expiry date.
 
-          Two ways out, and the choice is the point: fix it, or accept it with a \`config.exclude\` entry in \`.draugr/self.saga.yaml\` carrying a reason and an \`acceptedBy\`. The finding stays in the report marked suppressed either way, so the decision is visible afterwards.
+          Two ways out, and the choice is the point: fix it, or accept it with a \`config.exclude\` entry under \`.draugr/exclusions/\` carrying a reason, committed by whoever accepts it. The finding stays in the report marked suppressed either way, so the decision is visible afterwards.
 
           This issue closes itself when the branch is green again.
           BODY

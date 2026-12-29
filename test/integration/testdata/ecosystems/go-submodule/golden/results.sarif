@@ -15,6 +15,26 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "go-submodule",
+            "fields": {
+              "controls": "[\"sast\",\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./go-submodule\"]",
+              "repositoryScopes": "[{\"url\":\"./go-submodule\"}]",
+              "settings": "{\"sast\":{\"gosec\":\"26b3426b2593763c\",\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "database": "local copy, fetched <today>"
             },
@@ -80,8 +100,10 @@
           "properties": {
             "component": "go-submodule",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -124,6 +146,7 @@
               ]
             },
             "repository": "./go-submodule",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"
@@ -144,7 +167,7 @@
             }
           ],
           "message": {
-            "text": "Command injection via taint analysis"
+            "text": "Command injection via taint analysis: os/exec.Command"
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -152,14 +175,16 @@
           "properties": {
             "component": "go-submodule",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./go-submodule",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G702"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -182,8 +207,10 @@
           "properties": {
             "component": "go-submodule",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./go-submodule",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G204"
@@ -195,10 +222,10 @@
           "rules": [
             {
               "fullDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               },
               "help": {
-                "text": "Command injection via taint analysis\nSeverity: HIGH\nConfidence: HIGH\n"
+                "text": "Command injection via taint analysis: os/exec.Command\nSeverity: HIGH\nConfidence: HIGH\n"
               },
               "id": "G702",
               "name": "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
@@ -208,7 +235,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               }
             },
             {

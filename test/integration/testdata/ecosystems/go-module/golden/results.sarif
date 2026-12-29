@@ -15,6 +15,26 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "go-module",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./go-module\"]",
+              "repositoryScopes": "[{\"url\":\"./go-module\"}]",
+              "settings": "{\"sast\":{\"gosec\":\"26b3426b2593763c\",\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "database": "local copy, fetched <today>"
             },
@@ -83,18 +103,22 @@
             "text": "aws-access-token has detected secret for file deploy/aws.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "go-module",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./go-module",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -123,8 +147,10 @@
           "properties": {
             "component": "go-module",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v0.3.7",
               "fixedVersion": "v0.3.7",
               "name": "golang.org/x/text",
               "purl": "pkg:golang/golang.org/x/text@v0.3.6",
@@ -163,6 +189,7 @@
               ]
             },
             "repository": "./go-module",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-38561"
@@ -191,8 +218,10 @@
           "properties": {
             "component": "go-module",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v0.3.8",
               "fixedVersion": "v0.3.8",
               "name": "golang.org/x/text",
               "purl": "pkg:golang/golang.org/x/text@v0.3.6",
@@ -202,6 +231,11 @@
             "reachability": {
               "analyzer": "govulncheck",
               "asOf": "<today>",
+              "build": {
+                "platforms": [
+                  "linux/amd64"
+                ]
+              },
               "method": "call-graph",
               "rankedAs": "medium",
               "state": "unreachable",
@@ -210,6 +244,7 @@
               ]
             },
             "repository": "./go-module",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2022-32149"
@@ -230,7 +265,7 @@
             }
           ],
           "message": {
-            "text": "Command injection via taint analysis"
+            "text": "Command injection via taint analysis: os/exec.Command"
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -238,14 +273,16 @@
           "properties": {
             "component": "go-module",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./go-module",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G702"
         },
         {
-          "level": "error",
+          "level": "warning",
           "locations": [
             {
               "physicalLocation": {
@@ -268,8 +305,10 @@
           "properties": {
             "component": "go-module",
             "control": "sast",
-            "priority": "P1",
+            "fingerprint": "<cleared>",
+            "priority": "P2",
             "repository": "./go-module",
+            "scanner": "gosec",
             "tool": "gosec"
           },
           "ruleId": "G204"
@@ -281,10 +320,10 @@
           "rules": [
             {
               "fullDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               },
               "help": {
-                "text": "Command injection via taint analysis\nSeverity: HIGH\nConfidence: HIGH\n"
+                "text": "Command injection via taint analysis: os/exec.Command\nSeverity: HIGH\nConfidence: HIGH\n"
               },
               "id": "G702",
               "name": "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
@@ -294,7 +333,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Command injection via taint analysis"
+                "text": "Command injection via taint analysis: os/exec.Command"
               }
             },
             {

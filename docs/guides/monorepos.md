@@ -1,6 +1,6 @@
 ---
 title: Scan a monorepo
-description: One repository, many teams. How to carve it into components, give each team a pipeline that covers its own code, and keep two scans of one commit from erasing each other.
+description: How to split a monorepo into components, give each team a pipeline that covers its own code, and keep two scans of one commit from erasing each other.
 section: Guides
 order: 26
 ---
@@ -79,6 +79,10 @@ the output says so. That is the price of carving by ownership, and it is worth n
 tool that carves this way avoids it. A component that needs the whole tree analyzed together is one
 component with a wider `paths:`.
 
+`draugr doctor draugr.saga.yaml` looks up every `paths:` entry in the commit the scan would check
+out, and fails on an entry that is not committed there, such as a directory that has since moved.
+See [targets](../reference/cli.md#targets).
+
 ## Root files
 
 A file at the repository root belongs to the component whose `paths:` names it. A root lockfile,
@@ -94,8 +98,8 @@ names the files it builds from:
 ```
 
 Two components that both name `package-lock.json` both scan it, which is right when both ship what
-it pins. A member whose lockfile sits at the root and is not named appears under **Unread** with
-`no lockfile`, so the missing entry shows in the report.
+it pins. A member whose lockfile sits at the root and is not named appears under **Caveats** as
+`unread-files` with `no lockfile`, so the missing entry shows in the report.
 
 The scanners' configuration at the root, `.trivyignore`, `.semgrepignore`, `.gitleaks.toml` and the
 rest listed in [scoping a repository](../reference/saga-schema.md#scoping-a-repository), is kept for
@@ -113,24 +117,31 @@ draugr scan draugr.saga.yaml --labels team=web
 ```
 
 ```console
-DRAUGR  FAIL  draugr-demo 1.0  (scope: 1 of 3 components)  6.061s
+DRAUGR  FAIL  draugr-demo 1.0  7.9s
 
- 4 P1 4 P2 1 P3 0 P4
+ 8 P1 1 P2 0 P3 0 P4
+ Scoped to 1 of 3 components.
 
 CONTROLS
-  iac       pass   no priorities set
-  licenses  pass   no priorities set
-  sast      pass   no priorities set
-  sca       FAIL   4 P1 4 P2 1 P3
-  secrets   pass   no priorities set
+  iac       pass   no findings
+  licenses  pass   no findings · 1 file unread
+  sast      pass   no findings
+  sca       FAIL   8 P1 1 P2
+  secrets   pass   no findings
+
+CAVEATS  1 fails the run · config.gate.failOnCaveats: unread-files
+  ✗ unread-files · licenses · storefront
+      web/package-lock.json  records no license for 1 package
 
 COMPONENTS
-  storefront  FAIL   4 P1 4 P2 1 P3
+  storefront  ERROR  8 P1 1 P2
   api         not scanned
   platform    not scanned
 ```
 
 Every control still runs; what narrowed is which components they ran against.
+
+Video: [Saga labels: scan only your team's part of a shared repository](https://youtu.be/sUsuQxobwMA) (1:26).
 
 The team's pipeline is about the team's code, so its pull-request comment is too. Use a label rather
 than `--components`: a team knows the label it files under, and a list of component names in a

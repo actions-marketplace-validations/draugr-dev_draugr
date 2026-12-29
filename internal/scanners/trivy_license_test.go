@@ -22,11 +22,60 @@ const licenseJSON = `{"Results":[{"Target":"go.mod","Class":"license","Licenses"
 ]}]}`
 
 func TestTrivyLicenseArgs(t *testing.T) {
-	// JSON, not SARIF: Trivy's SARIF output contains no license findings at all.
-	want := "trivy fs --quiet --scanners license --format json /src"
+	// JSON, not SARIF: Trivy's SARIF output contains no license findings at all. --debug, not
+	// --quiet: the debug log is where Trivy names a file it could not parse. --offline-scan on every
+	// run, since this scanner never resolves a pom.xml remotely. --include-dev-deps, so a lockfile of
+	// development dependencies is read and each license there carries the development mark.
+	want := "trivy fs --debug --scanners license --format json --include-dev-deps --offline-scan /src"
 	if got := strings.Join(trivyLicenseArgs("/src", nil), " "); got != want {
 		t.Errorf("argv = %q, want %q", got, want)
 	}
+}
+
+// The repository mode passes the patterns the licenses control copied from sca's trivyFs block,
+// one flag each and before the directory, exactly as trivy-fs passes them. Two repositories, each
+// with its own patterns, so neither job's flags come from the other's config.
+func TestTrivyLicenseReadsWhatTrivyFSReadsThroughFilePatterns(t *testing.T) {
+	repo, _ := NewTrivyLicense().(licenseScanner).repo.(repoScanner)
+	fs, _ := NewTrivyFS().(repoScanner)
+	for dir, patterns := range map[string][]string{
+		"/work/api":    {`pip:requirements[^/]*\.txt$`},
+		"/work/worker": {`pip:requirements[^/]*\.txt$`, `pip:(^|/)requirements/[^/]+\.txt$`},
+	} {
+		cfg := plugin.Config{"filePatterns": patterns}
+		got := repo.args(dir, cfg)
+		if got[len(got)-1] != dir {
+			t.Fatalf("argv = %v, want the directory last", got)
+		}
+		if want := patternFlags(fs.args(dir, cfg)); !reflect.DeepEqual(patternFlags(got), want) || len(want) != 2*len(patterns) {
+			t.Errorf("%s: trivy-license passes %v, want trivy-fs's %v", dir, patternFlags(got), want)
+		}
+		if err := plugin.ValidateConfig(NewTrivyLicense().Info().ConfigSchema, cfg); err != nil {
+			t.Errorf("the job config the control writes is refused: %v", err)
+		}
+	}
+	// Set by the control, so not offered to a descriptor.
+	for _, opt := range plugin.Options(NewTrivyLicense().Info().ConfigSchema) {
+		if opt.Name == "filePatterns" {
+			t.Error("filePatterns is offered as a trivy-license option; it is copied from sca's")
+		}
+	}
+	// An image has no checkout for a pattern to match in.
+	argv, err := trivyLicenseImageArgv(plugin.ImageTarget{Ref: "alpine:3.19"}, plugin.Config{"filePatterns": []string{"pip:x"}})
+	if err != nil || slices.Contains(argv, "--file-patterns") {
+		t.Errorf("image argv = %v, %v; want no --file-patterns", argv, err)
+	}
+}
+
+// patternFlags is every --file-patterns flag in argv with its value.
+func patternFlags(argv []string) []string {
+	var out []string
+	for i, a := range argv {
+		if a == "--file-patterns" && i+1 < len(argv) {
+			out = append(out, a, argv[i+1])
+		}
+	}
+	return out
 }
 
 func TestParseTrivyLicensesReportsOnlyObligations(t *testing.T) {
@@ -42,7 +91,7 @@ func TestParseTrivyLicensesReportsOnlyObligations(t *testing.T) {
 		"license/AGPL-3.0-only/github.com/bad/lib":     sarif.LevelError,
 		"license/GPL-3.0-only/github.com/copyleft/lib": sarif.LevelWarning,
 		"license/MPL-2.0/github.com/mid/lib":           sarif.LevelNote,
-		"license/NOASSERTION/github.com/mystery/lib":   sarif.LevelNote,
+		"license/unknown/github.com/mystery/lib":       sarif.LevelNote,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d findings, want %d: %v", len(got), len(want), got)
@@ -85,6 +134,36 @@ func TestParseTrivyLicensesPolicyBeatsCategory(t *testing.T) {
 	// reciprocal would be a note; policy raises it to a warning.
 	if got := lvl["license/MPL-2.0/github.com/mid/lib"]; got != sarif.LevelWarning {
 		t.Errorf("warned license = %q, want warning", got)
+	}
+}
+
+// Two components list the same license in their own blocks. Each finding names its component's
+// setting, and whose policy it is ahead of it: the component's where only the component lists it,
+// the project's where the project does too. The rule the two share names neither.
+func TestParseTrivyLicensesNamesTheSettingThatListedTheLicense(t *testing.T) {
+	const denied = "license/Apache-2.0/github.com/spf13/cobra"
+	for comp, c := range map[string]struct{ from, owner string }{
+		"api":    {`components["api"].controls.licenses.deny`, `the "api" component's`},
+		"worker": {`config.controls.licenses.deny, components["worker"].controls.licenses.deny`, "this project's"},
+	} {
+		want := c.from
+		cfg := plugin.Config{denyKey: []string{"Apache-2.0"}, denyFromKey: map[string]any{"Apache-2.0": want}}
+		rep, err := parseTrivyLicenses([]byte(licenseJSON), t.TempDir(), cfg)
+		if err != nil {
+			t.Fatalf("%s: parse: %v", comp, err)
+		}
+		for _, r := range rep.Results {
+			if r.RuleID == denied && !strings.HasSuffix(r.Message, "Denied by "+c.owner+" license policy ("+want+").") {
+				t.Errorf("%s: message = %q", comp, r.Message)
+			}
+		}
+		if strings.Contains(rep.Rules[denied].FullDescription, "components[") {
+			t.Errorf("%s: the rule names a component: %q", comp, rep.Rules[denied].FullDescription)
+		}
+	}
+	// A job the control did not plan carries no sources, and names the project's key.
+	if got := policyReason("Flagged", warnKey, ""); got != "Flagged by this project's license policy (config.controls.licenses.warn)." {
+		t.Errorf("without a source: %q", got)
 	}
 }
 
@@ -174,7 +253,7 @@ func TestTrivyLicenseImageArgv(t *testing.T) {
 		t.Fatalf("argv: %v", err)
 	}
 	want := []string{"trivy", "image", "--quiet", "--scanners", "license", "--format", "json",
-		"ghcr.io/acme/api:1.4"}
+		"--offline-scan", "ghcr.io/acme/api:1.4"}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv = %v, want %v", argv, want)
 	}
@@ -386,5 +465,31 @@ func TestAPackageLicenseLocatesTheLockfileEntry(t *testing.T) {
 func TestLicenseSubjectWithNeitherPackageNorFile(t *testing.T) {
 	if got := licenseSubject(trivyLicense{Name: "MIT"}); got != "A file" {
 		t.Errorf("subject = %q, want a noun rather than a blank", got)
+	}
+}
+
+// trivy-license reads the module cache every repository's Go loaders fill, so it waits for them on
+// every repository in the run.
+func TestTrivyLicenseReadsAfterTheGoLoadersOfTheWholeRun(t *testing.T) {
+	info := NewTrivyLicense().Info()
+	if !info.ReadsAfterRun || !slices.Equal(info.ReadsAfter, []string{govulncheckScanner, gosecScannerName}) {
+		t.Errorf("ReadsAfter %v, ReadsAfterRun %v, want govulncheck and gosec across the run", info.ReadsAfter, info.ReadsAfterRun)
+	}
+}
+
+// A finding never names an owner its sources do not say: a source policyOwner cannot read, or two
+// components', is "the" license policy rather than the project's.
+func TestPolicyOwnerNamesOnlyWhatItsSourcesSay(t *testing.T) {
+	for from, want := range map[string]string{
+		`config.controls.licenses.deny`:                                                      "this project's",
+		`components["api"].controls.licenses.deny`:                                           `the "api" component's`,
+		`components["api"].controls.licenses.trivyLicense.deny`:                              `the "api" component's`,
+		`components["api"].controls.licenses.deny, components["web"].controls.licenses.deny`: "the",
+		`components[api].controls.licenses.deny`:                                             "the",
+		`something else`:                                                                     "the",
+	} {
+		if got := policyOwner(from); got != want {
+			t.Errorf("policyOwner(%q) = %q, want %q", from, got, want)
+		}
 	}
 }

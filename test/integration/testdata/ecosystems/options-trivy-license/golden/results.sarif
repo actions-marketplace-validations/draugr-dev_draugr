@@ -5,6 +5,203 @@
       "automationDetails": {
         "id": "options-trivy-license/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "default",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "full",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "licenses-deny",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "licenses-dev-default",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "licenses-dev-report",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "licenses-warn",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "licenses-warn-isc",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "trivy-license-deny",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "trivy-license-warn",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            },
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "trivyignore",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            }
+          ]
+        }
+      ],
       "originalUriBaseIds": {
         "%SRCROOT%": {
           "description": {
@@ -14,6 +211,133 @@
       },
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "default",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"default\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "full",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"full\"]}]",
+              "settings": "{\"licenses\":{\"trivyLicense\":\"6361591e03d4bbb4\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "licenses-deny",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"licenses-deny\"]}]",
+              "settings": "{\"licenses\":{\"deny\":\"bff46c3eca3b69e1\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "licenses-dev-default",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"licenses-dev-default\"]}]",
+              "settings": "{\"licenses\":{\"warn\":\"24843607822ab72d\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "licenses-dev-report",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"licenses-dev-report\"]}]",
+              "settings": "{\"licenses\":{\"devDependencies\":\"8d0ccb734a265b63\",\"warn\":\"24843607822ab72d\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "licenses-warn",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"licenses-warn\"]}]",
+              "settings": "{\"licenses\":{\"warn\":\"4700e6fa5422a990\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "licenses-warn-isc",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"licenses-warn-isc\"]}]",
+              "settings": "{\"licenses\":{\"warn\":\"bff46c3eca3b69e1\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "trivy-license-deny",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"trivy-license-deny\"]}]",
+              "settings": "{\"licenses\":{\"trivyLicense\":\"0453429c70069469\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "trivy-license-warn",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"trivy-license-warn\"]}]",
+              "settings": "{\"licenses\":{\"trivyLicense\":\"8ec4d3cc2c7d1e02\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "trivyignore",
+            "fields": {
+              "controls": "[\"licenses\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-license\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-license\",\"paths\":[\"trivyignore\"]}]",
+              "settings": "{\"licenses\":{\"warn\":\"795b0653db2607fe\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"scanner\",\"repository\":\"./options-trivy-license\",\"path\":\".trivyignore\",\"digests\":[\"03b1f65a7fa51c40\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "fields": {
               "repository": "./options-trivy-license",
@@ -41,7 +365,7 @@
             }
           ],
           "message": {
-            "text": "inherits is ISC. Denied by this project's license policy (config.controls.licenses.deny)."
+            "text": "inherits is ISC. Denied by the \"licenses-deny\" component's license policy (components[\"licenses-deny\"].controls.licenses.deny)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -49,8 +373,14 @@
           "properties": {
             "component": "licenses-deny",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "inherits",
+              "version": "2.0.4"
+            },
             "priority": "P1",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/ISC/inherits"
@@ -71,7 +401,7 @@
             }
           ],
           "message": {
-            "text": "ms is MIT. Denied by this project's license policy (config.controls.licenses.deny)."
+            "text": "ms is MIT. Denied by the \"trivy-license-deny\" component's license policy (components[\"trivy-license-deny\"].controls.licenses.trivyLicense.deny)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -79,8 +409,14 @@
           "properties": {
             "component": "trivy-license-deny",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "ms",
+              "version": "2.1.3"
+            },
             "priority": "P1",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/MIT/ms"
@@ -103,11 +439,97 @@
           "properties": {
             "component": "full",
             "control": "licenses",
+            "fingerprint": "<cleared>",
             "priority": "P2",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/LGPL-3.0"
+        },
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "licenses-dev-default/package-lock.json",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 15
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "ms is MIT. Flagged by the \"licenses-dev-default\" component's license policy (components[\"licenses-dev-default\"].controls.licenses.warn)."
+          },
+          "partialFingerprints": {
+            "primaryLocationLineHash/v1": "<cleared>"
+          },
+          "properties": {
+            "component": "licenses-dev-default",
+            "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "dev": true,
+              "name": "ms",
+              "version": "2.1.3"
+            },
+            "priority": "P2",
+            "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
+            "tool": "trivy-license"
+          },
+          "ruleId": "license/MIT/ms",
+          "suppressions": [
+            {
+              "justification": "development dependency",
+              "kind": "external",
+              "properties": {
+                "origin": "setting",
+                "source": "config.controls.licenses.devDependencies"
+              }
+            }
+          ]
+        },
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "licenses-dev-report/package-lock.json",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 15
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "ms is MIT. Flagged by the \"licenses-dev-report\" component's license policy (components[\"licenses-dev-report\"].controls.licenses.warn)."
+          },
+          "partialFingerprints": {
+            "primaryLocationLineHash/v1": "<cleared>"
+          },
+          "properties": {
+            "component": "licenses-dev-report",
+            "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "dev": true,
+              "name": "ms",
+              "version": "2.1.3"
+            },
+            "priority": "P2",
+            "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
+            "tool": "trivy-license"
+          },
+          "ruleId": "license/MIT/ms"
         },
         {
           "level": "warning",
@@ -125,7 +547,7 @@
             }
           ],
           "message": {
-            "text": "inherits is ISC. Flagged by this project's license policy (config.controls.licenses.warn)."
+            "text": "inherits is ISC. Flagged by the \"licenses-warn-isc\" component's license policy (components[\"licenses-warn-isc\"].controls.licenses.warn)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -133,8 +555,14 @@
           "properties": {
             "component": "licenses-warn-isc",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "inherits",
+              "version": "2.0.4"
+            },
             "priority": "P2",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/ISC/inherits"
@@ -155,7 +583,7 @@
             }
           ],
           "message": {
-            "text": "tslib is 0BSD. Flagged by this project's license policy (config.controls.licenses.warn)."
+            "text": "tslib is 0BSD. Flagged by the \"licenses-warn\" component's license policy (components[\"licenses-warn\"].controls.licenses.warn)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -163,8 +591,14 @@
           "properties": {
             "component": "licenses-warn",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "tslib",
+              "version": "2.6.2"
+            },
             "priority": "P2",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/0BSD/tslib"
@@ -185,7 +619,7 @@
             }
           ],
           "message": {
-            "text": "sprintf-js is BSD-3-Clause. Flagged by this project's license policy (config.controls.licenses.warn)."
+            "text": "sprintf-js is BSD-3-Clause. Flagged by the \"trivy-license-warn\" component's license policy (components[\"trivy-license-warn\"].controls.licenses.trivyLicense.warn)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -193,8 +627,14 @@
           "properties": {
             "component": "trivy-license-warn",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "sprintf-js",
+              "version": "1.1.3"
+            },
             "priority": "P2",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/BSD-3-Clause/sprintf-js"
@@ -215,7 +655,7 @@
             }
           ],
           "message": {
-            "text": "argparse is Python-2.0. Flagged by this project's license policy (config.controls.licenses.warn)."
+            "text": "argparse is Python-2.0. Flagged by the \"trivyignore\" component's license policy (components[\"trivyignore\"].controls.licenses.warn)."
           },
           "partialFingerprints": {
             "primaryLocationLineHash/v1": "<cleared>"
@@ -223,8 +663,14 @@
           "properties": {
             "component": "trivyignore",
             "control": "licenses",
+            "fingerprint": "<cleared>",
+            "package": {
+              "name": "argparse",
+              "version": "2.0.1"
+            },
             "priority": "P2",
             "repository": "./options-trivy-license",
+            "scanner": "trivy-license",
             "tool": "trivy-license"
           },
           "ruleId": "license/Python-2.0/argparse",

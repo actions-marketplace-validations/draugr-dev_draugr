@@ -7,10 +7,10 @@ order: 90
 
 # Scanner: `kube-bench` (CIS Kubernetes Benchmark)
 
-- **Control:** [`infrastructure`](../controllers/infrastructure.md)
+- **Control:** [`kubernetes`](../controllers/kubernetes.md)
 - **Tool:** Aqua **kube-bench**, https://github.com/aquasecurity/kube-bench
 - **Status:** ✅ implemented (CIS section 5)
-- **Target:** a Kubernetes cluster (`InfraTarget`)
+- **Target:** a Kubernetes cluster (`KubernetesTarget`)
 - **License / terms:** **Apache-2.0** (permissive). Run via **exec**.
 
 ## What it does
@@ -18,11 +18,11 @@ order: 90
 Runs
 
 ```
-kube-bench run --json --targets policies [--version <cluster version>] [--config-dir <dir>]
+kube-bench run --json --targets policies [--version <cluster version> | --benchmark <name>] [--config-dir <dir>]
 ```
 
-and converts the result to SARIF. `--version` is supplied for a vanilla cluster and deliberately
-withheld for a managed one. See [choosing the benchmark](#draugr-chooses-the-benchmark).
+and converts the result to SARIF. `--version` is supplied for a vanilla cluster, and `--benchmark`
+with the provider's benchmark for a managed one. See [choosing the benchmark](#draugr-chooses-the-benchmark).
 
 **JSON rather than SARIF**: kube-bench has no SARIF output, so the conversion is ours. It is the
 second such scanner after [`trivy-license`](trivy-license.md), which is why a tool adapter can
@@ -34,8 +34,8 @@ kube-bench has no cluster flag: every `policies` check shells out to `kubectl`, 
 cluster from the environment. Left alone it would audit whatever context the machine happens to
 have selected.
 
-So the scanner resolves the context, the component's `ref`, or an explicit `context` setting, copies
-the kubeconfig with that context made current, and points the tool at the copy through `KUBECONFIG`.
+So the scanner resolves the context, the cluster's `context` under `clusters:` or the kubeconfig's
+current one, copies the kubeconfig with that context made current, and points the tool at the copy through `KUBECONFIG`.
 A copy rather than `kubectl config use-context`, which would change the operator's own default as a
 side effect of running a scan. The temporary file is removed afterwards.
 
@@ -45,20 +45,23 @@ kube-bench maps a Kubernetes version to a CIS benchmark, and detects that versio
 kubelet on the node it runs on. Off a node it cannot, and it does not say so. It falls back to
 **1.18** and audits against **cis-1.6**, a benchmark for Kubernetes 1.16.
 
-Measured against a v1.34 cluster:
+Measured against a v1.34 cluster with kube-bench 0.16.0:
 
 | | benchmark used | findings |
 |---|---|---|
 | kube-bench detecting for itself | `cis-1.6` | 24 |
 | version supplied by Draugr | `cis-1.12` | 29 |
 
+From kube-bench 0.17.0, the release `draugr tools install` pins, the version a v1.34 cluster
+supplies maps to `cis-2.0`, which has the same check numbers as `cis-1.12`.
+
 A compliance report against the wrong standard is worse than no report, and this one arrives
 quietly. So Draugr asks the cluster for its version, the same ambient kubeconfig the `k8s-images`
-surveyor uses, and passes `--version`, letting kube-bench apply its own mapping. Its mapping stays
-correct as it adds benchmarks; a table copied into Draugr would drift.
+surveyor uses. For a vanilla cluster it passes `--version`, and kube-bench's own mapping picks the
+benchmark.
 
-If the version cannot be determined, the scan **fails** rather than falling back. Set `version`
-or `benchmark` to override.
+If the version cannot be determined, the scan **fails** rather than falling back. Set the cluster's
+`version` or `benchmark` under `clusters:` to override.
 
 ### On a managed cluster, supplying the version is the wrong move
 
@@ -71,9 +74,9 @@ if isEmpty(benchmarkVersion) && isEmpty(kubeVersion) && !isEmpty(platform.Name) 
 }
 ```
 
-The provider benchmarks, `eks-*`, `gke-*`, `aks-*`, `ack-*`, and the k3s and RKE ones, are reachable
-**only when neither flag is set**. Passing `--version` to fix one wrong answer therefore guarantees
-a different one: every managed cluster falls through to generic `cis-*`.
+kube-bench's own selection reaches the provider benchmarks, `eks-*`, `gke-*`, `aks-*`, `ack-*`, and
+the k3s and RKE ones, only when neither flag is set. Passing `--version` therefore guarantees a
+different answer: every managed cluster falls through to generic `cis-*`.
 
 And that is not a near-miss. The provider benchmarks are not subsets: they drop the control-plane
 checks that are not the customer's to make, and are unanswerable on a managed control plane anyway,
@@ -86,9 +89,15 @@ So Draugr reads the platform out of the same `GitVersion` it already fetched
 | cluster | flags passed | benchmark chosen by |
 |---|---|---|
 | vanilla (`v1.34.0`) | `--version 1.34` | kube-bench's version mapping |
-| recognized platform | *neither* | kube-bench's platform mapping |
+| recognized platform | `--benchmark <provider's>` | kube-bench's platform mapping, applied by Draugr |
 | `benchmark` set | `--benchmark <value>` | you |
 | `version` set | `--version <value>` | kube-bench's version mapping |
+
+kube-bench would apply that mapping itself if given neither flag. It detects the platform by
+running `kubectl version -o json` and reading stdout and stderr together. A kubectl more than one
+minor version away from the server prints a skew warning into that output, the JSON does not parse,
+and kube-bench assumes 1.18 and audits `cis-1.6`. So Draugr applies kube-bench's platform table to
+the version it already read, and passes the result as `--benchmark`.
 
 A build suffix is not automatically a platform. `v1.31.0-rc.1` parses exactly like
 `v1.30.4-eks-a737599`, so only suffixes kube-bench actually maps count. A release candidate stays
@@ -127,9 +136,10 @@ object, so this scanner cannot reach the same conclusion; set `benchmark` for it
 
 ### The output is the guarantee, not the input
 
-Withholding the flags hands the choice to a tool that has its own fallback, the same 1.18 fallback
-described above. So Draugr does not assume it worked: kube-bench states the benchmark it used in
-every control it emits, and the scan **fails** if that does not match the platform detected.
+A kube-bench other than the pinned one, or a config tree without the benchmark named, can still end
+up elsewhere, by the same 1.18 fallback described above. So Draugr does not assume it worked:
+kube-bench states the benchmark it used in every control it emits, and the scan **fails** if that
+does not match the platform detected.
 
 A run that audited the wrong standard is a failed scan, not a finding-free pass. The error names
 the benchmark used, the platform expected, and the setting that resolves it.
@@ -162,9 +172,9 @@ The count is the flattering way to describe this mode. In `cis-1.12`:
 | carrying an audit command | 11 |
 
 So 23 of them are prompts for a human with nothing behind them, and none of the 34 counts toward
-a compliance score. Both unscored `FAIL` and `WARN` map to a SARIF warning, which is why this
-mode's output is a list of warnings rather than a verdict: it is telling you what to review, not
-what it measured.
+a compliance score. kube-bench reports a check it does not score as `WARN` when it fails, the
+status it also gives a manual check, and the check's type tells them apart: a failure of a check
+with an audit command is a finding, at warning, and a manual check is listed as left for a person.
 
 Two consequences worth being direct about:
 
@@ -177,13 +187,12 @@ Two consequences worth being direct about:
 
 This scanner always audits the whole cluster. Its checks are `kubectl` pipelines with the scope
 written into them, `--all-namespaces`, with no flag to change it, so a component that sets
-`namespaces` on its infrastructure entry cannot be honored.
+`namespaces` on its `kubernetes` entry cannot be honored.
 
-So it is not planned for such a component, the way a controller does not plan for an
-infrastructure kind it has no benchmark for. The alternative is worse than a missing feature: the
+So it is not planned for such a component. The alternative is worse than a missing feature: the
 report would look scoped, the rule ids would look scoped, and the findings would be somebody
-else's. The report names the skip under **Not measured**, because a scanner that quietly does not
-run reads exactly like one that ran and found nothing.
+else's. The report names the skip under **Caveats** as `not-measured`, because a scanner that
+quietly does not run reads exactly like one that ran and found nothing.
 
 Nothing needs disabling by hand. Declare the cluster twice, once narrowed to the namespaces a
 component owns, once whole, and each scanner runs where it can answer.
@@ -201,21 +210,25 @@ decides more of the 34 than a shell pipeline can. It is the default.
 | kube-bench status | SARIF level | Reported? |
 |---|---|---|
 | `FAIL`, scored | error | yes |
-| `FAIL`, unscored | warning | yes |
-| `WARN` | warning | yes |
+| `WARN` on a check with an audit command | warning | yes |
+| `WARN` on a manual check |, | **no**, listed as left for a person |
 | `PASS`, `INFO` |, | **no** |
 
-A scored `FAIL` is the benchmark saying the cluster is out of compliance and counting it. `WARN`
-means "manual check required", a prompt for a human, not a defect; reporting it as an error would
-make a clean cluster impossible.
+A scored `FAIL` is the benchmark saying the cluster is out of compliance and counting it.
+kube-bench reports a check it does not score as `WARN` when its audit fails it, so a `WARN` on a
+check with an audit command is a decided failure. A `WARN` on a manual check, one kube-bench runs
+no audit for, is a prompt for a person to review it. It is listed as left for a person
+([`unsettledChecks`](../../docs/reference/report-schema.md)) rather than reported as a finding:
+nothing was seen to fail, and nothing changed in the cluster clears it.
 
 Passing checks are not findings. A report listing three hundred passes buries the dozen failures,
 which is the same reasoning that keeps permissive licenses out of the `licenses` control.
 
 Rule ids are `kube-bench/cis/<check number>`, e.g. `kube-bench/cis/5.1.1`, namespaced because
-`draugr-draugr-k8s-policies` audits the same benchmark with the same numbering, and a bare
+`draugr-k8s-policies` audits the same benchmark with the same numbering, and a bare
 `cis/5.1.1` would be an id two tools both claim. A `config.exclude` rule reads the way the benchmark
-does.
+does. Where both scanners report a check of the same benchmark revision, the check is one finding,
+counted under the copy that decided it, and excluding either rule id sets both copies aside.
 
 ## Installation
 
@@ -241,10 +254,10 @@ descriptor said nothing.
 
 ## Notes
 
-- Integration mode: **exec**. `kube-bench` and `kubectl` must both be on `PATH`, and the
-  kubeconfig must reach the cluster. Both are declared, so `draugr doctor` reports either as
-  missing before a scan rather than after. Neither is fetched by `draugr tools install`, so both
-  are yours to provide.
+- Integration mode: **exec**. `draugr tools install kube-bench` fetches kube-bench and its
+  benchmark definitions. `kubectl` is not fetched, and has to be on `PATH` with a kubeconfig that
+  reaches the cluster. Both are declared, so `draugr doctor` reports either as missing before a
+  scan rather than after.
 - **The kubectl requirement is kube-bench's, not Draugr's.** Its section 5 checks are shell
   scripts that invoke kubectl; exec'ing the tool means exec'ing kubectl.
   [`draugr-k8s-policies`](draugr-k8s-policies.md) reads the API directly and needs neither.

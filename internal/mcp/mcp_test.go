@@ -17,12 +17,11 @@ import (
 
 	"github.com/draugr-dev/draugr/internal/builtins"
 	"github.com/draugr-dev/draugr/internal/sagatest"
-	"github.com/draugr-dev/draugr/internal/scanpolicy"
 	"github.com/draugr-dev/draugr/pkg/engine"
-	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
+	"github.com/draugr-dev/draugr/pkg/skald"
 	"github.com/draugr-dev/draugr/pkg/surveyor"
 )
 
@@ -140,19 +139,6 @@ func TestListControls(t *testing.T) {
 	}
 }
 
-func TestGetSchemaReturnsTheEmbeddedSchema(t *testing.T) {
-	out, err := GetSchema()
-	if err != nil {
-		t.Fatalf("GetSchema: %v", err)
-	}
-	if out.Schema["$schema"] == nil {
-		t.Errorf("no $schema key; this should be a JSON Schema document: %v", out.Schema)
-	}
-	if out.Version == "" {
-		t.Error("the schema must say which build it came from, that's the point of asking Draugr rather than the web")
-	}
-}
-
 // misspelledKey is built rather than written so the spell checker doesn't flag the fixture;
 // a typo'd field is exactly what this test needs the descriptor to contain.
 var misspelledKey = "nm" + "ae"
@@ -205,7 +191,7 @@ func TestSummarizeRanksAndCaps(t *testing.T) {
 			{RuleID: "mid", Level: sarif.LevelWarning, Priority: "P2", Message: "meh"},
 		},
 	}
-	out := summarize(rep, "", 0)
+	out := summarized(rep, "", 0)
 	if out.Total != 3 || out.Returned != 3 {
 		t.Errorf("total/returned = %d/%d, want 3/3", out.Total, out.Returned)
 	}
@@ -221,7 +207,7 @@ func TestSummarizeRanksAndCaps(t *testing.T) {
 	}
 
 	// Filtering narrows the list, not the counts: the rest of the backlog didn't vanish.
-	narrowed := summarize(rep, "p2", 0)
+	narrowed := summarized(rep, "p2", 0)
 	if narrowed.Returned != 2 {
 		t.Errorf("returned = %d, want 2", narrowed.Returned)
 	}
@@ -230,7 +216,7 @@ func TestSummarizeRanksAndCaps(t *testing.T) {
 	}
 
 	// Truncation has to announce itself, or the agent reads a partial list as complete.
-	capped := summarize(rep, "", 1)
+	capped := summarized(rep, "", 1)
 	if len(capped.Findings) != 1 || capped.Note == "" {
 		t.Errorf("capped = %+v, want 1 finding and a note", capped)
 	}
@@ -240,7 +226,7 @@ func TestSummarizeRanksAndCaps(t *testing.T) {
 // question than the one asked, and Sagas without classification are common.
 func TestSummarizeKeepsUnprioritizedFindings(t *testing.T) {
 	rep := sarif.Report{Results: []sarif.Result{{RuleID: "r", Level: sarif.LevelError, Message: "m"}}}
-	if out := summarize(rep, "p1", 0); out.Returned != 1 {
+	if out := summarized(rep, "p1", 0); out.Returned != 1 {
 		t.Errorf("returned = %d, want the unprioritized finding kept", out.Returned)
 	}
 }
@@ -284,7 +270,7 @@ func TestSummarizeReportToolReadsAFile(t *testing.T) {
 }
 
 func TestScanToolRejectsAMissingPath(t *testing.T) {
-	h := scanTool(builtins.Registry(), ScanAlways)
+	h := scanTool(builtins.Registry(), ScanAlways, nil)
 	if _, _, err := h(context.Background(), nil, ScanInput{}); err == nil {
 		t.Error("want an error without a path")
 	}
@@ -318,8 +304,8 @@ func TestToolsAnswerOverASession(t *testing.T) {
 	}
 	var schema SchemaOutput
 	decode(t, res, &schema)
-	if len(schema.Schema) == 0 {
-		t.Error("no schema came back")
+	if len(schema.Fields) == 0 {
+		t.Error("no outline came back")
 	}
 
 	// A tool error must arrive as a tool error, not a transport failure: the model has to be
@@ -344,7 +330,7 @@ func TestScanToolReturnsAVerdict(t *testing.T) {
 		"project: app\nrelease:\n  version: \"1.0\"\ncomponents:\n  - name: api\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, out, err := scanTool(builtins.Registry(), ScanAlways)(context.Background(), nil, ScanInput{Path: path})
+	_, out, err := scanTool(builtins.Registry(), ScanAlways, nil)(context.Background(), nil, ScanInput{Path: path})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -367,7 +353,7 @@ func TestScanToolSaysWhatItDidNotLookAt(t *testing.T) {
 			"  - name: api\n    images:\n      - image: registry.example.com/api:1.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, out, err := scanTool(builtins.Registry(), ScanAlways)(context.Background(), nil, ScanInput{Path: path})
+	_, out, err := scanTool(builtins.Registry(), ScanAlways, nil)(context.Background(), nil, ScanInput{Path: path})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -388,13 +374,15 @@ func TestScanToolSaysWhatItDidNotLookAt(t *testing.T) {
 
 func TestSortFindingsBreaksTies(t *testing.T) {
 	fs := []Finding{
-		{Priority: "P1", Severity: "high", Score: 7},
-		{Priority: "P1", Severity: "high", Score: 9}, // same priority and severity, higher score
-		{Priority: "P1", Severity: "critical"},       // same priority, worse severity
+		{Priority: "P1", Severity: "high", RankedSeverity: "high", Score: 7},
+		{Priority: "P1", Severity: "high", RankedSeverity: "high", Score: 9}, // same priority and severity, higher score
+		// Same priority, worse ranked severity, and a scanner's rating below both: the order is the
+		// report's, which reads the ranked one.
+		{Priority: "P1", Severity: "medium", RankedSeverity: "critical"},
 	}
 	sortFindings(fs)
-	if fs[0].Severity != "critical" {
-		t.Errorf("severity should break a priority tie: %+v", fs)
+	if fs[0].RankedSeverity != "critical" {
+		t.Errorf("ranked severity should break a priority tie: %+v", fs)
 	}
 	if fs[1].Score != 9 {
 		t.Errorf("score should break a severity tie: %+v", fs)
@@ -443,7 +431,7 @@ func TestAskModeRefusesWithoutApproval(t *testing.T) {
 		"project: app\nrelease:\n  version: \"1.0\"\ncomponents:\n  - name: api\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := scanTool(builtins.Registry(), ScanAsk)
+	h := scanTool(builtins.Registry(), ScanAsk, nil)
 	_, _, err := h(context.Background(), nil, ScanInput{Path: path})
 	if err == nil {
 		t.Fatal("want a refusal when there's no session to ask through")
@@ -457,7 +445,7 @@ func TestAskModeRefusesWithoutApproval(t *testing.T) {
 		t.Error("want a refusal without a session")
 	}
 	// Always mode doesn't consult anyone, so it gets past consent and fails on the descriptor.
-	_, _, err = scanTool(builtins.Registry(), ScanAlways)(context.Background(), nil,
+	_, _, err = scanTool(builtins.Registry(), ScanAlways, nil)(context.Background(), nil,
 		ScanInput{Path: "does-not-exist.saga.yaml"})
 	if err == nil || strings.Contains(err.Error(), "approval") {
 		t.Errorf("always mode should not ask for approval, got: %v", err)
@@ -598,11 +586,11 @@ func TestDiscoverySurvivesAnUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	locked := filepath.Join(root, "locked")
-	if err := os.Mkdir(locked, 0o000); err != nil { //nolint:gosec // unreadable on purpose: that's the case under test
+	if err := os.Mkdir(locked, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	// Restore a mode the test framework can remove.
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o750) }) //nolint:gosec // a directory needs the execute bit
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o750) }) // #nosec G302 -- a directory needs the execute bit
 
 	found, err := findSagas(root)
 	if err != nil {
@@ -676,9 +664,9 @@ func TestCheckToolsReportsWhatIsMissing(t *testing.T) {
 	// An empty PATH makes every scanner missing, which is the case worth getting right.
 	t.Setenv("PATH", dir)
 
-	_, out, err := CheckToolsTool(context.Background(), nil, CheckToolsInput{Path: path})
+	_, out, err := checkToolsTool(builtins.Registry(), nil)(context.Background(), nil, CheckToolsInput{Path: path})
 	if err != nil {
-		t.Fatalf("CheckToolsTool: %v", err)
+		t.Fatalf("check_tools: %v", err)
 	}
 	if out.Ready {
 		t.Error("nothing is installed; ready should be false")
@@ -704,9 +692,9 @@ func TestCheckToolsReportsWhatIsMissing(t *testing.T) {
 
 // A missing *optional* tool is not a problem and must not be reported as one.
 func TestCheckToolsIgnoresOptionalTools(t *testing.T) {
-	_, out, err := CheckToolsTool(context.Background(), nil, CheckToolsInput{})
+	_, out, err := checkToolsTool(builtins.Registry(), nil)(context.Background(), nil, CheckToolsInput{})
 	if err != nil {
-		t.Fatalf("CheckToolsTool: %v", err)
+		t.Fatalf("check_tools: %v", err)
 	}
 	for _, tool := range out.Tools {
 		if tool.Optional && !tool.Installed {
@@ -873,12 +861,12 @@ func TestSummarizeDoesNotHandBackAcceptedRisk(t *testing.T) {
 	rep := sarif.Report{Results: []sarif.Result{
 		{RuleID: "CVE-ACCEPTED", Level: sarif.LevelError, HasScore: true, Score: 9.8, Priority: "P1",
 			Suppression: &sarif.Suppression{
-				Kind: "external", Justification: "not reachable", AcceptedBy: "sec@example.com",
+				Kind: "external", Justification: "not reachable", Origin: sarif.OriginSaga,
 			}},
 		{RuleID: "CVE-LIVE", Level: sarif.LevelError, HasScore: true, Score: 9.8, Priority: "P1"},
 	}}
 
-	out := summarize(rep, "", 20)
+	out := summarized(rep, "", 20)
 	if out.Counts.Critical != 1 || out.Total != 1 {
 		t.Errorf("a suppressed finding was counted as work: counts=%+v total=%d", out.Counts, out.Total)
 	}
@@ -889,32 +877,6 @@ func TestSummarizeDoesNotHandBackAcceptedRisk(t *testing.T) {
 	// accepted risk from one nobody has looked at.
 	if out.Suppressed != 1 {
 		t.Errorf("the accepted finding vanished entirely: suppressed=%d", out.Suppressed)
-	}
-}
-
-// TestScanUsesTheDescriptorsGate: a Saga that gates a control at a different band says so for a
-// reason, and an agent reporting a verdict under a policy the project did not choose disagrees
-// with that project's own CI about its own descriptor.
-func TestScanUsesTheDescriptorsGate(t *testing.T) {
-	reports := map[string]sarif.Report{
-		"licenses": {Results: []sarif.Result{
-			{RuleID: "GPL-3.0", Level: sarif.LevelError, HasScore: true, Score: 7.5},
-		}},
-	}
-	// The finding is high. A descriptor gating licenses at critical expects a pass.
-	gate := &saga.GateConfig{FailOn: "high", Controls: map[string]string{"licenses": "critical"}}
-	perControl, perControlBand := scanpolicy.GateThresholds(gate)
-	got := norn.Policy{
-		FailOn:         sarif.SeverityHigh,
-		PerControl:     perControl,
-		PerControlBand: perControlBand,
-	}.Evaluate(reports)
-	if got.Verdict != norn.Pass {
-		t.Errorf("the descriptor's gate was ignored: %s", got.Verdict)
-	}
-	// And without the block, the default band applies.
-	if plain := (norn.Policy{FailOn: sarif.SeverityHigh}).Evaluate(reports); plain.Verdict != norn.Fail {
-		t.Errorf("the default gate should fail on a high finding: %s", plain.Verdict)
 	}
 }
 
@@ -976,6 +938,22 @@ func TestExplainTakesTheIdSomebodyRetypes(t *testing.T) {
 	}
 }
 
+func TestExplainTakesTheNameARowPrints(t *testing.T) {
+	rep := explainFixture()
+	const id = "dockerfile.security.missing-user.missing-user"
+	rep.Rules[id] = sarif.Rule{ShortDescription: "no USER"}
+	rep.Results = append(rep.Results, sarif.Result{RuleID: id, Location: sarif.Location{URI: "Dockerfile"}})
+
+	_, out, err := ExplainRuleTool(context.Background(), nil,
+		ExplainInput{RuleID: "missing-user", Path: writeSARIF(t, rep)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.RuleID != id {
+		t.Errorf("the name a row prints should resolve to its rule, got %q", out.RuleID)
+	}
+}
+
 // TestExplainRefusesAnAmbiguousId. Picking one would explain a rule nobody asked about, and the
 // caller would have no way to tell.
 func TestExplainRefusesAnAmbiguousId(t *testing.T) {
@@ -1025,18 +1003,23 @@ func TestFixListGroupsWhatOneChangeClears(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Actions) != 2 {
-		t.Fatalf("want one action per fix, got %d: %+v", len(out.Actions), out.Actions)
+	acts := allActions(out)
+	if len(acts) != 2 {
+		t.Fatalf("want one action per fix, got %d: %+v", len(acts), acts)
 	}
-	if out.Actions[0].Clears != 2 {
-		t.Errorf("the upgrade should clear both of its findings: %+v", out.Actions[0])
+	if acts[0].Clears != 2 {
+		t.Errorf("the upgrade should clear both of its findings: %+v", acts[0])
 	}
 	// Ordered by the worst thing each clears, not by how many. A P1 outranks volume.
-	if out.Actions[0].Priority != "P1" {
-		t.Errorf("actions should lead with the worst priority they clear: %+v", out.Actions)
+	if acts[0].Priority != "P1" {
+		t.Errorf("actions should lead with the worst priority they clear: %+v", acts)
 	}
 	if out.Clears != 3 {
 		t.Errorf("clears should total what the list resolves, got %d", out.Clears)
+	}
+	// What to do, without every finding under it; the counts answer the question.
+	if up := acts[0]; up.Package != "jinja2" || up.From != "2.10" || up.ID == "" || len(up.Fingerprints) != 0 {
+		t.Errorf("the upgrade should name its dependency and carry no findings: %+v", up)
 	}
 }
 
@@ -1047,15 +1030,15 @@ func TestFixListLeavesAcceptedRiskOut(t *testing.T) {
 		{RuleID: "CVE-ACCEPTED", Priority: "P1", Level: sarif.LevelError,
 			Location: sarif.Location{URI: "a"},
 			Suppression: &sarif.Suppression{
-				Kind: "external", Justification: "not reachable", AcceptedBy: "sec@example.com",
+				Kind: "external", Justification: "not reachable", Origin: sarif.OriginSaga,
 			}},
 	}}
 	_, out, err := FixListTool(context.Background(), nil, FixListInput{Path: writeSARIF(t, rep)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Actions) != 0 {
-		t.Errorf("an accepted finding was proposed as work: %+v", out.Actions)
+	if len(out.Lists) != 0 {
+		t.Errorf("an accepted finding was proposed as work: %+v", out.Lists)
 	}
 }
 
@@ -1091,7 +1074,7 @@ func TestFindingsCarryWhatItTakesToAct(t *testing.T) {
 			},
 		}},
 	}
-	out := summarize(rep, "", 20)
+	out := summarized(rep, "", 20)
 	if len(out.Findings) != 1 {
 		t.Fatalf("want one finding, got %+v", out.Findings)
 	}
@@ -1124,12 +1107,12 @@ func TestRemediationIsNotTheFindingRepeated(t *testing.T) {
 		Rules:   map[string]sarif.Rule{"R": {ShortDescription: "same text", FullDescription: "same text"}},
 		Results: []sarif.Result{{RuleID: "R", Level: sarif.LevelWarning, Message: "same text"}},
 	}
-	if got := summarize(rep, "", 20).Findings[0].Remediation; got != "" {
+	if got := summarized(rep, "", 20).Findings[0].Remediation; got != "" {
 		t.Errorf("the finding was echoed back as its own fix: %q", got)
 	}
 	// And a rule the report never described has nothing to offer rather than something wrong.
 	bare := sarif.Report{Results: []sarif.Result{{RuleID: "unknown", Level: sarif.LevelWarning}}}
-	if got := summarize(bare, "", 20).Findings[0].Remediation; got != "" {
+	if got := summarized(bare, "", 20).Findings[0].Remediation; got != "" {
 		t.Errorf("a rule with no entry should yield no remediation, got %q", got)
 	}
 }
@@ -1170,6 +1153,52 @@ func TestDiffAnswersWhetherTheChangeMadeItWorse(t *testing.T) {
 	}
 	if !out.WouldFail || out.GateApplied != "high" {
 		t.Errorf("a new critical should trip a gate set to high: %+v", out)
+	}
+}
+
+// TestDiffCountsAFindingThatChangedComponentAsMoved. Splitting a component reports every finding
+// it held under a new one; an assistant told that is a change with nothing new or fixed, rather
+// than a change that introduced the whole backlog.
+func TestDiffCountsAFindingThatChangedComponentAsMoved(t *testing.T) {
+	f := sarif.Result{RuleID: "CVE-1", Tool: "trivy", Priority: "P1", Level: sarif.LevelError,
+		Repository: "repo", Location: sarif.Location{URI: "api/go.mod", StartLine: 3}}
+	was, now := f, f
+	was.Component, now.Component = "app", "api"
+
+	_, out, err := DiffReportsTool(context.Background(), nil, DiffInput{
+		BasePath:  writeSARIF(t, sarif.Report{Results: []sarif.Result{was}}),
+		HeadPath:  writeSARIF(t, sarif.Report{Results: []sarif.Result{now}}),
+		FailOnNew: "P1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.NewCount != 0 || out.FixedCount != 0 || out.MovedCount != 1 || out.WouldFail {
+		t.Errorf("want one moved finding and no gate failure, got %+v", out)
+	}
+}
+
+// TestDiffCountsAFindingThatChangedBandAsReranked. Declaring a component's context moves bands and
+// nothing else; an assistant told only new and fixed would report that the change did nothing.
+func TestDiffCountsAFindingThatChangedBandAsReranked(t *testing.T) {
+	f := sarif.Result{RuleID: "CVE-1", Tool: "trivy", Level: sarif.LevelError, Component: "worker",
+		Repository: "repo", Location: sarif.Location{URI: "worker/package-lock.json", StartLine: 3}}
+	g := f
+	g.RuleID, g.Location.StartLine = "CVE-2", 9
+	wasF, nowF, wasG, nowG := f, f, g, g
+	wasF.Priority, nowF.Priority = "P1", "P3"
+	wasG.Priority, nowG.Priority = "P4", "P1"
+
+	_, out, err := DiffReportsTool(context.Background(), nil, DiffInput{
+		BasePath:  writeSARIF(t, sarif.Report{Results: []sarif.Result{wasF, wasG}}),
+		HeadPath:  writeSARIF(t, sarif.Report{Results: []sarif.Result{nowF, nowG}}),
+		FailOnNew: "P1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.NewCount != 0 || out.FixedCount != 0 || out.RerankedCount != 2 || out.RaisedCount != 1 || out.WouldFail {
+		t.Errorf("want two reranked findings, one raised, and no gate failure, got %+v", out)
 	}
 }
 
@@ -1423,7 +1452,8 @@ func TestSurveyIsNotServedWithoutSurveyors(t *testing.T) {
 }
 
 // Two components, and a file two controls missed: named once per component with both controls,
-// and the same path in the other component kept apart.
+// and the same path in the other component kept apart. A file one scanner of a control missed and
+// another read is not unread, as in the console's caveats.
 func TestUnreadFilesNamesEachFileOncePerComponent(t *testing.T) {
 	lock := engine.UnreadInput{Repository: "https://example.com/api", Path: "pyproject.toml", Reason: "no lockfile"}
 	got := unreadFiles([]engine.InputCoverage{
@@ -1431,6 +1461,8 @@ func TestUnreadFilesNamesEachFileOncePerComponent(t *testing.T) {
 		{Component: "api", Control: "sca", Read: 1, Unread: []engine.UnreadInput{lock}},
 		{Component: "worker", Control: "sca", Read: 2, Unread: []engine.UnreadInput{lock}},
 		{Component: "web", Control: "sca", Read: 1},
+		{Component: "android", Control: "sca", Read: 2, Missed: []engine.MissedInput{{Repository: "https://example.com/app",
+			Path: "buildscript-gradle.lockfile", Scanner: "grype-fs", Reason: "no packages read"}}},
 	})
 	want := []UnreadFile{
 		{Component: "api", Repository: lock.Repository, Path: "pyproject.toml", Reason: "no lockfile", Controls: []string{"licenses", "sca"}},
@@ -1451,5 +1483,52 @@ func TestInstructionsDescribeEffectsMode(t *testing.T) {
 	}
 	if strings.Contains(got, "not enabled") {
 		t.Errorf("effects mode has a scan tool:\n%s", got)
+	}
+}
+
+// TestFixListNarrowsToOneKindOfWork: asked for the code list, fix_list returns only what changes
+// the code, with totals counted over that list, so an assistant answering "what should a developer
+// change first" is not handed an upgrade that outranks every code fix on volume.
+func TestFixListNarrowsToOneKindOfWork(t *testing.T) {
+	pkg := &sarif.Package{Name: "jinja2", Version: "2.10", FixedVersion: "3.1.6", Ecosystem: "pip"}
+	rep := sarif.Report{Results: []sarif.Result{
+		{RuleID: "CVE-1", Priority: "P1", Level: sarif.LevelError, Package: pkg, Control: "sca",
+			Location: sarif.Location{URI: "app/requirements.txt"}},
+		{RuleID: "CVE-2", Priority: "P1", Level: sarif.LevelError, Package: pkg, Control: "sca",
+			Location: sarif.Location{URI: "app/requirements.txt"}},
+		{RuleID: "B602", Priority: "P1", Level: sarif.LevelError, Control: "sast",
+			Location: sarif.Location{URI: "app/app.py", StartLine: 23}},
+		{RuleID: "DS-0002", Priority: "P2", Level: sarif.LevelError, Control: "iac",
+			Location: sarif.Location{URI: "app/Dockerfile", StartLine: 1}},
+	}}
+	path := writeSARIF(t, rep)
+
+	_, all, err := FixListTool(context.Background(), nil, FixListInput{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, code, err := FixListTool(context.Background(), nil, FixListInput{Path: path, Kind: "code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(code.Lists) != 1 || len(code.Lists[0].Actions) != 1 || code.Lists[0].Kind != skald.KindCode ||
+		code.Lists[0].Actions[0].Kind != skald.KindCode {
+		t.Fatalf("want the code list with its one action, got %+v", code.Lists)
+	}
+	if code.TotalActions != 1 || code.TotalClears != 1 {
+		t.Errorf("totals should count the list asked for, got %d actions clearing %d", code.TotalActions, code.TotalClears)
+	}
+	if all.TotalActions != 3 {
+		t.Errorf("without a kind every action is returned, got %d", all.TotalActions)
+	}
+}
+
+// TestFixListRefusesAKindItHasNoListFor: a misspelled kind is an error naming the ones that exist,
+// rather than an empty list that reads as nothing to do.
+func TestFixListRefusesAKindItHasNoListFor(t *testing.T) {
+	path := writeSARIF(t, sarif.Report{})
+	_, _, err := FixListTool(context.Background(), nil, FixListInput{Path: path, Kind: "codes"})
+	if err == nil || !strings.Contains(err.Error(), "bump, code, infrastructure, credential, wait, decide") {
+		t.Fatalf("want an error naming every kind, got %v", err)
 	}
 }

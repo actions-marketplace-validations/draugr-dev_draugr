@@ -3,12 +3,16 @@ package report
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/draugr-dev/draugr/internal/english"
+	"github.com/draugr-dev/draugr/internal/scaffold"
+	"github.com/draugr-dev/draugr/internal/scanpolicy"
 	"github.com/draugr-dev/draugr/pkg/ci"
 	"github.com/draugr-dev/draugr/pkg/dephealth"
 	"github.com/draugr-dev/draugr/pkg/engine"
@@ -26,7 +30,11 @@ import (
 // per-control severity, and a ranked "fix first" list. It colorizes when writing to a TTY
 // (unless NO_COLOR is set). The gate and machine formats (json/sarif) still speak SARIF levels;
 // this human view speaks severity bands and priority.
-type consoleReporter struct{}
+type consoleReporter struct {
+	// paint, when set, is the painter the report draws with in place of the one its writer calls
+	// for, so a test can pin what each palette looks like without a terminal to write to.
+	paint *tui.Painter
+}
 
 func (consoleReporter) Format() string { return "console" }
 
@@ -45,6 +53,22 @@ func consoleFixFirstLimit(topN int) int {
 	}
 }
 
+// consoleActionsPerList is how many actions each of the fix list's lists shows, from Data.TopN:
+// 0 → the default (ActionsPerList), a negative value → all (-1), a positive value → n.
+//
+// Per list rather than in all, because a cut across the lists would spend its rows on whichever
+// kind of work comes first and leave the others with none.
+func consoleActionsPerList(topN int) int {
+	if topN == 0 {
+		return ActionsPerList
+	}
+	return consoleFixFirstLimit(topN)
+}
+
+// ActionsPerList is how many actions each of the fix list's lists shows by default, in the console
+// and in the MCP server's fix_list.
+const ActionsPerList = 3
+
 // The report's vocabulary maps onto the shared palette, so a "critical" here looks like a
 // "critical" everywhere else Draugr writes.
 const (
@@ -59,50 +83,55 @@ const (
 	cInfo     = tui.StyleInfo
 )
 
-func (consoleReporter) Render(w io.Writer, d Data) error {
+func (r consoleReporter) Render(w io.Writer, d Data) error {
+	if d.View == ViewVerdict {
+		col := tui.For(w)
+		if r.paint != nil {
+			col = *r.paint
+		}
+		renderVerdict(w, col, d)
+		return nil
+	}
+	if d.judgedOnChange() {
+		return renderChange(w, d)
+	}
 	s := summarize(d)
 	col := tui.For(w)
+	if r.paint != nil {
+		col = *r.paint
+	}
+	// Everything below goes through e, which remembers how the output ends for the closer.
+	e := &endWriter{w: w}
+	w = e
+	writeVerdictLine(w, col, s, d)
+	// The first FIX FIRST row, which the closer names again as the place to start.
+	var first *finding
 
-	verdict, vcol := "PASS", cPass
-	if s.verdict == norn.Fail {
-		verdict, vcol = "FAIL", cFail
-	}
-	// The verdict is filled rather than colored, the shape it wears in the dashboard and in the
-	// HTML report. A word in red is one of several red words on the screen; a filled one is the
-	// answer, and a reader who takes a single line from this report takes this one.
-	_, _ = fmt.Fprintf(w, "%s  %s", col.Paint(cDim, "DRAUGR"), col.Chip(vcol, verdict))
-	if rel := d.ProjectName(); rel != "" {
-		if d.Release.Version != "" {
-			rel += " " + d.Release.Version
-		}
-		_, _ = fmt.Fprintf(w, "  %s", col.Paint(tui.StyleStrong, rel))
-	}
-	// Beside the verdict rather than below it. A PASS covering a fifth of the release must not be
-	// readable on its own.
-	if note := scopeNote(d); note != "" {
-		_, _ = fmt.Fprintf(w, "  %s", col.Paint(cAccent, note))
-	}
-	// What the run cost, where somebody asking is looking. It was reported only under --evidence,
-	// which is the flag for "can I trust this" rather than for "how long did that take", so the
-	// one question every reader has was the one answered furthest from the top.
-	if t := d.Run.Stats.Duration; t > 0 {
-		_, _ = fmt.Fprintf(w, "  %s", col.Paint(cDim, t.Round(time.Millisecond).String()))
-	}
-	_, _ = fmt.Fprint(w, "\n\n")
-
-	truncated := false
+	// listed is how many rows a list printed when it left the rest out, and zero when it printed
+	// everything.
+	listed := 0
 	if s.prioritized {
-		_, _ = fmt.Fprintln(w, bandChips(col, s))
+		// How many of the counts are findings under docs, examples or tests, beside the counts they
+		// are part of. The listing labels the ones it shows and cannot say how many it left out.
+		chips := bandChips(col, s)
+		if note := nonShippingNote(s.nonShipping, s.nonShippingTests); note != "" {
+			chips += "  " + col.Paint(cDim, note)
+		}
+		_, _ = fmt.Fprintln(w, chips)
 		// Beside the counts, because it is a caveat on every one of them and a caveat printed away
 		// from the thing it qualifies is one the reader meets too late. Not dimmed, for the same
 		// reason: somebody reading these bands as a statement about their application has the
 		// wrong idea of the run, which is a different kind of gap from an incomplete one.
 		if d.Unclassified {
-			_, _ = fmt.Fprintf(w, " %s\n", col.Paint(cAccent,
-				"No component declares exposure or criticality, so every one is read as public and critical."))
-			_, _ = fmt.Fprintf(w, " %s\n", col.Paint(cDim,
-				"These bands rank severity alone. `draugr classify` makes them describe this application."))
+			// Wrapped at the counts' indent: the first run is where a terminal is least likely to
+			// have been widened, and a line the terminal breaks mid-word reads as broken output.
+			writeWrapped(w, col, cAccent, " ", unclassifiedRead)
+			writeWrapped(w, col, cDim, " ", unclassifiedClassify)
 		}
+		writeCoverageNotes(w, col, d)
+		_, _ = fmt.Fprintln(w)
+	} else if notes := coverageNotes(d); len(notes) > 0 {
+		writeCoverageNotes(w, col, d)
 		_, _ = fmt.Fprintln(w)
 	}
 
@@ -111,7 +140,7 @@ func (consoleReporter) Render(w io.Writer, d Data) error {
 	// meeting a verdict for the first time: a list of fixes to apply, before the controls that
 	// produced them, reads as instructions from a tool the reader has not yet decided to trust.
 	if d.View == ViewActions && len(s.findings) > 0 {
-		truncated = writeActions(w, col, s, d, consoleFixFirstLimit(d.TopN))
+		listed = writeActions(w, col, s, d, consoleActionsPerList(d.TopN))
 	}
 
 	// Controls that errored are listed alongside the ones that ran. A control that produced no report
@@ -143,8 +172,27 @@ func (consoleReporter) Render(w io.Writer, d Data) error {
 		// sits against whichever control happens to be listed last and reads as that one's
 		// problem. Nothing in the sentence contradicts the misreading, which is what makes it
 		// worth the extra pass rather than a footnote.
-		why := func(control string) {
-			for _, msg := range dedupeMessages(errored[control]) {
+		missing := installableMissing(d.Run.MissingTools)
+		why := func(control string, rowSaid bool) {
+			// A failure to reach a target is said once, by target, in the errors block. Under each
+			// control that tried, one missing repository is a line per control. Set aside before the
+			// count of jobs is added, which would make a message two components share match nothing.
+			//
+			// A tool `draugr tools install` fetches is named instead of quoted: the exec error is
+			// plumbing, and the command that fixes it is said once, under the last row.
+			var own []string
+			for _, msg := range errored[control] {
+				if tool, ok := missing.tool(control, msg); ok {
+					if !rowSaid {
+						own = append(own, tool+" not installed")
+					}
+					continue
+				}
+				if !targetError(d, control, msg) {
+					own = append(own, msg)
+				}
+			}
+			for _, msg := range dedupeMessages(own) {
 				// Wrapped rather than clamped to one line. A clamp suits a tool's own stderr, which can be a
 				// whole usage screen. But these are Draugr's sentences too, and the half a reader acts on is
 				// the end of them.
@@ -157,50 +205,79 @@ func (consoleReporter) Render(w io.Writer, d Data) error {
 				}
 			}
 		}
+		// A caveat that fails the run fails the control it names too, the way it fails its component.
+		failingCaveat := caveatControls(d)
 		for _, c := range d.Verdict.Controls {
-			_, bad := errored[c.Control]
+			bad := d.Run.Incomplete(c.Control)
 			if dense(d) && !bad {
 				continue
 			}
 			v, vc := "pass", cDim
-			if c.Verdict == norn.Fail {
+			if c.Verdict == norn.Fail || failingCaveat[c.Control] {
 				v, vc = "FAIL", cFail
 			}
 			if bad {
 				// It produced findings *and* something failed: what it did report is partial.
 				v, vc = "ERROR", cFail
 			}
-			_, _ = fmt.Fprintf(w, "  %s  %s  %s\n",
-				fmt.Sprintf("%-*s", width, c.Control),
-				col.Paint(vc, fmt.Sprintf("%-5s", v)),
-				controlCounts(col, s, c.Control))
-			why(c.Control)
+			// The files the control did not read in full, counted on its own row: a pass over files
+			// it could not read is a pass over less than the tree, and the caveats below name them.
+			counts := controlCounts(col, s, c.Control)
+			lead := fmt.Sprintf("  %s  %s  ", fmt.Sprintf("%-*s", width, c.Control), col.Paint(vc, fmt.Sprintf("%-5s", v)))
+			if note := unreadNote(d.Run.Inputs, c.Control); note != "" {
+				// On a terminal too narrow for the note beside the counts, under them, so neither is cut.
+				if cols := tui.Columns(w); cols > 0 && tui.Width(lead+counts+" · "+note) > cols {
+					counts += "\n" + strings.Repeat(" ", tui.Width(lead)) + col.Paint(cDim, note)
+				} else {
+					counts += col.Paint(cDim, " · "+note)
+				}
+			}
+			_, _ = fmt.Fprintf(w, "%s%s\n", lead, counts)
+			why(c.Control, false)
 		}
 		// Controls that produced nothing at all have no verdict entry, so they're listed here.
 		// Between them these two loops cover every key in errored, so no failure loses its
 		// explanation by having no row to sit under.
 		for _, name := range s.errored {
+			// "trivy not installed" in place of "did not run" when that is the whole of it: the
+			// reason is shorter than the symptom and says what to do.
+			text, rowSaid := "did not run", false
+			if tools := missing.only(name, errored[name]); len(tools) > 0 {
+				text, rowSaid = english.And(tools)+" not installed", true
+			}
 			_, _ = fmt.Fprintf(w, "  %s  %s  %s\n",
 				fmt.Sprintf("%-*s", width, name),
 				col.Paint(cFail, fmt.Sprintf("%-5s", "ERROR")),
-				col.Paint(cDim, "did not run"))
-			why(name)
+				col.Paint(cDim, text))
+			why(name, rowSaid)
+		}
+		// One command for every tool the rows above are missing, at the column the control names
+		// start in, in the accent a reader's eye goes to for the thing to do.
+		if cmd, controls := missing.install(); cmd != "" {
+			_, _ = fmt.Fprintf(w, "  %s  %s\n", col.Paint(cAccent, cmd), col.Paint(cDim,
+				"installs what "+english.And(controls)+" "+english.Choose(len(controls), "needs", "need")))
 		}
 		// Both stay in the default view. They are coverage rather than provenance: what a control was
 		// measured against carries what it did *not* cover, a spec-driven scan that skipped the methods
 		// it was not allowed to send, a benchmark that could decide 20 of 34 checks, and a partial scan
 		// reading as a complete one is the failure this whole block exists to prevent. The tool builds,
 		// job counts and scanned revision are the provenance, and those travel with the evidence.
+		// In every view: a policy verdict is a reason the run fails, not context about it.
+		writePolicy(w, col, d.Policy)
 		if !dense(d) {
 			writeMeasuredAgainst(w, col, d, width)
 		}
-		// What a scanner could not narrow stays: it says the run covered less than it looks like.
-		writeNotMeasured(w, col, d, width)
 		_, _ = fmt.Fprintln(w)
 	}
-	// In every view, for the reason "Not measured" is: a file no scanner read is part of the
-	// repository the verdict appears to cover.
-	writeUnread(w, col, d)
+	// What the run read from the tree to turn its controls on, beside the controls it explains.
+	// Context, so the dense view leaves it out, as it leaves out the components and the signals.
+	if !dense(d) {
+		writeFound(w, col, d)
+	}
+	// In every view. An error is why the run is incomplete, and a caveat is what it did not cover;
+	// a dense view drops context, never either of those.
+	writeErrors(w, col, d)
+	writeCaveats(w, col, d)
 
 	if !dense(d) {
 		writeComponents(w, col, d)
@@ -212,9 +289,10 @@ func (consoleReporter) Render(w io.Writer, d Data) error {
 	// was and how much it raised at the foot of the evidence, an analyzer said what it decided
 	// halfway up, and a control's floor said nothing anywhere. A reader asking what moved their
 	// ranking was reading three answers in three registers and could not compare them.
-	if !dense(d) {
-		writeSignals(w, col, d, s)
-	}
+	//
+	// The dense view keeps only a dataset the run did not read: it says the bands are less than they
+	// could be, which a dense view never drops.
+	writeSignals(w, col, d, s, dense(d))
 
 	// Evidence, not a control, so a line rather than a row in the table above, where every entry means
 	// "checked, and here is the verdict". Printed before the early returns below, because a clean
@@ -239,42 +317,108 @@ func (consoleReporter) Render(w io.Writer, d Data) error {
 		// "No findings ✓" after a control that didn't run would be the same false reassurance
 		// the ERROR row exists to prevent.
 		if len(errored) > 0 {
-			_, _ = fmt.Fprintln(w, col.Paint(cDim,
-				"No findings from the controls that ran. See the errors reported above."))
+			_, _ = fmt.Fprintln(w, col.Paint(cDim, noFindingsWithErrors))
+		} else if line, tick := cleanRunLine(d); tick {
+			_, _ = fmt.Fprintln(w, col.Paint(cPass, line))
 		} else {
-			_, _ = fmt.Fprintln(w, col.Paint(cPass, "No findings. ✓"))
+			_, _ = fmt.Fprintln(w, col.Paint(cDim, line))
 		}
 		_, _ = fmt.Fprintln(w)
 		// A clean run still did whatever it did and still produced whatever it produced, and all of
 		// it is worth saying: an SBOM nobody is told about is one nobody uses, a scan that created
 		// something in a cluster owes a record of it whatever the verdict, and somebody asking what
 		// stands behind a pass is asking what somebody asking about a fail is asking.
-		writeTail(w, col, s, d, false)
+		writeTail(w, col, s, d, 0, true)
+		writeCloser(e, col, s, d, nil, blobLinks(d))
 		return nil
 	}
 
 	if d.View != ViewActions {
 		limit := consoleFixFirstLimit(d.TopN)
-		shown := s.findings
+		// Folded in the blocks a shortlist draws, and not under --top 0, which asks for every
+		// finding, nor in the compact view, whose point is showing how much there is.
+		rows, moved := gateFailingFirst(s.findings)
+		s.gateFirst = moved
+		if limit >= 0 && d.View != ViewCompact {
+			rows = foldFindings(rows)
+		}
+		shown := rows
 		if limit >= 0 && len(shown) > limit {
 			shown = shown[:limit]
 		}
-		_, _ = fmt.Fprintln(w, fixFirstHeading(col, s, len(shown), len(s.findings)))
+		represented := 0
+		for _, f := range shown {
+			represented += 1 + f.repeats
+		}
+		s.folded = len(rows) < len(s.findings)
+		if len(shown) > 0 {
+			first = &shown[0]
+		}
+		_, _ = fmt.Fprintln(w, fixFirstHeading(col, s, represented, len(s.findings)))
 		renderFixFirst(w, col, shown, d.View == ViewCompact, blobLinks(d))
 
 		// Two different readers, two different answers. Somebody looking at a truncated list wants
 		// the rest of *this* list, and answering that with a machine format sends them to a
 		// document they did not ask for. Human-readable is the default here, so the follow-up
 		// should be too.
-		if len(shown) < len(s.findings) {
-			_, _ = fmt.Fprintf(w, "\n… and %s not listed.\n",
-				english.Count(len(s.findings)-len(shown), "finding"))
-			truncated = true
+		//
+		// The rows left out and the findings they stand for, where the two differ; where every row
+		// is one finding, the one count says both.
+		leftRows, leftFindings := len(rows)-len(shown), len(s.findings)-represented
+		switch {
+		case leftRows > 0 && leftRows < leftFindings:
+			_, _ = fmt.Fprintf(w, "\n… and %s, %s, not listed.\n",
+				english.Count(leftRows, "more row"), english.Count(leftFindings, "finding"))
+		case leftFindings > 0:
+			_, _ = fmt.Fprintf(w, "\n… and %s, not listed.\n", english.Count(leftFindings, "more finding"))
+		}
+		// A folded list left findings off the screen even where every row fits, and --top 0 is how
+		// to see each of them.
+		if represented < len(s.findings) || s.folded {
+			listed = len(shown)
 		}
 		_, _ = fmt.Fprint(w, "\n")
 	}
-	writeTail(w, col, s, d, truncated)
+	writeTail(w, col, s, d, listed, true)
+	writeCloser(e, col, s, d, first, blobLinks(d))
 	return nil
+}
+
+// noFindingsWithErrors is what a run with no findings and a control in error closes on, in every
+// human format. It holds whether a control's scanners all failed or one failed beside another that
+// reported: the CONTROLS row already names the scanner that failed and why, and report.json lists
+// the ones that reported under controls[].reported.
+const noFindingsWithErrors = "No findings. A control marked ERROR checked less than it was asked to."
+
+// noFindingsWithCaveats is what a run with no findings, no control in error and a caveat closes on,
+// in every human format. A caveat is a part of the run that was not checked, such as a file no
+// scanner could read, and a tick after it would read as a clean result for that part too.
+const noFindingsWithCaveats = "No findings. The run did not check what its caveats name."
+
+// writeVerdictLine is the report's first line: the verdict, what was scanned, what qualifies the
+// verdict, and what the run cost. note is printed after the qualifiers, empty for none.
+func writeVerdictLine(w io.Writer, col tui.Painter, s summary, d Data) {
+	verdict, vcol := "PASS", cPass
+	if s.verdict == norn.Fail {
+		verdict, vcol = "FAIL", cFail
+	}
+	// The verdict is filled rather than colored, the shape it wears in the dashboard and in the
+	// HTML report. A word in red is one of several red words on the screen; a filled one is the
+	// answer, and a reader who takes a single line from this report takes this one.
+	_, _ = fmt.Fprintf(w, "%s  %s", col.Paint(cDim, "DRAUGR"), col.Chip(vcol, verdict))
+	if rel := d.ProjectName(); rel != "" {
+		if d.Release.Version != "" {
+			rel += " " + d.Release.Version
+		}
+		_, _ = fmt.Fprintf(w, "  %s", col.Paint(tui.StyleStrong, rel))
+	}
+	// What the run cost, where somebody asking is looking. It was reported only under --evidence,
+	// which is the flag for "can I trust this" rather than for "how long did that take", so the
+	// one question every reader has was the one answered furthest from the top.
+	if t := d.Run.Stats.Duration; t > 0 {
+		_, _ = fmt.Fprintf(w, "  %s", col.Paint(cDim, t.Round(time.Millisecond).String()))
+	}
+	_, _ = fmt.Fprint(w, "\n\n")
 }
 
 // dense reports whether this view drops what describes the run rather than what it found.
@@ -310,9 +454,24 @@ func bandChips(col tui.Painter, s summary) string {
 // findings above and wants this on the way past.
 func writeEffects(w io.Writer, col tui.Painter, s summary, d Data) {
 	wrote := false
+	cols := tui.Columns(w)
 	for _, e := range s.effects {
-		_, _ = fmt.Fprintf(w, "%s\n", col.Paint(cDim, fmt.Sprintf("%s: %s", e.Kind, e.Detail)))
 		wrote = true
+		if cols <= 0 {
+			_, _ = fmt.Fprintf(w, "%s\n", col.Paint(cDim, fmt.Sprintf("%s: %s", e.Kind, e.Detail)))
+			continue
+		}
+		label := string(e.Kind) + ": "
+		// On a terminal, wrapped between words and hung under the detail, so the kind still starts
+		// each receipt and a wrapped line does not read as the next one.
+		for i, line := range tui.Wrap(e.Detail, max(cols-len(label), minWrapWidth)) {
+			if i == 0 {
+				line = label + line
+			} else {
+				line = strings.Repeat(" ", len(label)) + line
+			}
+			_, _ = fmt.Fprintf(w, "%s\n", col.Paint(cDim, line))
+		}
 	}
 	// What the descriptor asked for and this run could not deliver. With the receipts because it
 	// is one: a record of what did not happen, where somebody would otherwise assume it did.
@@ -321,12 +480,39 @@ func writeEffects(w io.Writer, col tui.Painter, s summary, d Data) {
 	// Not dim, unlike its neighbors here: a reader deciding whether to trust these findings
 	// should not have to notice it.
 	if line := unpinnedCacheLine(d.Run.Stats.UnpinnedCacheHits); line != "" {
-		_, _ = fmt.Fprintf(w, "%s\n", col.Paint(cMedium, line))
+		writeWrapped(w, col, cMedium, "", line)
 		wrote = true
 	}
 	if wrote {
 		_, _ = fmt.Fprintln(w)
 	}
+}
+
+// gateFailingFirst is the findings view's order on a run the gate failed: every finding that fails the
+// gate ahead of every one that does not, each part in the order sortFindings gave it. moved says the
+// order changed, which it does only where a finding that does not fail the gate was listed first.
+//
+// Only here, and not in sortFindings or the fix list's ranking, which put shipped code first whatever
+// the bands, so that a test fixture's P1 does not bury the shipped code's findings (see rankOrder).
+// That is the right order for a reader choosing what to work on, and the wrong one for a reader whose
+// run just failed and who needs to know why. A run that failed only on findings in tests would
+// otherwise open its list, and end its closer, on a shipped P3 whose fix leaves the run red.
+func gateFailingFirst(fs []finding) ([]finding, bool) {
+	failing := make([]finding, 0, len(fs))
+	var rest []finding
+	moved := false
+	for _, f := range fs {
+		if f.failsGate {
+			moved = moved || len(rest) > 0
+			failing = append(failing, f)
+			continue
+		}
+		rest = append(rest, f)
+	}
+	if !moved {
+		return fs, false
+	}
+	return append(failing, rest...), true
 }
 
 // fixFirstHeading names what the table below it actually contains.
@@ -347,15 +533,32 @@ func fixFirstHeading(col tui.Painter, s summary, shown, total int) string {
 			filter += "; " + english.Count(s.hidden, "lower-priority finding") + " hidden"
 		}
 	}
+	// The order is no longer priority alone where findings under docs, examples or tests are listed
+	// after the rest, and a heading claiming it is would be contradicted by the first P1 below a P3.
+	order := "by priority"
+	switch later := s.nonShipping + s.aside; {
+	case later == 0 || later >= len(s.findings)+s.hidden:
+	case s.aside > 0:
+		// Generated code ships, so "shipped code first" would describe these wrongly. The heading
+		// names what is listed last, in the words of the labels the rows wear.
+		order = english.And(lastKinds(s.findings)) + " last, by priority"
+	default:
+		order = "shipped code first, by priority"
+	}
+	if s.gateFirst {
+		order = "gate failures first, then " + strings.Replace(order, "shipped code first", "shipped code", 1)
+	}
+	// The heading counts findings, the ones the rows stand for and of how many where the list is cut,
+	// and never the rows, which the reader can see and which may each stand for several findings.
 	switch {
 	case shown < total:
 		return heading(col, "Fix first") + "  " +
-			col.Paint(cDim, fmt.Sprintf("top %d of %d, by priority%s", shown, total, filter))
+			col.Paint(cDim, fmt.Sprintf("%d of %d findings, %s%s", shown, total, order, filter))
 	case total == 1:
-		return heading(col, "The finding") + "  " + col.Paint(cDim, "by priority"+filter)
+		return heading(col, "The finding") + "  " + col.Paint(cDim, order+filter)
 	default:
 		return heading(col, "Fix first") + "  " +
-			col.Paint(cDim, fmt.Sprintf("all %d, by priority%s", total, filter))
+			col.Paint(cDim, fmt.Sprintf("%d findings, %s%s", total, order, filter))
 	}
 }
 
@@ -480,8 +683,9 @@ func renderFixFirst(w io.Writer, col tui.Painter, fs []finding, compact bool, bl
 			// argued with, even though the name of the argument only appears in the default view.
 			band(f, true),
 			// A rule id names a finding; it doesn't explain it. The link is where a reader finds
-			// out what it means, and it costs no width.
-			{Text: shortRuleID(f.ruleID), URL: f.helpURI},
+			// out what it means, and it costs no width. Whole, however long, because config.exclude
+			// matches an id exactly and the reader copies it from here.
+			{Text: f.ruleID, URL: f.helpURI},
 		}
 		if has("Repository") {
 			cells = append(cells, tui.PlainCell(dash(shortRepository(f.repository))))
@@ -489,11 +693,8 @@ func renderFixFirst(w io.Writer, col tui.Painter, fs []finding, compact bool, bl
 		cells = append(cells,
 			// The same shortening the actions view has always used: one image carrying a
 			// 71-character digest would otherwise set a width every other row pays for.
-			tui.Cell{Text: dash(displayLocation(f)), URL: blobs.forFinding(f)},
-			// The phrase rather than the version diff, which is what the other two views say and
-			// is a fixed short width. `jinja2 2.10 → 2.10.1` is as long as the names in it, and it
-			// was the column that clipped first.
-			tui.Styled(tui.StyleFixed, fixPhrase(f)))
+			tui.Cell{Text: labeledWhere(f, whereShown(displayLocation(f))), URL: blobs.forFinding(f)},
+			tui.Styled(tui.StyleFixed, compactFix(f)))
 		if has("Summary") {
 			// The explanation on the row rather than under it. That is what this view buys: one
 			// line per finding, so a reader can see how much there is without scrolling.
@@ -502,6 +703,220 @@ func renderFixFirst(w io.Writer, col tui.Painter, fs []finding, compact bool, bl
 		t.Row(cells...)
 	}
 	t.Render(w)
+}
+
+// packageFix is the package a finding is about and the release that clears it: the name, with the
+// installed version where asked for, and the lowest release that clears it
+// (fixedRelease). Both empty for a finding that is
+// not about a package; fixed is empty where no release clears it.
+//
+// A license finding's package is named by its rule id instead, with no version and no release: a
+// license is replaced or accepted, never upgraded away.
+func packageFix(f finding, installed bool) (name, fixed string) {
+	if f.pkg == nil || f.pkg.Name == "" {
+		return licensePackage(f), ""
+	}
+	name = f.pkg.Name
+	if installed && f.pkg.Version != "" {
+		name += " " + f.pkg.Version
+	}
+	if f.pkg.FixedVersion != "" {
+		fixed = fixedRelease(f)
+	}
+	return name, fixed
+}
+
+// devLabel and devLabelFull mark a package the manifest declares as a development dependency,
+// wherever a finding names its package: the short form in the compact Fix cell, the full one on a
+// block's facts line.
+const (
+	devLabel     = "dev"
+	devLabelFull = "dev dependency"
+)
+
+// providedLabel and providedLabelFull mark a package the runtime provides, in the same two places.
+const (
+	providedLabel     = "provided"
+	providedLabelFull = "provided dependency"
+)
+
+// cpeLabel and cpeLabelFull mark a package a scanner matched to the advisory only through a CPE, in
+// the same two places.
+const (
+	cpeLabel     = "cpe"
+	cpeLabelFull = "CPE match"
+)
+
+// ownLabel and ownLabelFull mark a package that is the project itself rather than a dependency, in
+// the same two places.
+const (
+	ownLabel     = "own"
+	ownLabelFull = "own package"
+)
+
+// isDev reports whether the finding's package is a development dependency.
+func isDev(f finding) bool { return f.pkg != nil && f.pkg.Dev }
+
+// packageKind is the label a finding's package wears for the project's own package, for the kind of
+// dependency it is, or for a match made only through a CPE, short and in full, or empty for a
+// dependency the application ships that was matched in its own ecosystem. A package with more than
+// one mark wears the first of own, dev, provided and cpe, the reason its suppression records.
+func packageKind(f finding) (short, full string) {
+	switch {
+	case f.pkg != nil && f.pkg.Own:
+		return ownLabel, ownLabelFull
+	case isDev(f):
+		return devLabel, devLabelFull
+	case f.pkg != nil && f.pkg.Provided:
+		return providedLabel, providedLabelFull
+	case f.pkg != nil && f.pkg.CPEMatch:
+		return cpeLabel, cpeLabelFull
+	}
+	return "", ""
+}
+
+// labeledWhere is a finding's location with the kind of directory it sits under beside it,
+// `tests/fixture.yaml · test`, or the location alone for a finding in shipped code. For the compact
+// cell, markdown and the HTML report; the default view paints the two apart.
+func labeledWhere(f finding, where string) string {
+	if f.nonShipping != "" {
+		where += " · " + f.nonShipping
+	}
+	if note := asideNote(f.aside); note != "" {
+		where += " · " + note
+	}
+	if note := platformNote(f.platforms); note != "" {
+		where += " · " + note
+	}
+	return where
+}
+
+// platformNote names the builds a finding's code is in, where only another platform's build holds
+// it: "windows/amd64 build", "windows/amd64 and darwin/arm64 builds". Empty for code the machine's
+// own build holds.
+func platformNote(ps []string) string {
+	switch len(ps) {
+	case 0:
+		return ""
+	case 1:
+		return ps[0] + " build"
+	}
+	return strings.Join(ps[:len(ps)-1], ", ") + " and " + ps[len(ps)-1] + " builds"
+}
+
+// lastKinds names what a listing puts after the rest, in the order it lists them: the kinds of
+// finding set aside, then docs, examples and tests.
+func lastKinds(fs []finding) []string {
+	words := []struct{ aside, nonShipping, word string }{
+		{aside: sarif.AsideGenerated, word: "generated code"},
+		{aside: sarif.AsideTooling, word: "developer tools"},
+		{aside: sarif.AsidePinned, word: "pinned actions"},
+		{aside: sarif.AsideKernelHeaders, word: "kernel headers"},
+		{aside: sarif.AsideWriteAccess, word: "write-access-only workflow steps"},
+		{nonShipping: "docs", word: "docs"},
+		{nonShipping: "example", word: "examples"},
+		{nonShipping: "test", word: "tests"},
+	}
+	var out []string
+	for _, w := range words {
+		if slices.ContainsFunc(fs, func(f finding) bool {
+			return w.aside != "" && f.nonShipping == "" && f.aside == w.aside || w.nonShipping != "" && f.nonShipping == w.nonShipping
+		}) {
+			out = append(out, w.word)
+		}
+	}
+	return out
+}
+
+// asideNote is the label a finding set aside wears beside its location, or "" for none. A tool's
+// dependency is named as a tool's, not as harmless, and the label says only what the files say:
+// where the tool runs, a developer's machine or a pipeline, is not in them.
+func asideNote(aside string) string {
+	switch aside {
+	case sarif.AsideGenerated:
+		return "generated"
+	case sarif.AsideTooling:
+		return "developer tool"
+	case sarif.AsidePinned:
+		return "pinned by actions.lock"
+	case sarif.AsideKernelHeaders:
+		return "kernel headers: no kernel code in this package"
+	case sarif.AsideWriteAccess:
+		return "values set only with write access"
+	}
+	return aside
+}
+
+// writeAccessNote names the values a workflow step inserts into its script, for the line under a row
+// marked `↓ write access only`: "only people with write access set github.event_name,
+// inputs.version". "" for every other finding, a finding that kept its band among them.
+func writeAccessNote(f finding) string {
+	if f.aside != sarif.AsideWriteAccess || f.writeAccess == nil || len(f.writeAccess.Values) == 0 {
+		return ""
+	}
+	return "only people with write access set " + strings.Join(f.writeAccess.Values, ", ")
+}
+
+// heldAsWriteAccess reports whether the band was held at P4 because only people with write access
+// set the values the finding's workflow step inserts. Not where it was at P4 already, which nothing
+// moved.
+func heldAsWriteAccess(f finding) bool {
+	return f.priorityCap == scanpolicy.WriteAccessCap
+}
+
+// kernelHeadersNote names the kernel headers package and the kernel source a scanner matched the
+// advisory through, for the line under the row: "linux-libc-dev matched through linux, the kernel
+// source it is built from". "" for every other finding.
+func kernelHeadersNote(f finding) string {
+	if f.aside != sarif.AsideKernelHeaders || f.pkg == nil || f.pkg.Upstream == "" {
+		return ""
+	}
+	return f.pkg.Name + " matched through " + f.pkg.Upstream + ", the kernel source it is built from"
+}
+
+// heldAsKernelHeaders reports whether the band was held at P4 because the finding is a kernel
+// advisory on a kernel headers package. Not where it was at P4 already, which nothing moved.
+func heldAsKernelHeaders(f finding) bool {
+	return f.priorityCap == scanpolicy.KernelHeadersCap
+}
+
+// nonShippingNote counts the counted findings under docs, examples or tests, in the words their
+// suppression gives as its reason where a setting sets them aside, or "" for none. Where every one of
+// them is in a test, of n, it says test files, which a Go test file outside a test directory is too.
+func nonShippingNote(n, tests int) string {
+	if n == 0 {
+		return ""
+	}
+	if tests == n {
+		return english.Count(n, "finding") + " in test files"
+	}
+	return english.Count(n, "finding") + " " + sarif.JustificationNonShipping
+}
+
+// compactFix is the Fix cell of the compact listing: the package and the release to move to, the
+// package and why there is none, or the phrase for a finding that is not about a package.
+//
+// The package is named even here, where width is scarcest, because one CVE in two packages is
+// otherwise two identical rows. The installed version is what gives way: the row says what to
+// move to, and the default view says what is there now. Fit shortens the Summary after it first,
+// so a long name costs the summary rather than the fix.
+func compactFix(f finding) string {
+	// The image rather than the package inside it, which the reader cannot upgrade. The summary
+	// beside it says what is wrong; the package stays in the default view and the evidence.
+	if u := imageUpdate(f); u != "" {
+		return u
+	}
+	name, fixed := packageFix(f, false)
+	if short, _ := packageKind(f); name != "" && short != "" {
+		name = short + " " + name
+	}
+	switch {
+	case fixed != "":
+		return name + " → " + fixed
+	case name != "":
+		return name + " · " + fixPhrase(f)
+	}
+	return fixPhrase(f)
 }
 
 // upgradeLabel is the dependency this finding is about and what to do with it, or "" for a
@@ -535,8 +950,11 @@ func notesFor(col tui.Painter, f finding) []string {
 	// with is readable without reading a row. The same placement, and the same reason, as the
 	// dashboard's.
 	if m := movedBy(f); m != nil {
-		text := m.glyph + " " + m.label
+		text := m.text()
 		fixed = append(fixed, notePart{plain: text, painted: col.Paint(m.style, text)})
+	}
+	if w := notBuiltWord(f.reachability); w != "" {
+		fixed = append(fixed, notePart{plain: w, painted: w})
 	}
 	fixed = append(fixed, reasoning(col, f)...)
 
@@ -600,23 +1018,43 @@ func findingTitle(f finding) string {
 	// Trimmed before it is shortened, or the sentence is cut to make room for the words about to
 	// be removed, and a row whose prefix is long ends up quoting a third of its own explanation.
 	msg := strings.Join(strings.Fields(strings.ReplaceAll(f.message, "\n", " ")), " ")
+	// The reasoning line shows the rating, so the label is read once, and the sentence keeps the
+	// room.
+	if f.rating != nil && f.rating.Detail == sarif.NotScoredYet {
+		msg = strings.TrimSuffix(msg, sarif.MessageNotScoredYet)
+	}
 	if prefix := upgradeLabel(f) + ": "; prefix != ": " {
 		msg = strings.TrimPrefix(msg, prefix)
 	}
 	return findingSummary(msg)
 }
 
-// reasoning is what stands behind a band beyond the mark that opens the line: the route that keeps
-// a finding where it is, who lowered one, what a second scanner said, and the floor a control
-// insisted on.
+// reasoning is what stands behind a band beyond the mark that opens the line: the scanner's own
+// rating where it set the severity, which properties a declared converter set, the route that keeps
+// a finding where it is, who lowered one, what a second scanner said, and the floor a control, or a
+// converter's raise, insisted on.
+//
+// The rating leads because it is the first input to the band, and the only one the severity column
+// rests on directly.
 func reasoning(col tui.Painter, f finding) []notePart {
 	var parts []notePart
 	for _, note := range []string{
+		moreFilesNote(f),
+		ratingNote(f.rating),
+		distroRatingNote(f),
+		converterRaised(f),
+		converterSet(f.converter),
+		// Ahead of the call path. Every finding it lowers is reachable, since a finding is never
+		// lowered twice, and a long path would push the reason for its mark past the terminal's edge.
+		shippedEvidence(f.shipped),
+		kernelHeadersNote(f),
+		writeAccessNote(f),
 		reachabilityPath(f.reachability),
+		notBuiltEvidence(f.reachability),
 		unreachableCredit(f.reachability),
 		unreachableStanding(f.reachability),
-		sarif.AgreementNote(f.alsoFoundBy, f.severity),
-		f.priorityFloor,
+		sarif.AgreementNote(f.alsoFoundBy, f.severity, f.reporter),
+		controlFloorNote(f),
 		historicalNote(f.historical),
 	} {
 		if note != "" {
@@ -626,18 +1064,83 @@ func reasoning(col tui.Painter, f finding) []notePart {
 	return parts
 }
 
-// signalColor is the dataset's own color: the pair the dashboard reserves for exploitability,
-// deliberately outside the priority ramp, because those four colors already mean a band. A reader
-// learns them once and meets them everywhere.
-func signalColor(signal string) tui.Style {
-	switch signal {
-	case "kev":
-		return cAccent
-	case "epss":
-		return cInfo
-	default:
-		return tui.StyleStrong
+// converterRaised is the reason a declared converter's raise gave for the finding's band, where the
+// raise moved it. Early on the line, beside the rating, because it is the band's whole premise and
+// carries no mark of its own.
+func converterRaised(f finding) string {
+	if f.priorityFloor == "" || f.controlFloor() {
+		return ""
 	}
+	return f.priorityFloor
+}
+
+// controlFloorNote is the reason a control's floor gave for the band, which the `↑ floor` mark
+// opens the line with.
+func controlFloorNote(f finding) string {
+	if !f.controlFloor() {
+		return ""
+	}
+	return f.priorityFloor
+}
+
+// converterSet says which of the finding's properties a declared converter set, "converter
+// npm-audit: package, cwe", or "" for a finding no converter wrote or one it set nothing of Draugr's
+// on. The row's reporter already names the converter; this says which facts rest on its word.
+func converterSet(c *sarif.Converter) string {
+	if c == nil || len(c.Set) == 0 {
+		return ""
+	}
+	return "converter " + c.Name + ": " + strings.Join(c.Set, ", ")
+}
+
+// moreFilesNote says how many files beside the row's own hold the flaw, in the words the actions view
+// uses for the same fact, or "" where it is in one. Beside the row's location, so a reader does not
+// fix one file and take the flaw to be gone.
+func moreFilesNote(f finding) string {
+	n := sarif.OtherFiles(f.alsoFoundBy, lineSuffix.ReplaceAllString(f.location, ""))
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("and %d more", n)
+}
+
+// ratingNote is the scanner's rating a finding's severity was read from, "impact high · likelihood
+// high", or "" where the level or a score set it.
+//
+// Printed because the severity column alone cannot be checked: Semgrep writes `error` for most of
+// its rules, and a reader seeing "critical" beside a rule that said `error` needs the words that
+// made the difference.
+func ratingNote(r *sarif.Rating) string {
+	if r == nil {
+		return ""
+	}
+	return r.Detail
+}
+
+// distroRatingNote is the distribution's own rating beside the higher score, "Debian rates this flaw
+// low; NVD scores it 9.8", or "" where the distribution gave none or agrees. It never says the score
+// set the priority, which a signal or a cap can move away from it.
+//
+// The console leaves the distribution's page to the HTML report and report.json, because a line this
+// long is cut at the terminal's edge.
+func distroRatingNote(f finding) string {
+	r := f.distroRating
+	if r == nil {
+		return ""
+	}
+	note := r.Distro + " rates this flaw " + string(r.Severity)
+	if r.ScoreSource != "" {
+		note += fmt.Sprintf("; %s scores it %.1f", r.ScoreSource, r.Score)
+	}
+	return note
+}
+
+// distroRatingURL is the distribution's page for the flaw, or "" where there is none to open.
+func distroRatingURL(f finding) string {
+	if f.distroRating == nil {
+		return ""
+	}
+	return f.distroRating.URL
 }
 
 // blobLinker turns a finding's location into a URL somebody can open.
@@ -706,34 +1209,65 @@ func blobBase(repo string) (string, bool) {
 	return "", false
 }
 
-// movement is the one mark on a row whose band was argued with: which way it went, what argued,
-// and the sentence behind it.
+// movement is one mark on a row whose band was argued with: which way it went, what argued, and
+// the Movement menu's value for it.
 type movement struct {
-	glyph string
-	label string
-	style tui.Style
+	key string
+	// signal is the signal an escalation's mark is for, and empty on every other mark.
+	signal string
+	glyph  string
+	label  string
+	style  tui.Style
+	// cve is the CVE KEV or EPSS matched where the row's rule id names none, the one among the
+	// finding's aliases. Empty otherwise, where the rule id beside the mark already names it.
+	cve string
+}
+
+// named is the label as a row prints it: the CVE beside it where the row does not otherwise name
+// the one the catalog lists. Apart from label because the Movement menu's value is the signal,
+// shared by every row it counts.
+func (m movement) named() string {
+	if m.cve == "" {
+		return m.label
+	}
+	return m.label + " (" + m.cve + ")"
+}
+
+// text is the mark as one piece of a line: the glyph, then the label as the row prints it.
+func (m movement) text() string {
+	return strings.TrimSpace(m.glyph + " " + m.named())
 }
 
 // rankedSeverity is the rating the band was computed from, which is the scanner's own only where
-// nothing argued with it.
+// nothing argued with it: sarif.Result.RankedSeverity, taken when the finding was built.
 //
-// The column used to show the scanner's word whatever happened to it, so a finding on KEV read
-// "P1 · high" with "ranked as critical" three lines below, and the reader had to assemble one fact
-// out of a value in one place and its history in another. Worse, the row read as a contradiction
-// first and resolved itself second, which is the order that costs trust.
+// Read from the one accessor rather than worked out here, because a severity gate judges the same
+// value. Two derivations of it are two answers to "which severity failed this run", and the
+// report printing one while the gate read the other is the disagreement this exists to prevent.
 //
 // What the scanner said is not lost: the row is marked, and the line underneath says what it was
 // raised or lowered from and what did it. The machine formats carry the scanner's rating
 // unchanged, because that is what the scanner claimed.
 func rankedSeverity(f finding) sarif.Severity {
-	if f.escalation != nil && f.escalation.To != "" {
-		return f.escalation.To
-	}
-	if f.reachability != nil && f.reachability.State == sarif.ReachabilityUnreachable &&
-		f.reachability.RankedAs != "" {
-		return f.reachability.RankedAs
-	}
-	return f.severity
+	return f.ranked
+}
+
+// loweredAsUnreachable reports whether a reachability verdict moved this finding's band down.
+//
+// RankedAs is set only where the verdict changed the severity the band was computed from. A verdict
+// that exploitation outranked, or one on a finding already at the lowest band, carries none and
+// moved nothing.
+func loweredAsUnreachable(f finding) bool {
+	r := f.reachability
+	return r != nil && r.State == sarif.ReachabilityUnreachable && r.RankedAs != ""
+}
+
+// loweredAsNotShipped reports whether the images built from the finding's dependency file moved its
+// band down, none of their binaries installing its version. RankedAs is set only where that changed
+// the severity the band was computed from, as loweredAsUnreachable's is.
+func loweredAsNotShipped(f finding) bool {
+	s := f.shipped
+	return s != nil && s.State == sarif.ShippedAbsent && s.RankedAs != ""
 }
 
 // band is the priority cell.
@@ -756,64 +1290,177 @@ func band(f finding, marked bool) tui.Cell {
 	return c
 }
 
-// movedBy is what moved this finding's band, in the order the engine applies them.
+// The Movement menu's values, one per mark. Untouched is a finding that carries none.
+const (
+	moveEscalation    = "escalation"
+	moveFloor         = "floor"
+	moveUnreachable   = "unreachable"
+	moveNotShipped    = "not-shipped"
+	movePinned        = "pinned"
+	moveKernelHeaders = "kernel-headers"
+	moveWriteAccess   = "write-access"
+	moveMinimum       = "minimum"
+	moveHistory       = "history"
+	moveListed        = "listed"
+	moveUntouched     = "untouched"
+)
+
+// consoleMarks is every mark a row can carry, in the order marks applies them, with the glyph, label
+// and style each prints with. marks takes every mark it applies from here, so a mark the report can
+// show is one this list holds, and the docs' tables of marks are held to it.
+//
+// An escalation has one mark per signal. EPSS's label is the start of what its row prints, which goes
+// on to the score, "↑ EPSS 0.62", because the number is the whole signal and "EPSS" alone says only
+// that a prediction exists. KEV and EPSS take the dataset's own color, the pair the dashboard
+// reserves for exploitability, deliberately outside the priority ramp, because those four colors
+// already mean a band. A reader learns them once and meets them everywhere.
+var consoleMarks = []movement{
+	{key: moveEscalation, signal: exploit.SignalKEV, glyph: "↑", label: "KEV", style: cAccent},
+	{key: moveEscalation, signal: exploit.SignalEPSS, glyph: "↑", label: "EPSS", style: cInfo},
+	{key: moveEscalation, signal: dephealth.SignalMalicious, glyph: "↑", label: "malicious", style: tui.StyleStrong},
+	{key: moveEscalation, signal: dephealth.SignalDeprecated, glyph: "↑", label: "deprecated", style: tui.StyleStrong},
+	// On the catalog and not raised by it: no glyph, because the band did not move.
+	{key: moveListed, label: "KEV listed", style: cAccent},
+	{key: moveFloor, glyph: "↑", label: "floor", style: cHigh},
+	{key: moveUnreachable, glyph: "↓", label: "unreachable", style: cInfo},
+	{key: moveNotShipped, glyph: "↓", label: "not shipped", style: cInfo},
+	{key: moveKernelHeaders, glyph: "↓", label: "kernel headers", style: cInfo},
+	{key: moveWriteAccess, glyph: "↓", label: "write access only", style: cInfo},
+	{key: movePinned, glyph: "↓", label: "pinned", style: cInfo},
+	{key: moveMinimum, glyph: "↑", label: "minimum", style: cHigh},
+	{key: moveHistory, glyph: "↩", label: "history", style: cAccent},
+}
+
+// consoleMark is the mark consoleMarks holds under key, and for an escalation under its signal. A
+// signal the list does not hold is named by itself, in the style a signal without one of its own
+// takes, so a new signal still shows on the row before it has an entry.
+func consoleMark(key, signal string) movement {
+	for _, m := range consoleMarks {
+		if m.key == key && m.signal == signal {
+			return m
+		}
+	}
+	return movement{key: key, signal: signal, glyph: "↑", label: signal, style: tui.StyleStrong}
+}
+
+// escalationMark is the mark a signal's raise prints: its entry in consoleMarks, with EPSS's score in
+// the label, and the CVE the signal matched where the rule id names none.
+//
+// Short, because it sits between a finding's title and the things a reader acts on: the component,
+// the scanner and the fix. A publisher's deprecation notice can run to a paragraph and is not this.
+// It travels in full in the SARIF and the JSON, and the rendered report has the width to show it; a
+// terminal does not, and a sentence here pushes the fix off the screen to repeat a word already in
+// the label.
+func escalationMark(e *sarif.Escalation) movement {
+	m := consoleMark(moveEscalation, e.Signal)
+	// The detail EPSS records is the label and the score, "EPSS 0.62".
+	if e.Signal == exploit.SignalEPSS && e.Detail != "" {
+		m.label = e.Detail
+	}
+	m.cve = e.CVE
+	return m
+}
+
+// marks is every mark that stands on this finding, in the order the engine applies them. The one
+// rule list behind both the row's mark, movedBy, and the Movement menu's set, movements, so the two
+// cannot disagree about a finding.
+//
+// Exploitation first because it is the only one that can overrule another: an analyzer finding no
+// route does not lower a finding that is being exploited. The same order, and the same glyphs, as
+// the dashboard.
+//
+// A raise the verdict then lowered does not stand. The severity beside the mark is the lowered one,
+// sarif.Result.RankedSeverity, so the move that decided it is the verdict, and "low ↑ deprecated"
+// would name a raise the row does not show. The raise stays in report.json's escalation. A raise
+// that overruled the verdict leaves no RankedAs, so it stands.
+func marks(f finding) []movement {
+	var out []movement
+	unreachable := loweredAsUnreachable(f)
+	// A kernel headers match held at P4 counts as lowered too: whatever raised the kernel advisory's
+	// severity, the band beside the mark is the cap's, and `↑ KEV` beside a P4 would name a raise the
+	// row does not show. A write-access-only finding held at P4 is lowered for the same reason.
+	lowered := unreachable || loweredAsNotShipped(f) || heldAsKernelHeaders(f) || heldAsWriteAccess(f)
+	if e := f.escalation; e != nil && !lowered {
+		out = append(out, escalationMark(e))
+	}
+	// On the catalog and not raised by it, being critical already. Not a movement, the band is where
+	// the severity put it, and marked because the catalog is still the reason to fix it first. In the
+	// catalog's own words, beside the `↑ KEV` of a finding it did raise.
+	if f.escalation == nil && f.exploited != nil && f.exploited.Signal == exploit.SignalKEV && !lowered {
+		m := consoleMark(moveListed, "")
+		m.cve = f.exploited.CVE
+		out = append(out, m)
+	}
+	// A control that declares its findings are not bounded by where the component sits.
+	if f.controlFloor() {
+		out = append(out, consoleMark(moveFloor, ""))
+	}
+	if unreachable {
+		out = append(out, consoleMark(moveUnreachable, ""))
+	}
+	// No binary built from the finding's dependency file installs its version.
+	if loweredAsNotShipped(f) {
+		out = append(out, consoleMark(moveNotShipped, ""))
+	}
+	// Held at P4 because the package holds the kernel's headers and none of its code.
+	if heldAsKernelHeaders(f) {
+		out = append(out, consoleMark(moveKernelHeaders, ""))
+	} else if heldAsWriteAccess(f) {
+		// Held at P4 because only people with write access set the values the workflow step inserts.
+		out = append(out, consoleMark(moveWriteAccess, ""))
+	} else if f.priorityCap != "" {
+		// Held at P3 because the repository's lockfile pins the reference the finding is about.
+		out = append(out, consoleMark(movePinned, ""))
+	}
+	// The control's minimum severity raised the scanner's rating, and the floored rating is the one
+	// printed: no signal raised it further and no verdict lowered it. Named apart from the context
+	// floor's "floor": that one moves the tier and leaves severity alone, this one moves the severity
+	// printed beside the mark.
+	if f.severityFloor != "" && f.escalation == nil && !lowered {
+		out = append(out, consoleMark(moveMinimum, ""))
+	}
+	// Not a band that moved, and marked for the same reason the others are: the location is a path in
+	// a commit rather than in the tree, and a reader who takes it for the current tree reads a finding
+	// that is still live as one already cleaned up.
+	if f.historical {
+		out = append(out, consoleMark(moveHistory, ""))
+	}
+	return out
+}
+
+// movedBy is the row's one mark: the first of marks.
 //
 // One mark, not one per input. A row has space for the answer and not for the working, and every
 // input still states itself in full on the line underneath; the mark is what makes a listing of
 // several hundred readable, because how much of a backlog has been argued with is then visible
 // without reading a single row.
-//
-// Exploitation first because it is the only one that can overrule another: an analyzer finding no
-// route does not lower a finding that is being exploited. The same order, and the same glyphs, as
-// the dashboard.
 func movedBy(f finding) *movement {
-	if e := f.escalation; e != nil {
-		return &movement{glyph: "↑", label: signalLabel(e), style: signalColor(e.Signal)}
-	}
-	// A control that declares its findings are not bounded by where the component sits.
-	if f.priorityFloor != "" {
-		return &movement{glyph: "↑", label: "floor", style: cHigh}
-	}
-	if f.reachability != nil && f.reachability.State == sarif.ReachabilityUnreachable &&
-		f.reachability.RankedAs != "" {
-		return &movement{glyph: "↓", label: "unreachable", style: cInfo}
-	}
-	// Not a band that moved, and marked here for the same reason the others are: the location is a
-	// path in a commit rather than in the tree, and a reader who takes it for the current tree
-	// reads a finding that is still live as one already cleaned up.
-	if f.historical {
-		return &movement{glyph: "↩", label: "history", style: cAccent}
+	if m := marks(f); len(m) > 0 {
+		return &m[0]
 	}
 	return nil
 }
 
-// ruleIDWidth caps the Rule column. Some scanners use long namespaced ids. Semgrep's run past a
-// hundred characters, and one of those pushes every column after it off the screen, which costs the
-// reader the location and the scanner to show a namespace they didn't need.
-const ruleIDWidth = 44
-
-// shortRuleID fits a rule id into the column by dropping the front. Namespaced ids put the
-// general part first and the specific part last ("yaml.github-actions.security.<name>"), so the
-// tail is the half worth keeping. The full id stays in the JSON and SARIF reports, and the
-// hyperlink on it still resolves.
+// movements is every mark standing on this finding, by its Movement menu value, or untouched where
+// none does.
 //
-// It cuts on a dot where one fits. Cutting purely by width lands mid-word and the result reads as
-// corruption rather than truncation, "…ction-tag.github-actions-mutable-action-tag" invites the
-// reader to wonder what went wrong, where "…github-actions-mutable-action-tag" plainly says there
-// is more in front.
-func shortRuleID(id string) string {
-	r := []rune(id)
-	if len(r) <= ruleIDWidth {
-		return id
-	}
-	cut := len(r) - (ruleIDWidth - 1) // the widest tail that fits after the ellipsis
-	if dot := strings.IndexRune(string(r[cut:]), '.'); dot >= 0 {
-		// A dot inside the visible tail; start just after it so the fragment is whole segments.
-		if tail := string(r[cut:])[dot+1:]; tail != "" {
-			return "…" + tail
+// A set where movedBy is one, because the two answer different questions: the row shows the first
+// mark, and the filter finds a finding by any of them. A finding a signal raised and a control
+// floored carries the signal's mark, and a filter reading only the mark would leave it out of the
+// floored ones. Both read marks, so the row's mark is in the set and the set holds nothing the row
+// could not have shown, with one exception: ↩ history is a mark and not a value, because a path in a
+// commit moves no band, so a finding marked only that is untouched.
+func movements(f finding) []string {
+	out := []string{}
+	for _, mv := range marks(f) {
+		if mv.key != moveHistory && mv.key != moveListed {
+			out = append(out, mv.key)
 		}
 	}
-	return "…" + string(r[cut:])
+	if len(out) == 0 {
+		return []string{moveUntouched}
+	}
+	return out
 }
 
 // messageWidth keeps the explanation to one line. Wrapping it would compete with the table for
@@ -839,6 +1486,12 @@ func findingSummary(msg string) string {
 // bury the report under it, and past three lines a reader wants --log-level trace rather than
 // more of the same in a summary.
 func wrapMessage(msg string, width int) []string {
+	return wrapLines(msg, width, maxMessageLines)
+}
+
+// wrapLines folds a message onto lines of at most width, breaking on spaces, and onto at most
+// maxLines of them, the last cut short; zero is no limit.
+func wrapLines(msg string, width, maxLines int) []string {
 	msg = strings.Join(strings.Fields(strings.ReplaceAll(msg, "\n", " ")), " ")
 	if msg == "" {
 		return nil
@@ -858,9 +1511,14 @@ func wrapMessage(msg string, width int) []string {
 		}
 		lines = append(lines, strings.TrimSpace(msg[:cut]))
 		msg = strings.TrimSpace(msg[cut:])
-		if len(lines) == maxMessageLines-1 {
+		if maxLines > 0 && len(lines) == maxLines-1 {
 			break
 		}
+	}
+	// A message that ended in a token longer than the line has nothing left, and an empty last
+	// line would print as a blank one under the row.
+	if msg == "" {
+		return lines
 	}
 	if len(msg) > width {
 		msg = elide(msg, width)
@@ -896,31 +1554,21 @@ func writeComponents(w io.Writer, col tui.Painter, d Data) {
 
 	_, _ = fmt.Fprintln(w, heading(col, "Components"))
 	for _, c := range d.Components {
-		verdict, style := "pass", cPass
-		if c.Verdict == norn.Fail {
+		// Dim, as a passing control's is under CONTROLS: one state in one style, and a passing row
+		// stays quiet beside the rows that fail.
+		verdict, style := "pass", cDim
+		if componentFails(d, c) {
 			verdict, style = "FAIL", cFail
 		}
-		// A component nothing was able to look at has not passed. Its scans failed, so "no findings" is
-		// true only in the sense that none were possible. Which is the reading this row must not invite,
-		// and the same reason a component the scope excluded is listed apart rather than among the
-		// passes.
-		if len(c.Unscanned) > 0 && c.Findings == 0 {
+		// A component with a target no scanner read has not passed, whatever it found in the rest.
+		// With nothing found, "no findings" is true only in the sense that none were possible; with
+		// findings, they are not the whole picture. Which target, and why, the errors block says once.
+		if c.Errored() {
 			verdict, style = "ERROR", cFail
 		}
 		detail := col.Paint(cDim, "no findings")
 		if c.Findings > 0 {
 			detail = componentBands(col, c.Priorities)
-		}
-		// Appended rather than substituted. A component that was partly scanned has findings
-		// worth acting on *and* a gap, and either reading alone is wrong: the findings are not
-		// the whole picture, and the gap does not mean nothing was found.
-		if len(c.Unscanned) > 0 {
-			if c.Findings == 0 {
-				detail = ""
-			} else {
-				detail += "  "
-			}
-			detail += col.Paint(cFail, unscannedDetail(c.Unscanned, c.Declared))
 		}
 		_, _ = fmt.Fprintf(w, "  %s  %s  %s\n",
 			fmt.Sprintf("%-*s", width, c.Name),
@@ -1000,8 +1648,13 @@ func excludeMatchers(e saga.ExcludeRule) []matcher {
 // row answering in what the scanner called the flaw asked a reader to hold two vocabularies and
 // map between them, in the block that is supposed to be the summary.
 //
-// A run that ranked nothing has no bands to show, and falls back to what it does have.
+// A run that ranked nothing has no bands to show, and falls back to what it does have. A control
+// with no findings says that, where empty bands would read "no priorities set", as though
+// something had been left undone.
 func controlCounts(col tui.Painter, s summary, control string) string {
+	if s.controlFindings[control] == 0 {
+		return col.Paint(cDim, "no findings")
+	}
 	if !s.prioritized {
 		return bandsText(col, s.bands[control])
 	}
@@ -1049,6 +1702,20 @@ func severityColor(s sarif.Severity) tui.Style {
 	}
 }
 
+// noLocation is what a finding the scanner gave no location shows where its location would be.
+//
+// Said rather than left as a dash, because a dash reads as a value lost on the way, and the reader
+// deciding whether to open the scanner's own output needs to know the scanner wrote none.
+const noLocation = "no location from the scanner"
+
+// whereShown is a location as a reader sees it: the location, or noLocation where there is none.
+func whereShown(loc string) string {
+	if loc == "" {
+		return noLocation
+	}
+	return loc
+}
+
 func dash(s string) string {
 	if s == "" {
 		return "-"
@@ -1086,39 +1753,34 @@ func writeMeasuredAgainst(w io.Writer, col tui.Painter, d Data, width int) {
 		return
 	}
 	_, _ = fmt.Fprintln(w)
+	writeMeasuredRows(w, col, lines, width, d.Evidence)
+}
+
+// measuredText is a scanner's row, and where the checks it left for a person are listed when this
+// view does not list them.
+func measuredText(l provenanceLine, evidence bool) string {
+	text := l.Label()
+	if l.Detail != "" {
+		text += " · " + l.Detail
+	}
+	// Right after the count, so "them" is the checks it counts rather than the scope beside them.
+	if l.Unsettled != "" && !evidence {
+		text = strings.Replace(text, l.Unsettled, l.Unsettled+" · "+unsettledEvidenceFlag, 1)
+	}
+	return text
+}
+
+// writeMeasuredRows is the MEASURED AGAINST heading and a row per control, the control names
+// padded to width.
+func writeMeasuredRows(w io.Writer, col tui.Painter, lines []provenanceLine, width int, evidence bool) {
 	_, _ = fmt.Fprintln(w, heading(col, "Measured against"))
 	for _, l := range lines {
-		text := l.Label()
-		if l.Detail != "" {
-			text += " · " + l.Detail
-		}
-		writeUnder(w, col, width, l.Control, text)
+		writeUnder(w, col, width, l.Control, measuredText(l, evidence))
 	}
 }
 
-// writeNotMeasured names a scanner that was planned for a component and then not run.
-//
-// Beside "Measured against" because it is the same question answered the other way, and a reader
-// deciding what a PASS is worth needs both halves. Without it a scanner that could not answer the
-// question a component asked looks exactly like one that answered it and found nothing. Which is
-// the difference this report exists to make visible.
-func writeNotMeasured(w io.Writer, col tui.Painter, d Data, width int) {
-	if len(d.Run.Skipped) == 0 {
-		return
-	}
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, heading(col, "Not measured"))
-	for _, sk := range d.Run.Skipped {
-		text := sk.Scanner
-		if sk.Component != "" {
-			text += " on " + sk.Component
-		}
-		if sk.Reason != "" {
-			text += " · " + sk.Reason
-		}
-		writeUnder(w, col, width, sk.Control, text)
-	}
-}
+// minWrapWidth is the narrowest a control's sentence is wrapped to, however narrow the terminal.
+const minWrapWidth = 20
 
 // writeUnder prints a control's row and wraps what it has to say under itself.
 //
@@ -1126,11 +1788,35 @@ func writeNotMeasured(w io.Writer, col tui.Painter, d Data, width int) {
 // covered or could not, and the half a reader acts on is the end of it: a line that leaves the
 // screen has taken away the reason and kept the name. The same treatment a control's errors get,
 // and for the same reason.
+//
+// The sentence wraps within the terminal, counting the control's column and the gutters in front of
+// it, and within messageWidth where the terminal is wider or there is none. However many lines that
+// takes: these are Draugr's own sentences rather than a scanner's output, so none runs to a usage
+// screen, and a narrow terminal would otherwise cut off the end a wide one shows.
+//
+// On a terminal the facts flow between their separators, so a fact such as `commit: not stated`
+// keeps its key and its value on one line.
 func writeUnder(w io.Writer, col tui.Painter, width int, control, text string) {
-	for i, line := range wrapMessage(text, messageWidth-width-4) {
+	room := messageWidth
+	cols := tui.Columns(w)
+	if cols > 0 {
+		room = min(room, cols)
+	}
+	textRoom := max(room-width-4, minWrapWidth)
+	lines := wrapLines(text, textRoom, 0)
+	if cols > 0 {
+		lines = flowText(text, textRoom)
+	}
+	for i, line := range lines {
 		name := fmt.Sprintf("%-*s", width, control)
 		if i > 0 {
 			name = strings.Repeat(" ", width)
+		}
+		// A fact too wide for the column, such as a digest after its key, starts one gap in from the
+		// edge instead, where it has the line's width.
+		if cols > 0 && i > 0 && utf8.RuneCountInString(line) > textRoom {
+			_, _ = fmt.Fprintf(w, "    %s\n", col.Paint(cDim, line))
+			continue
 		}
 		_, _ = fmt.Fprintf(w, "  %s  %s\n", name, col.Paint(cDim, line))
 	}
@@ -1165,6 +1851,42 @@ func exploitabilityLine(feeds []FeedProvenance) string {
 		parts = append(parts, part)
 	}
 	return strings.Join(parts, " · ")
+}
+
+// scannerDataLine is the state of each data source the run's scanners read, "trivy vulnerability
+// database published 2026-10-10, downloaded 2026-10-11", or "" when no scanner reports one.
+func scannerDataLine(ds []engine.ScannerData) string {
+	parts := make([]string, 0, len(ds))
+	for _, d := range ds {
+		if p := DataSourceState(d); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// DataSourceState is one data source as the tool reports it: the tool and the data, when its
+// publisher built it and when this machine downloaded it, each where the tool says, and "refused as
+// too old" where the tool will not use the copy. Not "stale", which a feed uses for a copy past its
+// maxAge and still read. "" for a source with none of these, which says nothing a reader could
+// act on.
+//
+// Dates rather than ages, so a saved report reads the same on any later day.
+func DataSourceState(d engine.ScannerData) string {
+	var when []string
+	if !d.Published.IsZero() {
+		when = append(when, "published "+d.Published.UTC().Format(time.DateOnly))
+	}
+	if !d.Downloaded.IsZero() {
+		when = append(when, "downloaded "+d.Downloaded.UTC().Format(time.DateOnly))
+	}
+	if d.TooOld != "" {
+		when = append(when, "refused as too old")
+	}
+	if len(when) == 0 {
+		return ""
+	}
+	return d.Tool + " " + d.Name + " " + strings.Join(when, ", ")
 }
 
 // unpinnedCacheLine names the images whose findings came from a cache entry that could not be
@@ -1249,6 +1971,9 @@ func runLine(st engine.Stats) string {
 	if w := waitSummary(st.ToolWaits); w != "" {
 		line += " · " + w
 	}
+	if r := refreshSummary(st.DataRefresh); r != "" {
+		line += " · " + r
+	}
 	// No full stop. It is a row in a label column now, not a sentence, and it was the only one of
 	// the seven that ended in one.
 	return line
@@ -1256,13 +1981,23 @@ func runLine(st engine.Stats) string {
 
 // roundAge renders a cache entry's age at the precision a reader acts on.
 //
-// Minutes under an hour, hours beyond it. "19h" and "42m" answer "should I re-run"; "19h3m12.4s"
-// asks the reader to do the rounding themselves, in a line already carrying four other numbers.
+// Hours from an hour, minutes from a minute, seconds from a second. "19h" and "42m" answer
+// "should I re-run"; "19h3m12.4s" asks the reader to do the rounding themselves, in a line already
+// carrying four other numbers. Under a second it is milliseconds, the unit the run's own duration
+// uses on the same line. Each step keeps the age above zero, because "0s" reads as no age at all
+// beside a count of entries that have one.
 func roundAge(d time.Duration) time.Duration {
-	if d < time.Hour {
+	switch {
+	case d >= time.Hour:
+		return d.Round(time.Hour)
+	case d >= time.Minute:
 		return d.Round(time.Minute)
+	case d >= time.Second:
+		return d.Round(time.Second)
+	case d >= time.Millisecond:
+		return d.Round(time.Millisecond)
 	}
-	return d.Round(time.Hour)
+	return d
 }
 
 // slowestControl names the control that took longest, summed across its jobs.
@@ -1309,6 +2044,46 @@ func waitSummary(waits map[string]time.Duration) string {
 			waits[tool].Round(time.Second), tool))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// refreshWorthSaying is the shortest data refresh a report mentions. A refresh that checked a
+// database was current and fetched nothing takes a fraction of a second, and listing it explains
+// nothing about a run's duration.
+const refreshWorthSaying = time.Second
+
+// refreshed is the run's data refreshes long enough to mention, and their total.
+func refreshed(rs []engine.DataRefresh) ([]engine.DataRefresh, time.Duration) {
+	var out []engine.DataRefresh
+	var total time.Duration
+	for _, r := range rs {
+		if r.Took >= refreshWorthSaying {
+			out = append(out, r)
+			total += r.Took
+		}
+	}
+	return out, total
+}
+
+// refreshSummary is the --evidence account of the data refreshes worth mentioning: the total, then
+// each scanner's data and how long it took.
+func refreshSummary(rs []engine.DataRefresh) string {
+	list, total := refreshed(rs)
+	if len(list) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(list))
+	for _, r := range list {
+		part := r.Scanner
+		if len(r.Data) > 0 {
+			part += " " + english.And(r.Data)
+		}
+		part += " " + r.Took.Round(time.Millisecond).String()
+		if r.Failed {
+			part += ", failed"
+		}
+		parts = append(parts, part)
+	}
+	return fmt.Sprintf("%s refreshing scanner data: %s", total.Round(100*time.Millisecond), strings.Join(parts, ", "))
 }
 
 // toolBuildLines reports which build of each external scanner ran, and flags the ones Draugr
@@ -1379,17 +2154,12 @@ func repositoryRows(repos []RepositoryProvenance) [][2]string {
 		if localPath(r.URL) {
 			notes = append(notes, "no git remote")
 		}
-		switch {
-		case r.WorkingTree && r.Uncommitted > 0:
-			// The uncommitted work is the reason this scan was asked for, so it is included rather
-			// than missing, and the result cannot be reproduced from the revision.
+		// The uncommitted work is the reason a working-tree scan was asked for, so it is included
+		// rather than missing, and the result cannot be reproduced from the revision. Uncommitted
+		// files a scan left out are not repeated here: they are a caveat, said in every view.
+		if r.WorkingTree && r.Uncommitted > 0 {
 			notes = append(notes,
 				fmt.Sprintf("%s, not reproducible", english.Count(r.Uncommitted, "uncommitted file")))
-		case r.Uncommitted > 0:
-			// A clause, not an alarm. Uncommitted work is the normal state of a checkout somebody
-			// is editing; what matters is knowing it is not in what you are reading.
-			notes = append(notes,
-				fmt.Sprintf("%s not included", english.Count(r.Uncommitted, "uncommitted file")))
 		}
 		if len(notes) > 0 {
 			said = strings.TrimPrefix(said+" · "+strings.Join(notes, " · "), " · ")
@@ -1460,26 +2230,48 @@ func sbomLine(docs []sbom.Document) string {
 	}
 }
 
-// scopeNote describes what a scoped run covered, for the line beside the verdict.
+// coverageNotes are the lines under the band counts saying the run covered less than all of it: a
+// scope narrowed to some components or controls, and scan errors the run accepted.
 //
-// Says the ratio for components, because "2 of 12" is the fact that changes what the verdict
-// means, and names the controls, because there are few of them and the names are the answer.
-// Empty for an unscoped run, which is nearly all of them.
-func scopeNote(d Data) string {
-	if d.Scope == nil {
-		return ""
+// Under the counts rather than beside the verdict. The title line is the verdict, what was scanned
+// and how long it took, and stays that way; the first line under the counts is still the next
+// thing a reader meets, so a PASS covering part of the run is never read on its own.
+//
+// The component ratio, because "2 of 12" is the fact that changes what the verdict means, and the
+// control names, because there are few of them and the names are the answer. Empty for an unscoped
+// run with nothing accepted, which is nearly all of them.
+func coverageNotes(d Data) []string {
+	var out []string
+	if sc := d.Scope; sc != nil {
+		// Only what narrowed. The components block names each one left out, so this says how many.
+		var parts []string
+		if n := len(sc.SkippedComponents); n > 0 {
+			parts = append(parts, fmt.Sprintf("%d of %d components", len(d.Components), len(d.Components)+n))
+		}
+		if len(sc.Controls) > 0 {
+			parts = append(parts, "the "+english.And(sc.Controls)+" "+english.Choose(len(sc.Controls), "control", "controls"))
+		}
+		if len(parts) > 0 {
+			out = append(out, "Scoped to "+strings.Join(parts, " and ")+".")
+		}
 	}
-	var parts []string
-	if n := len(d.Scope.SkippedComponents); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d of %d components", len(d.Components), len(d.Components)+n))
+	if d.AcceptedErrors {
+		if n := len(notReached(d)); n > 0 {
+			out = append(out, fmt.Sprintf("Partial: %d of %s not reached, and the run accepted it.",
+				n, english.Count(len(d.Run.Targets), "target")))
+		} else {
+			out = append(out, "Partial: the run accepted its scan errors.")
+		}
 	}
-	if len(d.Scope.Controls) > 0 {
-		parts = append(parts, strings.Join(d.Scope.Controls, ", "))
+	return out
+}
+
+// writeCoverageNotes prints coverageNotes, one line each, in the accent a caveat on every count
+// wears.
+func writeCoverageNotes(w io.Writer, col tui.Painter, d Data) {
+	for _, n := range coverageNotes(d) {
+		_, _ = fmt.Fprintf(w, " %s\n", col.Paint(cAccent, n))
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "(scope: " + strings.Join(parts, "; ") + ")"
 }
 
 // writeActions renders the fix list as things to do rather than things that are wrong.
@@ -1488,43 +2280,88 @@ func scopeNote(d Data) string {
 // spend an afternoon on is choosing between actions, and a list of findings makes them do the
 // grouping in their head, which for a library carrying a dozen CVEs is a dozen rows describing one
 // upgrade.
-func writeActions(w io.Writer, col tui.Painter, s summary, d Data, limit int) (truncated bool) {
-	actions, external := groupActions(s.findings, d.Run.Stats.UnpinnedCacheHits)
+func writeActions(w io.Writer, col tui.Painter, s summary, d Data, limit int) (listed int) {
+	actions, external := groupActions(s.findings, d.Run.Stats.UnpinnedCacheHits, s.copies...)
 
 	if len(actions) == 0 {
 		// Everything found belongs to somebody else. Saying "no findings" would be false and
 		// saying nothing would be worse, so say exactly that.
-		_, _ = fmt.Fprintf(w, "%s\n\n", col.Paint(cDim, externalLine(external)))
-		return false
+		writeWrapped(w, col, cDim, "", externalLine(external))
+		_, _ = fmt.Fprintln(w)
+		return 0
 	}
 
-	shown := actions
-	if limit >= 0 && len(shown) > limit {
-		shown = shown[:limit]
+	// One list per kind of work, in WorkOrder. Grouped after ranking, so each list keeps the order
+	// the ranking gave its actions.
+	// Decided over every action, not per list: a list whose rows share one component would
+	// otherwise drop the name its neighbors print, and the same component would read as named in
+	// one list and missing from the next.
+	nameComponents := actionsNameComponents(actions)
+	// Decided over every action for the same reason: a list naming no control beside one that does
+	// would read as though the first had none.
+	nameControls := !oneControl(actions)
+	byKind := map[skald.ActionKind][]action{}
+	for _, a := range actions {
+		byKind[a.kind] = append(byKind[a.kind], a)
 	}
-	_, _ = fmt.Fprintf(w, "%s  %s\n", heading(col, "What to do"), col.Paint(cDim, fmt.Sprintf(
-		"%s %s %s", english.Count(len(shown), "action"), clears(shown), english.Count(cleared(shown), "finding"))))
-	renderActions(w, col, shown, d.View == ViewCompact)
 
-	if len(shown) < len(actions) {
-		_, _ = fmt.Fprintf(w, "\n… and %s not listed.\n",
-			english.Count(len(actions)-len(shown), "action"))
-		truncated = true
+	// Every action and every finding, across the lists. Each list says what it holds and how much of
+	// it is not shown, so the heading speaks for the whole and the lists account for the rest.
+	if total := acrossLists(actions, byKind); total != "" {
+		writeHeadline(w, col, heading(col, "What to do"), cDim, total, 2)
+	} else {
+		_, _ = fmt.Fprintf(w, "%s\n", heading(col, "What to do"))
+	}
+	// Said once for the run, under the count that sets checks apart, because it is the same for
+	// every check: a check that finds nothing wrong leaves the code as it is, and the finding returns
+	// on every scan until somebody records that decision.
+	if _, checks := splitChecks(actions); len(checks) > 0 {
+		writeWrapped(w, col, cDim, "  ", checkEnding)
+	}
+	for _, kind := range listKinds(byKind) {
+		as := byKind[kind]
+		rows := foldLines(as)
+		shown := rows
+		// Never cut. Each row is a whole image, there are as many as the descriptor names, and the
+		// list exists so the largest reductions are not left below a "not listed" line.
+		if limit >= 0 && len(shown) > limit && kind != skald.KindImage {
+			shown = shown[:limit]
+		}
+		// On a terminal too narrow for the count beside the list's name, on the line under it, at the
+		// rows' indent.
+		_, _ = fmt.Fprintln(w)
+		writeHeadline(w, col, listName(kind), cDim, countLine(as), 2)
+		// Counted over the whole list, as the headline above it is and as the HTML report counts
+		// it. The note says how much of the list the policy could not split, and a reader reads it
+		// as that: counted over the rows printed, a list cut at --top claimed a handful where every
+		// row past the cut was left whole too.
+		for _, note := range policyNotes(as) {
+			writeWrapped(w, col, cDim, "  ", note)
+		}
+		renderActionRows(w, col, shown, d.View == ViewCompact, nameComponents, nameControls)
+		if len(shown) < len(rows) {
+			_, _ = fmt.Fprintf(w, "  %s\n", col.Paint(cDim, fmt.Sprintf("… and %s not listed",
+				english.Count(len(rows)-len(shown), "action"))))
+			listed = limit
+		}
 	}
 	if len(external) > 0 {
-		_, _ = fmt.Fprintln(w, col.Paint(cDim, externalLine(external)))
+		writeWrapped(w, col, cDim, "", externalLine(external))
 	}
 	_, _ = fmt.Fprintln(w)
-	return truncated
+	return listed
 }
 
 // writeTail ends a report with what the run produced and what else it can be asked.
 //
 // Shared by both listings. A receipt that appears only in the view somebody is not using is one
 // nobody sees, which is what a duplicated tail drifts into.
-func writeTail(w io.Writer, col tui.Painter, s summary, d Data, truncated bool) {
+//
+// listing is false where no findings were listed and none can be: a run judged on a change that
+// introduced nothing. The rows offering another view of them, and a rule to explain, then offer
+// nothing, and only what this run makes worth trying is left.
+func writeTail(w io.Writer, col tui.Painter, s summary, d Data, listed int, listing bool) {
 	writeEffects(w, col, s, d)
-	writeUncovered(w, col, d)
 	// What stands behind the verdict, under the findings rather than over them.
 	//
 	// It answers "can I trust this run" where the findings answer "what did it find", and the
@@ -1534,7 +2371,18 @@ func writeTail(w io.Writer, col tui.Painter, s summary, d Data, truncated bool) 
 		_, _ = fmt.Fprintf(w, "%s\n", heading(col, "Evidence"))
 		writeEvidence(w, col, d, "  ")
 	}
-	if len(s.findings) == 0 && len(d.Suggestions) == 0 || dense(d) {
+	writeReports(w, col, d)
+	writePublished(w, col, d)
+	if dense(d) {
+		// The dense view leaves out what describes the run and keeps the one row that says where the
+		// rest of it is: a compact list of the first few findings is the view most likely to have
+		// left most of them out.
+		if wantsReport(s, d, listed) {
+			t := tui.NewTable(col).Indent("  ").Fit(tui.Columns(w)).MoveLast()
+			t.Row(tui.Styled(cDim, htmlReportFlags(d)), tui.Styled(cDim, reportRowSays))
+			_, _ = fmt.Fprintln(w, heading(col, "Try"))
+			t.Render(w)
+		}
 		return
 	}
 	// "Try", because none of it is required and a heading that reads as instructions puts a reader
@@ -1543,30 +2391,188 @@ func writeTail(w io.Writer, col tui.Painter, s summary, d Data, truncated bool) 
 	// A row each, rather than a sentence naming two flags with a comma between them. A reader
 	// scanning for something to type finds it in a column; the same two flags inside a sentence
 	// have to be read whole to find out neither of them applies.
-	t := tui.NewTable(col).Indent("  ")
-	row := func(what, does string) { t.Row(tui.Styled(cDim, what), tui.Styled(cDim, does)) }
-	if truncated {
+	// Bounded to the terminal, and a command too long to sit beside the others gets its description
+	// on the next line, rather than pushing every description over the edge.
+	t := tui.NewTable(col).Indent("  ").Fit(tui.Columns(w)).MoveLast()
+	rows := 0
+	row := func(what, does string) {
+		t.Row(tui.Styled(cDim, what), tui.Styled(cDim, does))
+		rows++
+	}
+	// The rows offering another look at the findings, on a run that listed some or that has
+	// something else to suggest.
+	views := len(s.findings) > 0 && listing || len(d.Suggestions) > 0
+	if views && listed > 0 {
 		// Only where something was left out. Offering to show everything below a list that is
-		// already everything is advice that reads as the product not knowing what it printed.
-		row("--top 0", "every one of them, not the first ten")
+		// already everything is advice that reads as the product not knowing what it printed. The
+		// number is the one printed, which --top sets.
+		switch {
+		case d.View == ViewActions:
+			row("--top 0", "every action, not the first "+english.Word(listed)+" in each list")
+		case s.folded:
+			row("--top 0", "every finding, one row each")
+		default:
+			row("--top 0", "every one of them, not the first "+english.Word(listed))
+		}
 	}
-	if d.View != ViewCompact {
-		row("--view compact", "one line each, to see how much there is")
+	// Decided here rather than among the caller's tips, because only the renderer knows which
+	// blocks it cut, and kept under --no-tips with the other rows that describe this report. Offered
+	// where the console left findings out or listed all of them, and not where the run already
+	// writes an HTML report, which holds every row.
+	if wantsReport(s, d, listed) {
+		row(htmlReportFlags(d), reportRowSays)
 	}
-	if d.View == ViewActions {
-		row("--view findings", "the findings themselves, one row each")
-	} else {
-		row("--view actions", "the same findings as a list of things to do")
+	// A caveat row standing for several files names none of them; the evidence lists each.
+	if c, ok := foldedCaveat(d); ok && !d.Evidence {
+		row("--evidence", "each file behind a caveat row such as "+c.what)
 	}
-	if len(s.findings) > 0 {
-		row("draugr explain <rule>", "what a rule means and how to fix it")
+	// A first run with nothing found has no findings for another view to show, and the rows would
+	// stand between the reader and the one that writes a descriptor.
+	if views && listing && (len(s.findings) > 0 || !d.NoDescriptor) {
+		if d.View != ViewCompact {
+			row("--view compact", "one line each, to see how much there is")
+		}
+		if d.View == ViewActions {
+			// The findings view folds a rule's findings too, so "one row each" needs --top 0 wherever
+			// either view would put two on a row.
+			switch acts, _ := groupActions(s.findings, nil, s.copies...); {
+			case foldsAny(acts):
+				row("--view findings --top 0", "every flagged line, one row each")
+			case len(foldFindings(s.findings)) < len(s.findings):
+				row("--view findings --top 0", "every finding, one row each")
+			default:
+				row("--view findings", "the findings themselves, one row each")
+			}
+		} else {
+			row("--view actions", "the same findings as a list of things to do")
+		}
+		if len(s.findings) > 0 {
+			// The other answer to a finding besides changing the code: deciding it does not apply.
+			// Fixed text, and the id as the rows print it, which config.exclude matches exactly. A
+			// run with no descriptor has no config to write it in, so it is offered the command
+			// that writes one, which is where imports and ignores are set too.
+			if d.NoDescriptor {
+				row(initRowWhat, initRowSays)
+			} else {
+				row(excludeRowWhat, excludeRowSays)
+				for _, line := range excludeEntry {
+					row(line, "")
+				}
+			}
+			// explain reads the run's report, so a run that wrote none says what it needs; offered
+			// bare, the next command the reader types fails with "no scan report here". A run that
+			// wrote reports without the SARIF explain reads is first given the run that writes it.
+			if flags, ok := sarifReportFlags(d); ok {
+				row(flags, explainReadsSays)
+			}
+			switch {
+			case d.ReportsDir == "" && d.PublishedSARIF != "":
+				if explainFinds(filepath.Dir(d.PublishedSARIF)) && filepath.Base(d.PublishedSARIF) == Filename("sarif") {
+					row("draugr explain <rule>", "what a rule means and how to fix it")
+				} else {
+					row("draugr explain <rule> -r "+d.PublishedSARIF, "what a rule means and how to fix it")
+				}
+			case d.ReportsDir == "":
+				row("draugr explain <rule>", "what a rule means and how to fix it, from "+defaultReportsDir)
+			case explainFinds(d.ReportsDir):
+				row("draugr explain <rule>", "what a rule means and how to fix it")
+			default:
+				row("draugr explain <rule> -r "+filepath.Join(d.ReportsDir, Filename("sarif")), "what a rule means and how to fix it")
+			}
+		}
 	}
 	// Whatever this particular run makes worth trying, after the ones that are always true.
 	for _, sug := range d.Suggestions {
 		row(sug.What, sug.Why)
 	}
+	if rows == 0 {
+		return
+	}
 	_, _ = fmt.Fprintln(w, heading(col, "Try"))
 	t.Render(w)
+}
+
+// excludeRowWhat and excludeRowSays are the TRY row naming where a rule that does not apply is set
+// aside, under a run that listed findings. It fits 80 columns beside the widest command TRY offers.
+const (
+	excludeRowWhat = "config.exclude"
+	excludeRowSays = "set aside; findings stay, suppressed"
+)
+
+// initRowWhat and initRowSays are the TRY row a run with no descriptor gets in place of the
+// config.exclude row: the command that writes the file every key the run could name lives in.
+const (
+	initRowWhat = "draugr init"
+	initRowSays = "writes draugr.saga.yaml: imports, ignores and exclusions"
+)
+
+// excludeEntry is the entry config.exclude takes, as it is written under the key. rules matches a
+// finding's rule id whole, or with `*` for any run of characters (saga.WildcardMatch), so the entry
+// asks for the full id: the short name an action's title quotes matches nothing.
+//
+// A schematic rather than one finding's entry, because it sits under a list rather than beside a
+// row, and filled in from the top of that list it would offer to set aside the finding the run
+// ranks first to fix. It still shows the narrow form: an entry with rules alone sets aside every
+// finding of the rule in every file, including the ones added later, and paths and expires are
+// the fields a reader has to know about to write anything narrower. paths takes the finding's file
+// as a row prints it, less the line, since paths match files and saga refuses the `:line` form.
+//
+// The reason fits a rule that does not apply and a risk accepted on purpose alike, in the row's own
+// verb, and no line is wider than the widest command TRY offers, so the entry never pushes the
+// column of descriptions to the right. An unfilled entry is refused by validate, since the date
+// placeholder does not parse.
+var excludeEntry = []string{
+	"  - rules: [<full rule id>]",
+	"    paths: [<file without :line>]",
+	"    reason: <why it is set aside>",
+	"    expires: <YYYY-MM-DD>",
+}
+
+// htmlReportFlags is what to type for an HTML report: -o where the run writes no report files, and
+// otherwise --report with the formats it already writes, because --report replaces the list it is
+// given rather than adding to it.
+func htmlReportFlags(d Data) string {
+	if d.ReportsDir == "" {
+		return "--report " + strings.Join(suggestedReports, ",") + " -o " + defaultReportsDir
+	}
+	return "--report " + strings.Join(append(slices.Clone(d.Reports), "html"), ",")
+}
+
+// explainReadsSays is what the TRY row writing the SARIF says it gives.
+const explainReadsSays = "the report draugr explain reads"
+
+// sarifReportFlags is what to type for the SARIF `draugr explain` reads, on a run that wrote reports
+// to -o but left sarif out of --report: the formats it already writes with sarif added, since
+// --report replaces the list it is given, and the same -o, so the explain row under it names the
+// file that run writes. ok is false where the run wrote no reports, or wrote the SARIF.
+func sarifReportFlags(d Data) (string, bool) {
+	if d.ReportsDir == "" || slices.Contains(d.Reports, "sarif") {
+		return "", false
+	}
+	return "--report " + strings.Join(append(slices.Clone(d.Reports), "sarif"), ",") + " -o " + d.ReportsDir, true
+}
+
+// foundNote is what the FOUND heading says about its rows, in every format.
+const foundNote = "read from the tree · what each kind of file turned on"
+
+// writeFound lists what a run read from its repositories to turn its controls on, a row per kind of
+// file, in the rows `draugr init` prints for the same tree. Nothing on a run whose descriptor names
+// its controls itself, since its reader already wrote down what to scan.
+func writeFound(w io.Writer, col tui.Painter, d Data) {
+	if len(d.Found) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s  %s\n", heading(col, "Found"), col.Paint(cDim, foundNote))
+	t := tui.NewTable(col).Indent("  ").Fit(tui.Columns(w))
+	for _, f := range d.Found {
+		files := tui.PlainCell(f.Files)
+		if len(f.Paths) > 0 {
+			files.Shorten = func(n int) string { return scaffold.PathListWithin(f.Paths, n) }
+		}
+		t.Row(tui.PlainCell(f.Kind), files, tui.Styled(cDim, f.Did))
+	}
+	t.Render(w)
+	_, _ = fmt.Fprintln(w)
 }
 
 // writeSignals names everything that argued with a band, and what each one did.
@@ -1574,60 +2580,42 @@ func writeTail(w io.Writer, col tui.Painter, s summary, d Data, truncated bool) 
 // One section rather than three, because they answer one question: what moved this ranking away
 // from what severity alone would have given.
 //
-// Counted over every finding rather than the listed ones. `--top` and `--min-priority` narrow what
-// is shown, and this answers what the signals did, not what fitted on the page.
-func writeSignals(w io.Writer, col tui.Painter, d Data, s summary) {
-	type signal struct{ name, did string }
-	var signals []signal
-
-	// In the order the engine applies them, which is the order the concept introduces them.
-	//
-	// Every row reads the same, because every row is the same kind of thing: something that argued
-	// with a band, and how much it moved. The colors belong on the marks in the listing below,
-	// where a reader is looking for the argued-with rows among hundreds; here there are four rows
-	// and a label on each, and a hue would be decoration on a thing that is already found.
-	for _, name := range []string{"kev", "epss"} {
-		n := s.bySignal[name]
-		if n == 0 && !consulted(d, name) {
-			continue
+// Every row reads the same, because every row is the same kind of thing: something that argued
+// with a band, and how much it moved. The colors belong on the marks in the listing below, where a
+// reader is looking for the argued-with rows among hundreds; here there are a handful of rows and a
+// label on each, and a hue would be decoration on a thing that is already found.
+//
+// How each one moves a finding is in the HTML and markdown reports, which have the width for it. A
+// terminal row that carried the rule would push what the signal did off the line.
+func writeSignals(w io.Writer, col tui.Painter, d Data, s summary, onlyUnread bool) {
+	rows, notes := signals(d, s)
+	if onlyUnread {
+		// The compact view keeps what says the answer is less than it appears: findings KEV and EPSS
+		// could not check, whether for want of a lookup, for want of an ecosystem's advisories, or
+		// because an imported file names no CVE.
+		notes = nil
+		for _, note := range []string{lookupNote(d, s), advisoriesNote(d, s), unresolvedNote(d, s)} {
+			if note != "" {
+				notes = append(notes, note)
+			}
 		}
-		// "nothing raised" is a result rather than an absence. Without it the only way to learn a
-		// feed changed nothing is to read every finding looking for a mark that is not there.
-		did := "nothing raised"
-		if n > 0 {
-			did = fmt.Sprintf("%s raised", english.Count(n, "finding"))
+		if slices.ContainsFunc(rows, func(r signalRow) bool { return r.Name == "KEV" }) {
+			notes = append(notes, noCVENotes(d, s)...)
 		}
-		signals = append(signals, signal{name: strings.ToUpper(name), did: did})
+		rows = slices.DeleteFunc(rows, func(r signalRow) bool { return !r.Unread })
 	}
-	if n := s.floored; n > 0 {
-		signals = append(signals, signal{
-			name: "floor",
-			did:  fmt.Sprintf("%s raised by a control's own rule", english.Count(n, "finding")),
-		})
-	}
-	// Named for what it is rather than for the tool that did it. "govulncheck" in the left column
-	// tells a reader which binary ran and not what it decided, and this is the one signal whose
-	// name they have no reason to know.
-	rows, notes := reachabilityBlock(d)
-	for _, row := range rows {
-		analyzer, did, _ := strings.Cut(row, "  ")
-		signals = append(signals, signal{
-			name: "reachability",
-			did:  strings.TrimSpace(analyzer) + " · " + strings.TrimSpace(did),
-		})
-	}
-	if len(signals) == 0 {
+	if len(rows) == 0 && len(notes) == 0 {
 		return
 	}
-
-	t := tui.NewTable(col).Indent("  ")
-	for _, sig := range signals {
-		t.Row(tui.Styled(tui.StyleStrong, sig.name), tui.Styled(cDim, sig.did))
+	// Bounded to the terminal, where what a signal did wraps under itself rather than past the edge.
+	t := tui.NewTable(col).Indent("  ").Fit(tui.Columns(w)).WrapLast()
+	for _, sig := range rows {
+		t.Row(tui.Styled(tui.StyleStrong, sig.Name), tui.Styled(cDim, sig.Did))
 	}
 	_, _ = fmt.Fprintln(w, heading(col, "Signals"))
 	t.Render(w)
 	for _, note := range notes {
-		_, _ = fmt.Fprintf(w, "  %s\n", col.Paint(cDim, note))
+		writeWrapped(w, col, cDim, "  ", note)
 	}
 	_, _ = fmt.Fprintln(w)
 }
@@ -1664,6 +2652,40 @@ type acceptedRow struct {
 	said  []string
 	lit   bool
 	notes []string
+	// hint ends the row where it fits on the line, and is the first line under it where it does
+	// not, so a long name in the first column never pushes it off the screen.
+	hint string
+}
+
+// acceptedWidth is the line the ACCEPTED rows are fitted to: the terminal, or 100 columns where
+// there is none or it is wider.
+const acceptedWidth = 100
+
+// placeHints puts each row's hint on its line where the line has room for it, and under it where it
+// has not, measured against the widest name in the first column, which sets where every row's
+// statement starts.
+func placeHints(w io.Writer, rows []acceptedRow) {
+	room := acceptedWidth
+	if cols := tui.Columns(w); cols > 0 {
+		room = min(room, cols)
+	}
+	first := 0
+	for _, r := range rows {
+		first = max(first, utf8.RuneCountInString(r.where))
+	}
+	for i := range rows {
+		r := &rows[i]
+		if r.hint == "" {
+			continue
+		}
+		line := 2 + first + 2 + utf8.RuneCountInString(strings.Join(append(r.said, r.hint), " · "))
+		if line <= room {
+			r.said = append(r.said, r.hint)
+		} else {
+			r.notes = append([]string{r.hint}, r.notes...)
+		}
+		r.hint = ""
+	}
 }
 
 func writeAccepted(w io.Writer, col tui.Painter, d Data, full bool) {
@@ -1673,21 +2695,29 @@ func writeAccepted(w io.Writer, col tui.Painter, d Data, full bool) {
 	// widths.
 	var rows, unmatched []acceptedRow
 
-	if line := suppressionLine(d, full); line != "" {
-		r := acceptedRow{where: "config.exclude", said: []string{strings.TrimPrefix(line, "config.exclude: ")}}
-		// An exclusion past its date stops suppressing. A finding that used to be accepted
-		// reappearing with no explanation is the confusing half of expiry; this is the other half,
-		// and it is a caveat rather than a record because the findings are back in the counts above.
-		if lapsed := d.Run.LapsedExclusions; len(lapsed) > 0 {
-			r.said = append(r.said, fmt.Sprintf("%d expired and no longer suppressing", len(lapsed)))
+	// An exclusion past its date stops suppressing. A finding that used to be accepted reappearing
+	// with no explanation is the confusing half of expiry; this is the other half, and it is a
+	// caveat rather than a record because the findings are back in the counts above. Its own
+	// condition rather than a clause of the suppression line, because the run where it matters
+	// most is the one where nothing is suppressed any more: every exclusion lapsed, or --controls
+	// left out the ones still matching.
+	line, lapsed := suppressionLine(d, full), d.Run.LapsedExclusions
+	if line != "" || len(lapsed) > 0 {
+		r := acceptedRow{where: "config.exclude"}
+		if line != "" {
+			r.said = append(r.said, strings.TrimPrefix(line, "config.exclude: "))
+		}
+		if len(lapsed) > 0 {
+			r.said = append(r.said, lapsedCount(len(lapsed)))
 			r.lit = true
 			for _, e := range lapsed {
-				who := e.AcceptedBy
-				if who == "" {
-					who = "unattributed"
+				// Where it is written rather than who it names, because the line is what a reader
+				// edits and its git history is the record of who wrote it.
+				parts := []string{"expired " + e.Expires}
+				if where := whereWritten(e.Source, e.Line); where != "" {
+					parts = append(parts, where)
 				}
-				r.notes = append(r.notes, fmt.Sprintf("expired %s, accepted by %s · %s",
-					e.Expires, who, findingSummary(e.Reason)))
+				r.notes = append(r.notes, strings.Join(append(parts, findingSummary(e.Reason)), " · "))
 			}
 		}
 		rows = append(rows, r)
@@ -1700,6 +2730,26 @@ func writeAccepted(w io.Writer, col tui.Painter, d Data, full bool) {
 		rows = append(rows, acceptedRow{where: "VEX", said: []string{strings.TrimPrefix(line, "VEX: ")}})
 	}
 
+	// A setting that sets a kind of finding aside, named by its key, which is what a reader changes
+	// to count them again.
+	for _, r := range settingRows(d) {
+		rows = append(rows, acceptedRow{where: r.where(), said: []string{r.said()}})
+	}
+
+	// What the tool that wrote an imported file suppressed, a row per tool, because that tool is
+	// where a reader goes to see or undo it, and Draugr never ran it. Where and why it recorded
+	// each are under the row with the other decisions' reasons, under --evidence, and the row says
+	// so where they are not, which is also where TRY would have offered it.
+	for _, t := range toolAsides(d) {
+		r := acceptedRow{where: t.reporter, said: []string{t.said()}}
+		if full {
+			r.notes = t.notes()
+		} else {
+			r.hint = evidenceHint
+		}
+		rows = append(rows, r)
+	}
+
 	// A comment in the code. Without this a `nosem` is the one form of acceptance that leaves no
 	// trace anywhere, the weakest of the three, added by whoever was editing the file, and the
 	// easiest to add without anybody noticing.
@@ -1708,6 +2758,12 @@ func writeAccepted(w io.Writer, col tui.Painter, d Data, full bool) {
 			where: "scanner exclusions",
 			said:  []string{strings.TrimPrefix(line, "scanner exclusions: ")},
 		})
+	}
+
+	// A file that kept findings from a scanner and left no count: lit, because what it covered is
+	// nowhere in the report and the row is the only sign it applied.
+	for _, u := range unlistedRows(d) {
+		rows = append(rows, acceptedRow{where: u.where, said: []string{u.said}, lit: true})
 	}
 
 	// A rule that matched nothing is doing nothing, and read as a clause on the row that counts the
@@ -1743,19 +2799,22 @@ func writeAccepted(w io.Writer, col tui.Painter, d Data, full bool) {
 		t.Render(w)
 		_, _ = fmt.Fprintln(w)
 	}
+	placeHints(w, rows)
 	draw("Accepted", rows)
 	writeDecisions(w, col, d, full)
 	draw("Unmatched", unmatched)
 }
 
-// writeDescriptorSources names every file the descriptor was assembled from, under --evidence.
+// writeDescriptorSources names every file the descriptor was assembled from, under --evidence: its
+// own files, and each configuration file that supplied a control default.
 //
 // A section rather than a clause on the evidence row. How many files a descriptor is split across
 // is the reader's own decision, so the list has no length this can predict, and a set with no end
 // is a set that gets its own block rather than a line that grows.
 //
-// Only where there is more than one. A descriptor that is a single file has already been named on
-// the row above, and a section repeating it is a heading for one fact.
+// Only where there is more than one. A descriptor that is a single file, with no configuration file
+// behind any of its settings, has already been named on the row above, and a section repeating it
+// is a heading for one fact.
 func writeDescriptorSources(w io.Writer, col tui.Painter, d Data, full bool) {
 	if !full || d.Descriptor == nil || len(d.Descriptor.Sources) < 2 {
 		return
@@ -1763,22 +2822,37 @@ func writeDescriptorSources(w io.Writer, col tui.Painter, d Data, full bool) {
 	_, _ = fmt.Fprintln(w, heading(col, "Descriptor"))
 	t := tui.NewTable(col).Indent("  ")
 	for _, src := range d.Descriptor.Sources {
-		t.Row(tui.Styled(tui.StyleStrong, src.Path), tui.Styled(cDim, descriptorSourceNote(src)))
+		t.Row(tui.Styled(tui.StyleStrong, src.Path),
+			tui.Styled(cDim, descriptorSourceNote(src, d.Descriptor.Contributed)))
 	}
 	t.Render(w)
 	_, _ = fmt.Fprintln(w)
 }
 
-// descriptorSourceNote says where one file came from and which text it was.
+// descriptorSourceNote says where one file came from and which text it was, and for a
+// configuration file, which settings it supplied.
 //
 // The repository first where there is one: a path alone says which file inside a tree, and a
 // fragment pulled from somebody else's repository is a file this checkout does not contain, which
 // is the thing a reader cannot work out from the name. The commit is the resolved one rather than
 // the branch that was asked for, since a branch moves and only the commit makes a run reproducible.
-func descriptorSourceNote(src skald.DescriptorSource) string {
+//
+// A configuration file's settings are listed because no committed file holds them: they are the
+// values in the merged descriptor a reader of the repository cannot find.
+func descriptorSourceNote(src skald.DescriptorSource, contributed map[string][]string) string {
 	var parts []string
 	if src.Root {
 		parts = append(parts, "root")
+	}
+	if src.Config != "" {
+		parts = append(parts, "config")
+		if src.Digest != "" {
+			parts = append(parts, "digest "+shortDigest(src.Digest))
+		}
+		if settings := suppliedBy(src.Path, contributed); len(settings) > 0 {
+			parts = append(parts, strings.Join(settings, ", "))
+		}
+		return strings.Join(parts, " · ")
 	}
 	// Both hashes below are named for the same reason the revision is on the row above: this block
 	// prints a commit and a content digest, they look alike, and they answer different questions.
@@ -1803,12 +2877,23 @@ func descriptorSourceNote(src skald.DescriptorSource) string {
 	return strings.Join(parts, " · ")
 }
 
+// suppliedBy lists the settings contributed names path for, in order.
+func suppliedBy(path string, contributed map[string][]string) []string {
+	var out []string
+	for setting, files := range contributed {
+		if slices.Contains(files, path) {
+			out = append(out, setting)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // writeDecisions accounts for each acceptance separately, under --evidence.
 //
-// The reason leads, on a line of its own, because it is the only part a reader has to judge. Who
-// signed it, what it covers and when it lapses are facts to check the judgment against, and they
-// were what the row led with while the judgment sat underneath at an indent that made it read as a
-// caption rather than as the thing under review.
+// The reason leads, on a line of its own, because it is the only part a reader has to judge. Where
+// it is written, what it covers and when it lapses are facts to check the judgment against, and the
+// line under them is git's record of who wrote it.
 func writeDecisions(w io.Writer, col tui.Painter, d Data, full bool) {
 	decs := decisions(d)
 	if !full || len(decs) == 0 {
@@ -1821,20 +2906,26 @@ func writeDecisions(w io.Writer, col tui.Painter, d Data, full bool) {
 		}
 		_, _ = fmt.Fprintf(w, "  %s\n", elide(findingSummary(dec.reason), messageWidth))
 
-		who := col.Paint(tui.StyleStrong, dec.by)
-		if dec.by == "unattributed" {
-			// The one an auditor cannot follow up, so it is the only one lit.
-			who = col.Paint(cAccent, dec.by)
+		var parts []string
+		if dec.where != "" {
+			parts = append(parts, col.Paint(tui.StyleStrong, dec.where))
 		}
-		parts := []string{
-			col.Paint(cDim, "accepted by") + " " + who,
-			col.Paint(cDim, "covers") + " " + english.Count(dec.n, "finding"),
-		}
+		parts = append(parts, col.Paint(cDim, "covers")+" "+english.Count(dec.n, "finding"))
 		if said := decisionRules(dec.rules); said != "" {
 			parts = append(parts, said)
 		}
 		parts = append(parts, col.Paint(cDim, lapses(dec.expires)))
 		_, _ = fmt.Fprintf(w, "  %s\n", strings.Join(parts, col.Paint(cDim, " · ")))
+
+		if h := dec.history; h != nil {
+			// Lit where git cannot say who wrote the line, because that is the one an auditor
+			// cannot follow up from the report.
+			style := cDim
+			if h.Commit == "" {
+				style = cAccent
+			}
+			_, _ = fmt.Fprintf(w, "  %s\n", col.Paint(style, h.String()))
+		}
 	}
 	_, _ = fmt.Fprintln(w)
 }
@@ -1881,36 +2972,66 @@ func claimSummary(c vex.Claim) string {
 	return c.Vulnerability + " · " + c.PURL
 }
 
-// uncoveredColumns label the two vocabularies this block puts side by side.
-//
-// A surface is a word the reader wrote in their own descriptor and a control is a word from
-// Draugr's, and for `images`, `hosts` and `repositories` they are spelled the same, which is most
-// of the rows this block exists for. Unlabeled and adjacent they read as one word repeated, and
-// `api images … images` says nothing about which is which.
-//
-// Headed rather than reworded, because the fix first listing above already answers this the same
-// way: columns whose values cannot identify themselves get a row that names them.
-var uncoveredColumns = []string{"Component", "Surface", "Controls off"}
+// checkEnding says what ends an action that asks the reader to check something, when the check
+// finds nothing to change.
+const checkEnding = "A Check row ends in a change, or in config.exclude with a reason."
 
-// writeUncovered names what the descriptor declares and no enabled control looks at.
-//
-// A table rather than a sentence each, because every line answers the same three questions and a
-// reader comparing them should not have to find the answer in a different place on every row.
-func writeUncovered(w io.Writer, col tui.Painter, d Data) {
-	if len(d.Uncovered) == 0 {
-		return
+// isCheck reports whether an action asks the reader to look at something before changing anything,
+// which every instruction opening with "Check" does.
+func (a action) isCheck() bool { return strings.HasPrefix(a.title, "Check ") }
+
+// splitChecks divides actions into the ones that change something and the ones that ask for a check
+// first, each in the order given.
+func splitChecks(as []action) (changes, checks []action) {
+	for _, a := range as {
+		if a.isCheck() {
+			checks = append(checks, a)
+		} else {
+			changes = append(changes, a)
+		}
 	}
-	t := tui.NewTable(col, uncoveredColumns...).Indent("  ")
-	for _, g := range d.Uncovered {
-		t.Row(
-			tui.Styled(tui.StyleStrong, g.Component),
-			tui.Styled(tui.StyleStrong, g.Surface),
-			tui.Styled(cDim, strings.Join(g.Controls, ", ")),
-		)
+	return changes, checks
+}
+
+// countLine is what a list's heading says it holds: the actions that clear findings, and apart from
+// them the checks, whose findings clear only if the check finds something to change.
+func countLine(as []action) string {
+	changes, checks := splitChecks(as)
+	var parts []string
+	if len(changes) > 0 {
+		parts = append(parts, fmt.Sprintf("%s %s %s", listCount(changes), clears(changes),
+			english.Count(cleared(changes), "finding")))
 	}
-	_, _ = fmt.Fprintln(w, heading(col, "Not checked"))
-	t.Render(w)
-	_, _ = fmt.Fprintln(w)
+	if len(checks) > 0 {
+		on := english.Count(cleared(checks), "finding")
+		if len(changes) > 0 {
+			on = fmt.Sprintf("%d more", cleared(checks))
+		}
+		parts = append(parts, english.Count(len(foldLines(checks)), "check")+" on "+on)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// acrossLists is what the heading over the lists counts: the changes and the checks of every list,
+// less a part one list holds whole. That list's heading counts it, and the same count over it is one
+// number said twice. Empty where every part is one list's.
+func acrossLists(as []action, lists map[skald.ActionKind][]action) string {
+	holding := func(check bool) (n int) {
+		for _, l := range lists {
+			if slices.ContainsFunc(l, func(a action) bool { return a.isCheck() == check }) {
+				n++
+			}
+		}
+		return n
+	}
+	changes, checks := splitChecks(as)
+	if holding(false) == 1 {
+		changes = nil
+	}
+	if holding(true) == 1 {
+		checks = nil
+	}
+	return countLine(append(changes, checks...))
 }
 
 // clears reads as a verb agreeing with the count before it.
@@ -1921,13 +3042,13 @@ func clears(actions []action) string {
 	return "clear"
 }
 
-// cleared totals the findings a set of actions resolves.
+// cleared is how many findings a set of actions resolves between them, each counted once.
 func cleared(actions []action) int {
-	n := 0
-	for _, a := range actions {
-		n += a.count()
+	groups := make([][]string, len(actions))
+	for i, a := range actions {
+		groups[i] = fingerprintsOf(a.findings)
 	}
-	return n
+	return distinctFindings(groups)
 }
 
 // externalLine reports what was found on a surface somebody else operates.
@@ -1953,11 +3074,20 @@ func externalLine(external []finding) string {
 
 // renderActions draws the action rows.
 func renderActions(w io.Writer, col tui.Painter, actions []action, compact bool) {
+	renderActionRows(w, col, foldLines(actions), compact, actionsNameComponents(actions), !oneControl(actions))
+}
+
+// renderActionRows is renderActions with whether to name components decided by the caller, which
+// draws several lists of one set of actions and decides it once for all of them.
+func renderActionRows(w io.Writer, col tui.Painter, actions []action, compact, nameComponents, nameControls bool) {
 	const namedLocations = 2
 	// Two named locations is a count, and two long paths are 160 characters. The cap has to be a
 	// width as well: `where` already counts whatever it does not name, so naming one instead of two
 	// costs a reader nothing they cannot get from the link.
-	width := tui.Columns(w)
+	// cols is the terminal's width, or 0 where there is none, which keeps the layout a file or a
+	// pipe has always had.
+	cols := tui.Columns(w)
+	width := cols
 	if width <= 0 {
 		width = messageWidth + 6
 	}
@@ -1975,57 +3105,341 @@ func renderActions(w io.Writer, col tui.Painter, actions []action, compact bool)
 		// The title has the line to itself. It is the sentence saying what to do, it is the longest
 		// thing here, and it was sharing the line with a control and a count that pushed it into an
 		// ellipsis on every action whose instruction ran past half the terminal.
-		_, _ = fmt.Fprintf(w, "  %s  %s\n",
-			col.Paint(priorityColor(a.priority), fmt.Sprintf("%-2s", band)),
-			elide(title, max(width-6, minTitleWidth)))
+		// A step past the component's fixes.upgrade says so beside the instruction it qualifies, and
+		// on a terminal too narrow for both, on the line under it: the qualifier names the setting a
+		// reader changes, so neither it nor the instruction is cut to make room for the other.
+		label := a.step.label()
+		titleRoom := width - 6
+		var under []string
+		if label != "" {
+			if cols > 0 && !compact && utf8.RuneCountInString(title+"  "+label) > titleRoom {
+				under = tui.Wrap(label, titleRoom)
+				label = ""
+			} else {
+				titleRoom -= len(label) + 2
+				label = "  " + col.Paint(cDim, label)
+			}
+		}
+		// On a terminal, an instruction too long for the line wraps between words under itself rather
+		// than losing its end, which is often what to do. A title quoting the scanner's description
+		// of a rule is cut instead, as the scanner's words are everywhere in this listing: the rule it
+		// names stands before the quotation, whole.
+		titles := []string{elideTitle(title, max(titleRoom, minTitleWidth))}
+		if wrapped := tui.Wrap(title, max(titleRoom, minWrapWidth)); cols > 0 && !compact && !strings.HasSuffix(title, "”") && len(wrapped) > 0 {
+			titles = wrapped
+		}
+		_, _ = fmt.Fprintf(w, "  %s  %s%s\n",
+			col.Paint(priorityColor(a.priority), fmt.Sprintf("%-2s", band)), titles[0], label)
+		for _, line := range titles[1:] {
+			_, _ = fmt.Fprintf(w, "      %s\n", line)
+		}
 		if compact {
 			continue
 		}
+		for _, line := range under {
+			_, _ = fmt.Fprintf(w, "      %s\n", col.Paint(cDim, line))
+		}
+		// What the rule found, under a title that only names the rule. Dim, because it is the
+		// scanner's description of the problem and the line above is the instruction.
+		if a.summary != "" {
+			room := max(width-6, minTitleWidth)
+			shown := []string{elide(a.summary, room)}
+			switch {
+			case cols > 0 && strings.HasPrefix(a.summary, alsoPrefix):
+				// What another rule on the line asks for is an instruction too, and wraps like one.
+				shown = tui.Wrap(a.summary, max(width-6, minWrapWidth))
+			case len(a.findings) > 0 && a.findings[0].detail != "":
+				shown = []string{elideOccurrence(a, room)}
+			}
+			for _, line := range shown {
+				_, _ = fmt.Fprintf(w, "      %s\n", col.Paint(cDim, line))
+			}
+		}
+		// Every rule a line of code is flagged by, under a title quoting one of them. Each rule is
+		// one more scanner agreeing the line is wrong, and the reader following a link chooses
+		// which account to read. An instruction for a rule takes this line too: the title no longer
+		// names the rule, and at a narrow width the end of the line below is the first thing cut.
+		if a.atOneLine() || a.titleHidesRule() {
+			if rules := ruleLine(col, a, max(width-6, minTitleWidth)); rules != "" {
+				_, _ = fmt.Fprintf(w, "      %s\n", rules)
+			}
+		}
 
-		// Labeled and lit the way a finding's facts line is, so the two listings read alike. The
-		// count carries the accent: it is what ranks one action above another, and a line of one
-		// flat grey gives a reader nothing to find.
-		meta := []string{
-			col.Paint(cDim, "control") + " " + a.control,
-			col.Paint(tui.StyleFixed, english.Count(a.count(), "finding")),
-		}
-		if a.upstream {
-			meta = append(meta, col.Paint(cDim, "upstream"))
-		}
-		if a.cached {
-			meta = append(meta, col.Paint(cDim, "from cache"))
-		}
+		meta := factParts(col, a, nameComponents, nameControls)
 		// Budgeted against the whole line rather than against the detail alone. The control and the
 		// count sit in front of it now, and measuring only the tail is how a 75-finding action came
 		// to draw 137 columns.
-		room := width - 6 - metaWidth(a, len(meta))
-		named := namedLocations
-		if len(actionDetail(tui.Plain(), a, named)) > room {
-			named = 1
+		room := width - 6 - metaWidth(a, len(meta), nameComponents, nameControls)
+		if cols > 0 {
+			writeFactLines(w, col, a, meta, factParts(tui.Plain(), a, nameComponents, nameControls),
+				room, width-6, namedLocations)
+			continue
 		}
-		if detail := actionDetail(col, a, named); detail != "" {
-			if plain := actionDetail(tui.Plain(), a, named); len(plain) > room {
-				// One location, still too long: the path itself is the width. Cut it rather than
-				// the rule reference after it, which is the way into the findings.
-				detail = col.Paint(cDim, elide(plain, max(room, minTitleWidth)))
-			}
+		if a.lines > 1 {
+			meta = append(meta, col.Paint(cDim, foldedPlaces(a, room)))
+		} else if detail := fitDetail(col, a, room, namedLocations); detail != "" {
 			meta = append(meta, col.Paint(cDim, detail))
 		}
 		_, _ = fmt.Fprintf(w, "      %s\n", strings.Join(meta, col.Paint(cDim, " · ")))
 	}
 }
 
+// factParts are an action's labeled facts, in the order its facts line gives them, before the
+// detail: the component, the control, the lines and the findings, and whether it is upstream or
+// from the cache.
+//
+// Labeled and lit the way a finding's facts line is, so the two listings read alike. The count
+// carries the accent: it is what ranks one action above another, and a line of one flat grey gives
+// a reader nothing to find.
+func factParts(col tui.Painter, a action, nameComponents, nameControls bool) []string {
+	meta := []string{col.Paint(tui.StyleFixed, english.Count(a.count(), "finding"))}
+	if namesLines(a) {
+		meta = append([]string{col.Paint(tui.StyleFixed, english.Count(a.lines, "line"))}, meta...)
+	}
+	if nameControls {
+		meta = append([]string{col.Paint(cDim, "control") + " " + a.control}, meta...)
+	}
+	if nameComponents && a.component != "" {
+		meta = append([]string{col.Paint(cDim, "component") + " " + a.component}, meta...)
+	}
+	if a.upstream {
+		meta = append(meta, col.Paint(cDim, "upstream"))
+	}
+	if a.cached {
+		meta = append(meta, col.Paint(cDim, "from cache"))
+	}
+	return meta
+}
+
+// writeFactLines writes an action's facts line on a terminal, line wide: the facts painted as meta
+// and measured as plain, and the detail beside them where it fits in room whole, and otherwise on
+// lines of its own under them, the way FIX FIRST moves its location. Nothing is cut: a location and
+// a rule id are what a reader copies into config.exclude, which matches them only whole.
+func writeFactLines(w io.Writer, col tui.Painter, a action, meta, plain []string, room, line, named int) {
+	detail, detailPlain, ok := "", "", true
+	if a.lines > 1 {
+		if ok = room >= foldedRoom(a); ok {
+			detailPlain = foldedPlaces(a, room)
+			detail = col.Paint(cDim, detailPlain)
+		}
+	} else if d, p, fits := wholeDetail(col, a, room, named); fits {
+		detail, detailPlain = col.Paint(cDim, d), p
+	} else {
+		ok = false
+	}
+	if ok && detailPlain != "" {
+		meta, plain = append(slices.Clone(meta), detail), append(slices.Clone(plain), detailPlain)
+	}
+	plain, meta = holdQualifiers(col, plain, meta)
+	lines := flowParts(col, plain, meta, line)
+	if !ok {
+		lines = append(lines, detailLines(col, a, line, named)...)
+	}
+	for _, l := range lines {
+		_, _ = fmt.Fprintf(w, "      %s\n", l)
+	}
+}
+
+// holdQualifiers joins each qualifier of an action's count, upstream and from cache, to the fact
+// before it, so a facts line that wraps keeps them on the count's line. On a line of its own, a
+// qualifier reads as the place the action is.
+func holdQualifiers(col tui.Painter, plain, painted []string) (heldPlain, heldPainted []string) {
+	for i, p := range plain {
+		if n := len(heldPlain); n > 0 && (p == "upstream" || p == "from cache") {
+			heldPlain[n-1] += partsSep + p
+			heldPainted[n-1] += col.Paint(cDim, partsSep) + painted[i]
+			continue
+		}
+		heldPlain, heldPainted = append(heldPlain, p), append(heldPainted, painted[i])
+	}
+	return heldPlain, heldPainted
+}
+
+// wholeDetail is an action's detail in room with nothing in it cut, painted and plain: with named
+// locations, then with one and the rule. ok is false where neither fits, and the detail then goes
+// on lines of its own. Unlike fitDetail it never gives way by dropping the rule ids: the count
+// beside the first one says how many more the action clears, which the title alone does not.
+func wholeDetail(col tui.Painter, a action, room, named int) (painted, plain string, ok bool) {
+	width := utf8.RuneCountInString
+	if p := actionDetail(tui.Plain(), a, named); width(p) <= room {
+		return actionDetail(col, a, named), p, true
+	}
+	if p := actionDetail(tui.Plain(), a, 1); width(p) <= room {
+		return actionDetail(col, a, 1), p, true
+	}
+	return "", "", false
+}
+
+// foldedRoom is the least room in which foldedPlaces names a folded row's first line whole, with
+// the count of the rest beside it.
+func foldedRoom(a action) int {
+	// With no room at all, foldedPlaces gives the first line alone and uncut.
+	n := utf8.RuneCountInString(foldedPlaces(a, 0))
+	seen := map[string]bool{}
+	for _, f := range a.findings {
+		seen[f.location] = true
+	}
+	if len(seen) > 1 {
+		n += utf8.RuneCountInString(fmt.Sprintf(" · and %d more", len(seen)-1))
+	}
+	return n
+}
+
+// detailLines are an action's detail on lines of its own, under its facts, within room: on one line
+// where it fits with named locations, and otherwise the first location, the count of the rest and
+// the rule id, as many to a line as fit. Nothing is cut, so a part wider than room has a line to
+// itself and runs past it.
+func detailLines(col tui.Painter, a action, room, named int) []string {
+	if a.lines > 1 {
+		return []string{col.Paint(cDim, foldedPlaces(a, max(room, foldedRoom(a))))}
+	}
+	if utf8.RuneCountInString(actionDetail(tui.Plain(), a, named)) <= room {
+		return []string{col.Paint(cDim, actionDetail(col, a, named))}
+	}
+	var plain, painted []string
+	if !a.upstream {
+		for _, p := range a.where(1) {
+			plain, painted = append(plain, p), append(painted, col.Paint(cDim, p))
+		}
+	}
+	if ref := actionRef(tui.Plain(), a); ref != "" {
+		plain, painted = append(plain, ref), append(painted, col.Paint(cDim, actionRef(col, a)))
+	}
+	return flowParts(col, plain, painted, room)
+}
+
+// flowParts joins parts with " · ", as many to a line as fit in room, and breaks only between them.
+// plain is each part as it is measured and painted as it is printed. A part wider than room has a
+// line to itself, whole.
+func flowParts(col tui.Painter, plain, painted []string, room int) []string {
+	var lines []string
+	var line, measured string
+	for i, p := range plain {
+		if measured != "" && utf8.RuneCountInString(measured+" · "+p) > room {
+			lines = append(lines, line)
+			line, measured = "", ""
+		}
+		if measured != "" {
+			line += col.Paint(cDim, " · ")
+			measured += " · "
+		}
+		line += painted[i]
+		measured += p
+	}
+	if measured != "" {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// writeWrapped writes text at indent in style, and on a terminal, wrapped between words to its
+// width, each line under the first. A file or a pipe gets it on one line, as it always has.
+func writeWrapped(w io.Writer, col tui.Painter, style tui.Style, indent, text string) {
+	lines := []string{text}
+	if cols := tui.Columns(w); cols > 0 && text != "" {
+		lines = tui.Wrap(text, max(cols-utf8.RuneCountInString(indent), minWrapWidth))
+	}
+	for _, line := range lines {
+		_, _ = fmt.Fprintf(w, "%s%s\n", indent, col.Paint(style, line))
+	}
+}
+
+// partsSep is what a line of facts puts between them.
+const partsSep = " · "
+
+// flowText folds text whose facts are separated by " · " onto lines of at most width: as many facts
+// to a line as fit, breaking between them, where a reader expects a break, and dropping the
+// separator there. A fact wider than the line wraps between its words, never parting a key from
+// its value or a count from its noun, and the fact after it may finish its last line.
+func flowText(text string, width int) []string {
+	var lines []string
+	line := ""
+	for _, part := range strings.Split(text, partsSep) {
+		switch {
+		case line == "":
+		case utf8.RuneCountInString(line+partsSep+part) <= width:
+			line += partsSep + part
+			continue
+		default:
+			lines, line = append(lines, line), ""
+		}
+		if wrapped := tui.Wrap(part, width); len(wrapped) > 0 {
+			lines = append(lines, wrapped[:len(wrapped)-1]...)
+			line = wrapped[len(wrapped)-1]
+		}
+	}
+	if line != "" {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// writeHeadline writes a heading and the text beside it, text in style after two spaces. On a
+// terminal too narrow for both, the text's facts flow onto lines starting under the first of them,
+// or at hang where not even the first fits beside the heading; a file or a pipe gets one line.
+func writeHeadline(w io.Writer, col tui.Painter, head string, style tui.Style, text string, hang int) {
+	cols := tui.Columns(w)
+	lead := tui.Width(head) + 2
+	if cols <= 0 || lead+utf8.RuneCountInString(text) <= cols {
+		_, _ = fmt.Fprintf(w, "%s  %s\n", head, col.Paint(style, text))
+		return
+	}
+	first := strings.Split(text, partsSep)[0]
+	if lead+utf8.RuneCountInString(first) > cols {
+		_, _ = fmt.Fprintln(w, head)
+		for _, line := range flowText(text, max(cols-hang, minWrapWidth)) {
+			_, _ = fmt.Fprintf(w, "%s%s\n", strings.Repeat(" ", hang), col.Paint(style, line))
+		}
+		return
+	}
+	for i, line := range flowText(text, cols-lead) {
+		prefix := head + "  "
+		if i > 0 {
+			prefix = strings.Repeat(" ", lead)
+		}
+		_, _ = fmt.Fprintf(w, "%s%s\n", prefix, col.Paint(style, line))
+	}
+}
+
+// elideTitle fits an action's title into width. A title closing on a quotation keeps its closing
+// mark, and the quoted words give way instead, as they do when the title is first written.
+func elideTitle(title string, width int) string {
+	if utf8.RuneCountInString(title) <= width {
+		return title
+	}
+	open := strings.Index(title, "“")
+	if open < 0 || !strings.HasSuffix(title, "”") {
+		return elide(title, width)
+	}
+	inner := strings.TrimSuffix(title[open+len("“"):], "”")
+	return quoted(title[:open], inner, width)
+}
+
+// namesLines reports whether a row folded from several lines counts them beside its findings. A
+// line count equal to the finding count is the same number said twice, and the places after it
+// name the lines either way.
+func namesLines(a action) bool { return a.lines > 1 && a.lines != a.count() }
+
 // metaWidth is what an action's labeled facts occupy before the detail is added, so the detail
 // can be budgeted against what is left rather than against the whole line.
-func metaWidth(a action, parts int) int {
-	n := len("control ") + len(a.control) + len(english.Count(a.count(), "finding"))
+func metaWidth(a action, parts int, named, controls bool) int {
+	n := len(english.Count(a.count(), "finding"))
+	if controls {
+		n += len("control ") + len(a.control)
+	}
+	if namesLines(a) {
+		n += len(english.Count(a.lines, "line"))
+	}
+	if named && a.component != "" {
+		n += len("component ") + len(a.component)
+	}
 	if a.upstream {
 		n += len("upstream")
 	}
 	if a.cached {
 		n += len("from cache")
 	}
-	return n + parts*len(" · ")
+	return n + parts*utf8.RuneCountInString(" · ")
 }
 
 // actionDetail is the line under an action: where it applies, and a way into the findings.
@@ -2040,21 +3454,202 @@ func actionDetail(col tui.Painter, a action, locations int) string {
 	if !a.upstream {
 		parts = a.where(locations)
 	}
-	if f, ok := a.exemplar(); ok && f.ruleID != "" {
-		ref := col.Link(f.helpURI, shortRuleID(f.ruleID))
-		if more := a.count() - 1; more > 0 {
-			ref += fmt.Sprintf(" +%d", more)
-		}
+	if ref := actionRef(col, a); ref != "" {
 		parts = append(parts, ref)
 	}
 	return strings.Join(parts, " · ")
 }
 
+// actionRef is the rule an action names, linked, and how many more findings it clears. None for an
+// action on one line of code, whose rules have a line of their own.
+func actionRef(col tui.Painter, a action) string {
+	f, ok := a.exemplar()
+	if !ok || f.ruleID == "" || a.atOneLine() || a.titleHidesRule() {
+		return ""
+	}
+	ref := col.Link(f.helpURI, f.ruleID)
+	if more := a.count() - 1; more > 0 {
+		ref += fmt.Sprintf(" +%d", more)
+	}
+	return ref
+}
+
+// ruleLine is the line under the title of an action for one line of code: each scanner, then the
+// rules of its that flag the line, each linked to what the scanner published about it. Fitted into
+// room by naming fewer rules and counting the rest, the way a row counts the locations it does not
+// name. Each id is whole, because config.exclude matches an id exactly and a reader copies it from
+// here. So the line names every rule that still fits, a short id after a long one that did not,
+// and narrower than the first rule and the count, it runs past room rather than cut the id.
+func ruleLine(col tui.Painter, a action, room int) string {
+	groups := a.rulesByTool()
+	total := 0
+	for _, g := range groups {
+		total += len(g.rules)
+	}
+	if total == 0 {
+		return ""
+	}
+	named := make([]bool, total)
+	for i := range named {
+		named[i] = true
+		if utf8.RuneCountInString(namedRules(tui.Plain(), groups, named)) > room {
+			named[i] = false
+		}
+	}
+	if !slices.Contains(named, true) {
+		named[0] = true
+	}
+	return namedRules(col, groups, named)
+}
+
+// namedRules writes the rules named marks, by scanner, in the order rulesByTool gives them, and
+// counts the rest.
+func namedRules(col tui.Painter, groups []toolRules, named []bool) string {
+	parts := make([]string, 0, len(groups)+1)
+	i, rest := 0, 0
+	for _, g := range groups {
+		names := make([]string, 0, len(g.rules))
+		for _, f := range g.rules {
+			if named[i] {
+				names = append(names, col.Link(f.helpURI, f.ruleID))
+			} else {
+				rest++
+			}
+			i++
+		}
+		if len(names) == 0 {
+			continue
+		}
+		part := strings.Join(names, ", ")
+		if g.tool != "" {
+			part = col.Paint(cDim, g.tool+":") + " " + part
+		}
+		parts = append(parts, part)
+	}
+	if rest > 0 {
+		parts = append(parts, col.Paint(cDim, fmt.Sprintf("and %d more", rest)))
+	}
+	return strings.Join(parts, col.Paint(cDim, " · "))
+}
+
+// fitDetail is an action's detail fitted into room, naming up to named locations.
+//
+// What gives way, in order: the locations past the first, which `where` then counts; the
+// directories in front of the first; and the rule reference. The file name and the count of what
+// is not named survive longest, because they say what to edit and that there is more than one place
+// to edit it.
+func fitDetail(col tui.Painter, a action, room, named int) string {
+	width := utf8.RuneCountInString
+	if width(actionDetail(tui.Plain(), a, named)) <= room {
+		return actionDetail(col, a, named)
+	}
+	var places []string
+	if !a.upstream {
+		places = a.where(1)
+	}
+	join := func(ps []string, ref string) string {
+		if ref != "" {
+			ps = append(append([]string{}, ps...), ref)
+		}
+		return strings.Join(ps, " · ")
+	}
+	for _, ref := range []struct{ plain, painted string }{
+		{actionRef(tui.Plain(), a), actionRef(col, a)},
+		{},
+	} {
+		plain := join(places, ref.plain)
+		if width(plain) <= room {
+			return join(places, ref.painted)
+		}
+		if len(places) == 0 {
+			continue
+		}
+		if first, ok := clipDirs(places[0], room-(width(plain)-width(places[0]))); ok {
+			return join(append([]string{first}, places[1:]...), ref.painted)
+		}
+	}
+	// Narrower than a file name: whole parts while they fit, and the first cut where none does.
+	parts := append(append([]string{}, places...), actionRef(tui.Plain(), a))
+	var kept []string
+	for _, p := range parts {
+		if p == "" || width(join(append(kept, p), "")) > room {
+			break
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) == 0 {
+		if len(places) == 0 {
+			// Only the rule id, and no room for it. Cut, it would name a rule config.exclude does
+			// not match, so the row goes without it.
+			return ""
+		}
+		return elide(parts[0], max(room, minTitleWidth))
+	}
+	return join(kept, "")
+}
+
+// clipDirs shortens a location to width by dropping its leading directories, whole, and keeps the
+// file name. It reports false where even "…/" and the file name do not fit, or there is no
+// directory to drop.
+func clipDirs(place string, width int) (string, bool) {
+	segs := strings.Split(place, "/")
+	for i := 1; i < len(segs); i++ {
+		if out := "…/" + strings.Join(segs[i:], "/"); utf8.RuneCountInString(out) <= width {
+			return out, true
+		}
+	}
+	return "", false
+}
+
+// actionsNameComponents reports whether the list spans more than one component, which is when an
+// action has to say whose it is. With one component every row would say the same name.
+func actionsNameComponents(actions []action) bool {
+	first := ""
+	for _, a := range actions {
+		if a.component == "" {
+			continue
+		}
+		if first == "" {
+			first = a.component
+		} else if a.component != first {
+			return true
+		}
+	}
+	return false
+}
+
+// elideFront keeps the end of a sentence that does not fit, cut at a word.
+//
+// For a sentence whose useful part is its last: a misconfiguration names the object first, which the
+// row's location already gives, and the setting to change last. Cutting the tail would leave "Container
+// 'api' of Pod 'demo-api' should set…", which says everything except the answer.
+func elideFront(msg string, width int) string {
+	r := []rune(msg)
+	if len(r) <= width || width < 2 {
+		return msg
+	}
+	tail := string(r[len(r)-width+1:])
+	if i := strings.IndexByte(tail, ' '); i >= 0 && i < len(tail)-1 {
+		tail = tail[i+1:]
+	}
+	return "…" + tail
+}
+
+// The caveat on every band of a run where no component declares exposure or criticality, in the words
+// each report prints it.
+const (
+	unclassifiedRead     = "No component declares exposure or criticality, so every one is read as public and critical."
+	unclassifiedClassify = "`draugr classify` asks how exposed and critical each one is."
+)
+
 // elide shortens the last line of a wrapped message, at a word boundary where there is one.
 //
 // Cutting mid-word leaves a fragment that reads as a different word, a truncated identifier or
 // version looks like a real one, and a reader cannot tell which they are looking at. Where the line
-// is a single long token there is no boundary to find, and cutting it is the only option.
+// is a single long token there is no boundary to find, and cutting it is the only option. The same
+// holds where the last boundary falls in the first half of the line: "Signed by a/b/c.yml@refs/heads/main"
+// would keep "Signed by" and lose the thing it says, which is worse than a cut identifier ending in a
+// mark that says it was cut.
 func elide(msg string, width int) string {
 	if width <= 1 {
 		return "…"
@@ -2065,8 +3660,11 @@ func elide(msg string, width int) string {
 		return msg
 	}
 	cut := strings.LastIndex(msg[:width-1], " ")
-	if cut <= 0 {
+	if cut < (width-1)/2 {
 		cut = width - 1
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
 	}
 	return strings.TrimSpace(msg[:cut]) + "…"
 }
@@ -2086,11 +3684,16 @@ func writeEvidence(w io.Writer, col tui.Painter, d Data, indent string) {
 	if width <= 0 {
 		width = messageWidth
 	}
-	type row struct{ label, value string }
+	// cut is a row cut to the width rather than wrapped: a list of checks reads down its id column,
+	// and a wrapped title would sit under it.
+	type row struct {
+		label, value string
+		cut          bool
+	}
 	var rows []row
 	add := func(label, value string) {
 		if value != "" {
-			rows = append(rows, row{label, value})
+			rows = append(rows, row{label: label, value: value})
 		}
 	}
 
@@ -2102,6 +3705,7 @@ func writeEvidence(w io.Writer, col tui.Painter, d Data, indent string) {
 		add(label, l)
 	}
 	add("run", runLine(d.Run.Stats))
+	add("memory", memoryEvidence(d.Run.Stats))
 	for i, r := range repositoryRows(d.Repositories) {
 		label := "scanned"
 		// One label for the set. A component may hold several repositories, and repeating the word
@@ -2111,11 +3715,47 @@ func writeEvidence(w io.Writer, col tui.Painter, d Data, indent string) {
 		}
 		add(label, strings.TrimSpace(r[0]+"  "+r[1]))
 	}
+	for i, r := range ownOutputRows(d.Run.Inputs, d.Run.Targets) {
+		label := "own report"
+		if i > 0 {
+			label = ""
+		}
+		add(label, strings.Join([]string{r.Control, r.Component, r.File, r.Reason}, " · "))
+	}
+	for i, l := range missedLines(d.Run.Inputs, d.Run.Targets) {
+		label := "missed"
+		if i > 0 {
+			label = ""
+		}
+		add(label, l)
+	}
+	// The files a caveat row folded together, each by its path, which the row does not name.
+	for i, l := range foldedLines(unreadByComponent(d.Run.Inputs, d.Run.Targets)) {
+		label := "unread"
+		if i > 0 {
+			label = ""
+		}
+		add(label, l)
+	}
+	// The checks the run left for a person, which are not findings and are listed nowhere else on the
+	// screen: the coverage line counts them and says they are here.
+	heads, checks := unsettledRows(d)
+	for i, head := range heads {
+		label := "unsettled"
+		if i > 0 {
+			label = ""
+		}
+		add(label, head)
+		for _, c := range checks[i] {
+			rows = append(rows, row{value: c, cut: true})
+		}
+	}
 	// What the run wrote, where the rest of what it did is. Not beside the findings: Draugr writes
 	// a report, a SARIF file and whatever else the descriptor asked for without announcing any of
 	// them, and one artifact naming itself there reads as the important one.
 	add("sbom", sbomLine(d.Run.SBOMs))
 	add("feeds", exploitabilityLine(d.Exploitability))
+	add("data", scannerDataLine(d.Run.Stats.Data))
 	add("descriptor", descriptorLine(d.Descriptor))
 	add("ci", ciLine(d.CI))
 	// Last, because a verdict is the thing everything above stands behind, and the gate is what
@@ -2123,6 +3763,12 @@ func writeEvidence(w io.Writer, col tui.Painter, d Data, indent string) {
 	add("gate", gateLine(d))
 
 	for _, r := range rows {
+		if r.cut {
+			// Indented under the row that counts them, outside the cut, which trims what it shortens.
+			_, _ = fmt.Fprintf(w, "%s%s  %s\n", indent,
+				col.Paint(cDim, tui.Pad("", evidenceLabel)), col.Paint(cDim, truncate(r.value, width-2)))
+			continue
+		}
 		for i, part := range wrapMessage(r.value, width) {
 			label := r.label
 			if i > 0 {
@@ -2149,11 +3795,7 @@ const evidenceLabel = 12
 func unscannedDetail(us []engine.Unscanned, declared map[string]int) string {
 	byKind := map[string]int{}
 	for _, u := range us {
-		kind := u.Kind
-		if kind == "" {
-			kind = "target"
-		}
-		byKind[kind]++
+		byKind[kindNoun(u.Kind)]++
 	}
 	kinds := make([]string, 0, len(byKind))
 	for kind := range byKind {
@@ -2164,7 +3806,11 @@ func unscannedDetail(us []engine.Unscanned, declared map[string]int) string {
 	for _, kind := range kinds {
 		// "3 of 3" and "3 of 30" are different situations. One is a component nothing looked at, the
 		// other a gap in one that was mostly covered. And the bare count reads as the first either way.
-		if total := declared[kind]; total > 0 {
+		total := declared[kind]
+		if kind == "cluster" {
+			total += declared["kubernetes"]
+		}
+		if total > 0 {
 			parts = append(parts, fmt.Sprintf("%d/%d %s", byKind[kind], total, english.Noun(total, kind)))
 			continue
 		}
@@ -2232,6 +3878,15 @@ func gateSentence(d Data) string {
 	if g.Disabled {
 		return "off (--no-gate) · this verdict does not decide the exit code"
 	}
+	// The gate that decided the verdict, which on a run given a --base and a gate on new findings is
+	// that gate. Stating the whole run's gate there would name a rule that decided nothing.
+	if g.judgesChange() {
+		line := "Gate: fails on " + ThresholdWords(g.FailOnNew) + " among findings new since " + g.baseName()
+		if g.FailOnNewFrom != "" {
+			line += " · " + g.FailOnNewFrom
+		}
+		return line
+	}
 	if g.Threshold == "" && len(g.PerControl) == 0 {
 		band := g.FailOnPriority
 		if band == "" {
@@ -2289,6 +3944,11 @@ func renderOverrides(overrides map[string]string, unit string) string {
 // The digest first, because it is the part that answers a question: two runs carrying the same one
 // were asked the same thing. Fragments are counted rather than listed. The full list is in
 // report.json, and an auditor comparing files is reading that, not a terminal.
+//
+// A configuration file is not a fragment and is not counted as one. Its control defaults are in the
+// merged digest all the same, so the row says the digest includes them. Two runs of one descriptor
+// under different configuration files carry different digests, and this row is where a reader
+// learns why.
 func descriptorLine(d *skald.DescriptorRef) string {
 	if d == nil || len(d.Sources) == 0 {
 		return ""
@@ -2300,15 +3960,26 @@ func descriptorLine(d *skald.DescriptorRef) string {
 			break
 		}
 	}
+	fragments, configured := -1, false // -1 for the root
+	for _, s := range d.Sources {
+		if s.Config != "" {
+			configured = true
+			continue
+		}
+		fragments++
+	}
 	line := root
-	if n := len(d.Sources) - 1; n > 0 {
-		line += fmt.Sprintf(" + %s", english.Count(n, "fragment"))
+	if fragments > 0 {
+		line += fmt.Sprintf(" + %s", english.Count(fragments, "fragment"))
 	}
 	if d.Digest != "" {
 		// Named, because eight characters of hex is not self-evidently anything. It is the digest
 		// of the merged document, fragments folded in, which is what makes two runs comparable when
 		// the descriptor is assembled from several files.
 		line += " · merged digest " + shortDigest(d.Digest)
+	}
+	if configured {
+		line += " · includes config defaults"
 	}
 	return line
 }
@@ -2352,27 +4023,110 @@ func jobPath(c *ci.Context) string {
 	}
 }
 
-// signalLabel is what a mark says on one line of a report.
-//
-// Short, because it sits between a finding's title and the things a reader acts on: the component,
-// the scanner and the fix. EPSS is the exception that earns its value, because the number is the
-// whole signal and "EPSS" alone says only that a prediction exists.
-//
-// A publisher's deprecation notice can run to a paragraph and is not this. It travels in full in
-// the SARIF and the JSON, and the rendered report has the width to show it; a terminal does not,
-// and a sentence here pushes the fix off the screen to repeat a word already in the label.
-func signalLabel(e *sarif.Escalation) string {
-	switch e.Signal {
-	case exploit.SignalKEV:
-		return "KEV"
-	case dephealth.SignalMalicious:
-		return "malicious"
-	case dephealth.SignalDeprecated:
-		return "deprecated"
-	default: // EPSS, whose detail carries the score
-		if e.Detail != "" {
-			return e.Detail
-		}
-		return "EPSS"
+// kindNoun is the word a reader uses for a target kind: a Kubernetes target is a cluster.
+func kindNoun(kind string) string {
+	switch kind {
+	case "":
+		return "target"
+	case "kubernetes":
+		return "cluster"
 	}
+	return kind
+}
+
+// missingSet is the scan errors a run reported as tools `draugr tools install` fetches.
+type missingSet []engine.MissingTool
+
+// installableMissing keeps the missing tools Draugr can install. A tool it cannot is left to its
+// own message, which says where to get it.
+func installableMissing(all []engine.MissingTool) missingSet {
+	var out missingSet
+	for _, m := range all {
+		if m.Provisionable {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// tool reports which missing tool a control's error message is about.
+func (s missingSet) tool(control, msg string) (string, bool) {
+	for _, m := range s {
+		if m.Control == control && m.Message == msg {
+			return m.Tool, true
+		}
+	}
+	return "", false
+}
+
+// only is the tools a control was missing when that accounts for every error it reported, sorted,
+// and nil otherwise.
+func (s missingSet) only(control string, msgs []string) []string {
+	var tools []string
+	for _, msg := range msgs {
+		tool, ok := s.tool(control, msg)
+		if !ok {
+			return nil
+		}
+		tools = appendOnce(tools, tool)
+	}
+	sort.Strings(tools)
+	return tools
+}
+
+// install is the one command that installs every missing tool, and the controls it unblocks.
+func (s missingSet) install() (string, []string) {
+	var tools, controls []string
+	for _, m := range s {
+		tools = appendOnce(tools, m.Tool)
+		controls = appendOnce(controls, m.Control)
+	}
+	if len(tools) == 0 {
+		return "", nil
+	}
+	sort.Strings(tools)
+	sort.Strings(controls)
+	return "draugr tools install " + strings.Join(tools, " "), controls
+}
+
+func appendOnce(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+// listKinds is the kinds of work the actions hold, in WorkOrder, then any kind WorkOrder does not
+// name in the order its first action appears. Never dropped: an action with a kind no list names
+// is still work, and leaving it out would make the list say there is less to do than there is.
+func listKinds[T any](byKind map[skald.ActionKind][]T) []skald.ActionKind {
+	var out []skald.ActionKind
+	named := map[skald.ActionKind]bool{}
+	for _, k := range skald.WorkOrder {
+		named[k] = true
+		if len(byKind[k]) > 0 {
+			out = append(out, k)
+		}
+	}
+	var rest []skald.ActionKind
+	for k := range byKind {
+		if !named[k] {
+			rest = append(rest, k)
+		}
+	}
+	slices.Sort(rest)
+	return append(out, rest...)
+}
+
+// listName is what a list is called: its kind's name, or for a kind without one, the kind itself.
+func listName(k skald.ActionKind) string {
+	if n := k.ListName(); n != "" {
+		return n
+	}
+	if k == "" {
+		return "Other"
+	}
+	return string(k)
 }

@@ -81,7 +81,11 @@ func (p ProvenanceSigners) Survey(ctx context.Context, scope plugin.SurveyScope)
 		// An unsigned image is not an error and produces no signer. Most of what a project runs
 		// is published by somebody else, and a signer proposed for an image nobody signed is a
 		// policy that can only fail.
-		if !sig.Signed || sig.Identity == "" {
+		//
+		// Nor does an identity whose issuer could not be read. The same identity from another
+		// issuer is another signer, so a signer written with a guessed issuer fails the image it
+		// was read from, and one written with none is refused by the schema.
+		if !sig.Signed || sig.Identity == "" || sig.Issuer == "" {
 			continue
 		}
 		key := identity{Identity: sig.Identity, Issuer: sig.Issuer}
@@ -167,10 +171,13 @@ func signerName(id, ref string) string {
 			}
 		}
 	}
-	name, _, _ := strings.Cut(ref, ":")
+	// The last path segment, less a digest and a tag. Cutting at the first colon instead would
+	// keep `@sha256` on a reference pinned by digest and name a registry carrying a port.
+	name, _, _ := strings.Cut(ref, "@")
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
+	name, _, _ = strings.Cut(name, ":")
 	if name == "" {
 		return "observed"
 	}

@@ -15,6 +15,46 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "npm",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-js-workspaces\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-js-workspaces\",\"paths\":[\"npm\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "pnpm",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-js-workspaces\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-js-workspaces\",\"paths\":[\"pnpm\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "yarn",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-js-workspaces\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-js-workspaces\",\"paths\":[\"yarn\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./monorepo-js-workspaces",
               "revision": "<cleared>"
@@ -49,8 +89,10 @@
           "properties": {
             "component": "npm",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -58,6 +100,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-js-workspaces",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -86,8 +129,10 @@
           "properties": {
             "component": "pnpm",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pnpm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -95,6 +140,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-js-workspaces",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -123,8 +169,10 @@
           "properties": {
             "component": "yarn",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "yarn",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -132,6 +180,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-js-workspaces",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"

@@ -95,6 +95,29 @@ func TestSurfaceNoteSaysNothingWhenCovered(t *testing.T) {
 	}
 }
 
+func TestUntrackedNoteNamesWhatNoIssuePublisherSelects(t *testing.T) {
+	model := &saga.Model{
+		Config: saga.Config{Publishers: []saga.PublisherConfig{
+			{Kind: "github-issue", Select: &saga.PublisherSelect{Components: []string{"api"}}},
+		}},
+		Components: []saga.Component{{Name: "api"}, {Name: "web"}, {Name: "batch"}},
+	}
+	var out bytes.Buffer
+	printUntrackedNote(&out, model)
+	for _, want := range []string{"UNTRACKED", "  web\n", "  batch\n", "No issue publisher selects these components."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the note never said %q:\n%s", want, out.String())
+		}
+	}
+
+	model.Config.Publishers = append(model.Config.Publishers, saga.PublisherConfig{Kind: "github-issue"})
+	out.Reset()
+	printUntrackedNote(&out, model)
+	if out.Len() != 0 {
+		t.Errorf("an entry with no select covers every component:\n%s", out.String())
+	}
+}
+
 // priorityRun returns a run holding one finding at the given priority.
 func priorityRun(priority string) engine.Result {
 	return engine.Result{Controls: map[string]plugin.ControlResult{
@@ -330,7 +353,7 @@ func TestTheUnverifiedToolTipNamesWhatToInstall(t *testing.T) {
 	c.tools = []report.ToolBuild{{Name: "mend", Level: string(tools.LevelExternal)}}
 	for _, s := range scanSuggestions(c) {
 		if strings.HasPrefix(s.What, "draugr tools install") {
-			t.Errorf("offered %q for a tool Draugr does not distribute", s.What)
+			t.Errorf("offered %q for a tool `draugr tools install` does not fetch", s.What)
 		}
 	}
 
@@ -339,6 +362,74 @@ func TestTheUnverifiedToolTipNamesWhatToInstall(t *testing.T) {
 	for _, s := range scanSuggestions(c) {
 		if strings.HasPrefix(s.What, "draugr tools install") {
 			t.Errorf("offered %q with nothing unverified", s.What)
+		}
+	}
+}
+
+// While a tool Draugr installs is missing, the controls block already ends in the command that
+// installs it, so the tip offering a second install command stays quiet. A tool Draugr cannot
+// install gets no install line, and the tip is still offered.
+func TestTheUnverifiedToolTipWaitsForMissingToolsToBeInstalled(t *testing.T) {
+	tip := tipByName(t, "unverified-tool")
+	external := []report.ToolBuild{{Name: "gitleaks", Version: "8.30.1", Level: string(tools.LevelExternal)}}
+	for name, tc := range map[string]struct {
+		missing []engine.MissingTool
+		want    bool
+	}{
+		"nothing missing":         {nil, true},
+		"an installable tool":     {[]engine.MissingTool{{Control: "sca", Tool: "trivy", Provisionable: true}}, false},
+		"a tool Draugr can't get": {[]engine.MissingTool{{Control: "cloud", Tool: "prowler"}}, true},
+	} {
+		c := tipContext{run: engine.Result{MissingTools: tc.missing}, tools: external}
+		if got := tip.when(c); got != tc.want {
+			t.Errorf("%s: offered = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// Each control off beside another that examines the surface is a row with the key that turns it
+// on and what the control finds, after the capped tips and outside their count. --no-tips takes
+// these off with the rest.
+func TestEveryControlOffIsSuggested(t *testing.T) {
+	model := &saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{
+			"headers": {"enabled": true}, "sca": {"enabled": true}, "secrets": {"enabled": true},
+			"sast": {"enabled": true}, "iac": {"enabled": true},
+		}},
+		Components: []saga.Component{
+			{Name: "api", Hosts: []saga.Host{{URL: "a"}}, Repositories: []saga.Repository{{URL: "r"}}},
+			{Name: "web", Hosts: []saga.Host{{URL: "w"}}},
+		},
+	}
+	got := map[string]string{}
+	for _, s := range scanSuggestions(tips(model, engine.Result{}, nil)) {
+		got[s.What] = s.Why
+	}
+	// Every component declaring hosts has dast and tls off, so neither row names one.
+	for what, why := range map[string]string{
+		"config.controls.dast.enabled: true": "find problems only visible from outside a running app (dynamic testing)",
+		"config.controls.tls.enabled: true":  "check the certificates and encryption a component's running endpoints offer visitors",
+	} {
+		if got[what] != why {
+			t.Errorf("%s: why %q, want the control's summary alone (all: %v)", what, got[what], got)
+		}
+	}
+	// With tls on for web, its row names the component that still has it off.
+	model.Components[1].Controls = map[string]saga.ControllerSettings{"tls": {"enabled": true}}
+	for _, s := range scanSuggestions(tips(model, engine.Result{}, nil)) {
+		if s.What == "config.controls.tls.enabled: true" && !strings.HasSuffix(s.Why, ", for api") {
+			t.Errorf("tls on for web: %q, want it to name api", s.Why)
+		}
+	}
+	if got := scanSuggestions(tips(model, engine.Result{}, &scanOptions{noTips: true})); got != nil {
+		t.Errorf("--no-tips left %v", got)
+	}
+	// A run with no descriptor turned on what its tree called for, and has no file to set a key in.
+	first := tips(model, engine.Result{}, nil)
+	first.noDescriptor = true
+	for _, s := range scanSuggestions(first) {
+		if strings.HasPrefix(s.What, "config.controls.") {
+			t.Errorf("a run with no descriptor is offered %q", s.What)
 		}
 	}
 }

@@ -2,9 +2,12 @@ package saga
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -26,14 +29,11 @@ func loadModel(data []byte, validate bool) (*Model, error) {
 		return nil, fmt.Errorf("parse saga: %w", err)
 	}
 
-	if missing := substituteEnv(&root); len(missing) > 0 {
-		return nil, fmt.Errorf("undefined environment variable(s) referenced in saga: %s",
-			strings.Join(missing, ", "))
-	}
-
-	if err := labelsAreStrings(&root); err != nil {
+	substituted, err := substitute(&root, "saga")
+	if err != nil {
 		return nil, err
 	}
+
 	if err := noEmptyValues(&root); err != nil {
 		return nil, err
 	}
@@ -43,15 +43,19 @@ func loadModel(data []byte, validate bool) (*Model, error) {
 		if err := decodeStrict(&root, &m); err != nil {
 			return nil, err
 		}
+		stampExcludeLines(&root, m.Config.Exclude)
+		stampImageLines(&root, m.Components)
+		m.textWarnings = textWarnings(&root, reflect.TypeOf(Model{}), "")
 	}
 	foldOlderSpellings(&m)
+	m.substituted = substituted
 	if validate {
 		// Load has no directory to resolve a relative path against, so a descriptor that needs
 		// fragments cannot be honored from bytes alone. Saying so beats returning a model that
 		// silently describes less than the file does.
 		if len(m.Fragments) > 0 {
-			return nil, fmt.Errorf("this descriptor names %d fragment(s), which are resolved "+
-				"relative to the file. Load it from a path rather than from bytes", len(m.Fragments))
+			return nil, errors.New("this descriptor's `fragments:` resolve relative to its file, " +
+				"and bytes have no file. Load it from a path rather than from bytes")
 		}
 		if err := m.Validate(); err != nil {
 			return nil, err
@@ -124,25 +128,34 @@ var sections = map[string]string{
 	"reachabilityconfig":     "config.reachability",
 	"dependencyhealthconfig": "config.dependencyHealth",
 	"ciconfig":               "config.ci",
+	"fixesconfig":            "config.fixes or components[].fixes",
 	"sbomconfig":             "config.sbom",
 	"reportconfig":           "config.reports",
 	"publisherconfig":        "config.publishers",
+	"publisherselect":        "config.publishers[].select",
+	"issueitem":              "config.publishers[].item",
 	"vexconfig":              "config.vex",
 	// One type with two homes, and naming either one alone would be a half-answer to somebody
 	// looking at the other.
-	"vexsource":      "config.vexSources or components[].vex",
-	"vexrepository":  "config.vexSources[].repository",
-	"component":      "components",
-	"repository":     "components[].repositories",
-	"image":          "components[].images",
-	"host":           "components[].hosts",
-	"hostauth":       "components[].hosts[].auth",
-	"hostspec":       "components[].hosts[].spec",
-	"infrastructure": "components[].infrastructure",
-	"fragmentref":    "fragments",
-	"reference":      "references",
-	"fragment":       "the top level of a fragment",
-	"fragmentconfig": "config, in a fragment",
+	"vexsource":       "config.vexSources or components[].vex",
+	"vexrepository":   "config.vexSources[].repository",
+	"component":       "components",
+	"import":          "components[].imports",
+	"importseverity":  "components[].imports[].severity",
+	"importconverter": "components[].imports[].converter",
+	"repository":      "components[].repositories",
+	"image":           "components[].images",
+	"host":            "components[].hosts",
+	"hostauth":        "components[].hosts[].auth",
+	"hostspec":        "components[].hosts[].spec",
+	"clusterref":      "components[].kubernetes",
+	"cluster":         "clusters.<name>",
+	"accountref":      "components[].cloud",
+	"account":         "accounts.<name>",
+	"fragmentref":     "fragments",
+	"reference":       "references",
+	"fragment":        "the top level of a fragment",
+	"fragmentconfig":  "config, in a fragment",
 }
 
 // removedFields explains a field that used to parse, keyed by "section.field".
@@ -160,8 +173,19 @@ var removedFields = map[string]string{
 		"where `filename` and `minPriority` now mean something. For local artifacts with no " +
 		"destination, `-o <dir>` writes report.json and results.sarif, and `--report <format>` " +
 		"adds to them",
-	"components[].hosts.environment":          environmentRemoved,
-	"components[].infrastructure.environment": environmentRemoved,
+	"components[].hosts.environment":      environmentRemoved,
+	"components[].kubernetes.environment": environmentRemoved,
+	"components[].kubernetes.ref": "a component names its cluster with `cluster:` now, and the " +
+		"cluster is declared once under the top-level `clusters:`, where its kubeconfig context is " +
+		"`context`: `clusters: {prod: {context: prod-eu-west-1}}` and `kubernetes: [{cluster: prod}]`",
+	"components[].kubernetes.operatedBy": "it is a fact about the cluster, so it moved to the " +
+		"cluster's entry under the top-level `clusters:`, beside its `context`",
+	"components.infrastructure": "it is `kubernetes:` now, and each entry names its cluster with " +
+		"`cluster:`, declared once under the top-level `clusters:`, as in " +
+		"`clusters: {prod: {context: prod-eu-west-1}}` with `kubernetes: [{cluster: prod}]`; the " +
+		"control that checks it is `kubernetes` under `config.controls`",
+	"config.exclude.acceptedBy": "delete the line. `git blame` on the exclusion's line shows who " +
+		"wrote it, and report.json carries the same record as `descriptor.exclusions[].gitHistory`",
 }
 
 // environmentRemoved explains a target that still labels itself.
@@ -173,6 +197,15 @@ var removedFields = map[string]string{
 const environmentRemoved = "nothing read it once config.allowEffects stopped being keyed by " +
 	"environment, so deleting the line changes no result. A scan that may do different things " +
 	"to different targets is a second descriptor"
+
+// RenamedControls maps a control's former name to its current one.
+//
+// A descriptor or a command line written against an earlier release still names the old control,
+// and "not a control" alone leaves its author searching the list for what it became. The old name
+// is refused rather than read, so this only shapes the error.
+var RenamedControls = map[string]string{
+	"infrastructure": "kubernetes",
+}
 
 var unknownField = regexp.MustCompile(`field (\S+) not found in type (\S+)`)
 
@@ -198,40 +231,142 @@ func loadModelFile(path string) (*Model, error) {
 	return loadModel(data, false)
 }
 
+// SagaEnvsVar lists the environment variables a descriptor may substitute with ${{ VAR }}, besides
+// the built-in ones, comma-separated.
+//
+// Set by the pipeline. A descriptor or a fragment changes by pull request, and every value it
+// carries can reach the network: a host it probes, a repository it clones, a report it publishes.
+// Substituting any variable would let a change to it put any of the job's secrets in a URL, so it
+// may substitute only what the pipeline lists.
+const SagaEnvsVar = "DRAUGR_SAGA_ENVS"
+
+// builtinSagaEnvs are the variables a descriptor may substitute without SagaEnvsVar listing them:
+// CI metadata naming a revision, a branch, a run or a repository, and the names Draugr's own
+// documentation uses. None holds a credential. docs/reference/saga-schema.md lists them, and
+// TestTheBuiltInVariablesAreDocumented holds the two together.
+var builtinSagaEnvs = []string{
+	// GitHub Actions.
+	"GITHUB_SHA", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_RUN_ID", "GITHUB_RUN_NUMBER", "GITHUB_REPOSITORY",
+	// GitLab CI.
+	"CI_COMMIT_SHA", "CI_COMMIT_REF_NAME", "CI_PIPELINE_ID", "CI_PROJECT_PATH",
+	// Azure Pipelines.
+	"BUILD_SOURCEVERSION", "BUILD_SOURCEBRANCHNAME", "BUILD_BUILDID", "BUILD_REPOSITORY_NAME",
+	// The documentation's examples.
+	"RELEASE_VERSION", "IMAGE_TAG", "GIT_SHA", "KUBE_CONTEXT",
+}
+
+// substitutable reports whether a descriptor may substitute the variable name.
+func substitutable(name string) bool {
+	if slices.Contains(builtinSagaEnvs, name) {
+		return true
+	}
+	for _, listed := range strings.Split(os.Getenv(SagaEnvsVar), ",") {
+		if strings.TrimSpace(listed) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// substitute replaces every ${{ VAR }} in a parsed document, or says which references it refused.
+//
+// A name neither built in nor listed in DRAUGR_SAGA_ENVS is refused before the environment is
+// consulted, so the error is the same whether or not the variable exists, and loading a descriptor
+// cannot be used to learn which variables a job holds. A listed name the environment does not set
+// is an error too, naming it, so a mistake fails here rather than producing an empty value. It
+// returns each name it substituted, with the value it put in its place.
+func substitute(root *yaml.Node, where string) (map[string]string, error) {
+	missing, refused, substituted := substituteEnv(root)
+	if len(refused) > 0 {
+		// Worded to read the same for one name or several, without a count helper: pkg/saga is
+		// public API and imports nothing from internal/.
+		return nil, fmt.Errorf("%s references %s, which $%s does not list. Set %s=%s in "+
+			"the pipeline's environment, comma-separated. List only variables that hold no secret",
+			where, envRefs(refused), SagaEnvsVar, SagaEnvsVar, strings.Join(refused, ","))
+	}
+	if len(missing) > 0 {
+		// No closing full stop, here or above: an error string is wrapped and joined by its
+		// callers, and staticcheck holds every one in the package to that.
+		fix := "Set them, or remove the references"
+		if len(missing) == 1 {
+			fix = "Set it, or remove the reference"
+		}
+		return nil, fmt.Errorf("%s references %s, which the environment does not set. %s",
+			where, envRefs(missing), fix)
+	}
+	return substituted, nil
+}
+
+// envRefs writes names as the references the descriptor holds, `${{ NAME }}`, comma-separated.
+func envRefs(names []string) string {
+	refs := make([]string, len(names))
+	for i, n := range names {
+		refs[i] = "${{ " + n + " }}"
+	}
+	return strings.Join(refs, ", ")
+}
+
 // substituteEnv walks the parsed YAML tree and replaces every ${{ VAR }} in scalar
 // values with the corresponding environment variable. Because it operates on parsed
 // nodes, YAML comments (which live in the nodes' comment fields, not in scalar values)
-// are never substituted. It returns any referenced-but-undefined variable names, so
-// config mistakes fail fast instead of silently producing empty values.
-func substituteEnv(root *yaml.Node) []string {
-	var missing []string
+// are never substituted. It returns the names it may substitute and the environment does
+// not set, and the names it may not substitute at all, each once, in the order they appear.
+//
+// An import's commit is the one value an unset name leaves as written instead of reporting it
+// missing, so the file reads as unbound rather than the descriptor failing to load (see
+// Import.CommitUnset). A name it may not substitute is refused there as anywhere.
+//
+// substituted holds each name it did substitute, with the value it put in its place.
+func substituteEnv(root *yaml.Node) (missing, refused []string, substituted map[string]string) {
 	seen := map[string]bool{}
 
-	var walk func(*yaml.Node)
-	walk = func(n *yaml.Node) {
+	// key is the mapping key n is the value of, or the key of the sequence n is an item of, and
+	// parent is the key the mapping holding n is under, so an import's commit is key "commit" under
+	// parent "imports".
+	var walk func(n *yaml.Node, key, parent string)
+	walk = func(n *yaml.Node, key, parent string) {
 		if n == nil {
 			return
 		}
 		if n.Kind == yaml.ScalarNode {
+			mayBeUnset := key == "commit" && parent == "imports"
 			n.Value = envPattern.ReplaceAllStringFunc(n.Value, func(match string) string {
 				name := envPattern.FindStringSubmatch(match)[1]
+				if !substitutable(name) {
+					if !seen[name] {
+						seen[name] = true
+						refused = append(refused, name)
+					}
+					return match
+				}
 				if val, ok := os.LookupEnv(name); ok {
+					if substituted == nil {
+						substituted = map[string]string{}
+					}
+					substituted[name] = val
 					return val
 				}
-				if !seen[name] {
+				if !mayBeUnset && !seen[name] {
 					seen[name] = true
 					missing = append(missing, name)
 				}
 				return match
 			})
 		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				walk(n.Content[i], "", "")
+				walk(n.Content[i+1], n.Content[i].Value, key)
+			}
+			return
+		}
 		for _, child := range n.Content {
-			walk(child)
+			walk(child, key, parent)
 		}
 	}
 
-	walk(root)
-	return missing
+	walk(root, "", "")
+	return missing, refused, substituted
 }
 
 // foldOlderSpellings moves a descriptor written against a name we have moved off onto the current
@@ -279,12 +414,35 @@ func merged(current, older map[string]ControllerSettings) map[string]ControllerS
 // `draugr validate` accepted. Refusing it names the line, and a reader either deletes the key or
 // fills it in.
 func noEmptyValues(root *yaml.Node) error {
-	var problems []string
+	empties := EmptyValues(root)
+	if len(empties) == 0 {
+		return nil
+	}
+	problems := make([]string, 0, len(empties))
+	for _, e := range empties {
+		problems = append(problems, fmt.Sprintf("%s: no value on line %d; give it one or delete it", e.Path, e.Line))
+	}
+	return fmt.Errorf("%s", strings.Join(problems, "; "))
+}
+
+// EmptyValue is a key or list item written with no value, where it is in the document.
+type EmptyValue struct {
+	// Path is the dotted key, with `[i]` for a list item, e.g. `components[0].exposure`.
+	Path string
+	// Line is the line the missing value is on.
+	Line int
+}
+
+// EmptyValues lists every key and list item in a parsed YAML document written with no value, a key
+// on a line of its own or an explicit `null` or `~`, in document order. The rule the descriptor
+// loader applies, for another file Draugr reads that is held to a JSON Schema refusing null.
+func EmptyValues(root *yaml.Node) []EmptyValue {
+	var problems []EmptyValue
 	var walk func(n *yaml.Node, path string)
 	walk = func(n *yaml.Node, path string) {
 		empty := func(v *yaml.Node, at string) bool {
 			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
-				problems = append(problems, fmt.Sprintf("line %d: %s has no value; give it one or delete it", v.Line, at))
+				problems = append(problems, EmptyValue{Path: at, Line: v.Line})
 				return true
 			}
 			return false
@@ -311,52 +469,5 @@ func noEmptyValues(root *yaml.Node) error {
 		}
 	}
 	walk(root, "")
-	if len(problems) > 0 {
-		return fmt.Errorf("%s", strings.Join(problems, "; "))
-	}
-	return nil
-}
-
-// labelsAreStrings refuses a component label whose value YAML reads as something other than a
-// string, `tier: 1` or `pci: true`.
-//
-// Decoding would turn either into the string "1" or "true" without a word, and the JSON Schema
-// requires a string, so an editor would reject a label `draugr validate` accepted. Quoting the value
-// says it is a label rather than a number, and both readers agree.
-func labelsAreStrings(root *yaml.Node) error {
-	var problems []string
-	var walk func(n *yaml.Node, path string)
-	walk = func(n *yaml.Node, path string) {
-		switch n.Kind {
-		case yaml.DocumentNode:
-			for _, c := range n.Content {
-				walk(c, path)
-			}
-		case yaml.SequenceNode:
-			for i, c := range n.Content {
-				walk(c, fmt.Sprintf("%s[%d]", path, i))
-			}
-		case yaml.MappingNode:
-			for i := 0; i+1 < len(n.Content); i += 2 {
-				key, val := n.Content[i], n.Content[i+1]
-				here := strings.TrimPrefix(path+"."+key.Value, ".")
-				if key.Value == "labels" && val.Kind == yaml.MappingNode && strings.HasPrefix(path, "components") {
-					for j := 0; j+1 < len(val.Content); j += 2 {
-						if v := val.Content[j+1]; v.Kind == yaml.ScalarNode && v.Tag != "!!str" {
-							problems = append(problems, fmt.Sprintf(
-								"%s.%s is %s, not a string: write %s: \"%s\"",
-								here, val.Content[j].Value, v.Value, val.Content[j].Value, v.Value))
-						}
-					}
-					continue
-				}
-				walk(val, here)
-			}
-		}
-	}
-	walk(root, "")
-	if len(problems) > 0 {
-		return fmt.Errorf("%s", strings.Join(problems, "; "))
-	}
-	return nil
+	return problems
 }

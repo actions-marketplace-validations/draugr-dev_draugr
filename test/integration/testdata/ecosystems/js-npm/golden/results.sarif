@@ -15,6 +15,26 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "js-npm",
+            "fields": {
+              "controls": "[\"licenses\",\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./js-npm\"]",
+              "repositoryScopes": "[{\"url\":\"./js-npm\"}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"},\"sca\":{\"retirejs\":\"26b3426b2593763c\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./js-npm",
               "revision": "<cleared>"
@@ -76,18 +96,22 @@
             "text": "aws-access-token has detected secret for file deploy/aws.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "js-npm",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./js-npm",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -116,8 +140,10 @@
           "properties": {
             "component": "js-npm",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -125,6 +151,7 @@
             },
             "priority": "P1",
             "repository": "./js-npm",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -153,8 +180,10 @@
           "properties": {
             "component": "js-npm",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./js-npm",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-eval"
@@ -177,8 +206,10 @@
           "properties": {
             "component": "js-npm",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.9.0",
               "fixedVersion": "1.9.0",
               "name": "jquery",
               "purl": "pkg:npm/jquery@1.8.3",
@@ -186,6 +217,7 @@
             },
             "priority": "P2",
             "repository": "./js-npm",
+            "scanner": "retirejs",
             "security-severity": "5",
             "tool": "retirejs"
           },

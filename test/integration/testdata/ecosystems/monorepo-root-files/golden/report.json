@@ -1,4 +1,109 @@
 {
+  "actions": [
+    {
+      "clears": 3,
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "api.env",
+          "repository": "./monorepo-root-files"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "shared.env",
+          "repository": "./monorepo-root-files"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "api.env:1",
+        "shared.env:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "a2dcc0014f5349c3",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 2,
+          "path": "requirements.txt",
+          "repository": "./monorepo-root-files"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "requirements.txt:2"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "web",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "3329fe45b7a3155b",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 2,
+          "path": "requirements.txt",
+          "repository": "./monorepo-root-files"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "requirements.txt:2"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "web": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -53,10 +158,16 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
+    "distinct": 3,
     "p1": 5,
     "p2": 0,
     "p3": 0,
@@ -70,6 +181,15 @@
     {
       "revision": "<cleared>",
       "url": "./monorepo-root-files"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -93,7 +213,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 4,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 4
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "web"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-root-files"
+    }
+  ],
   "verdict": "fail"
 }

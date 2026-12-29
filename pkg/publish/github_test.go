@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/credential"
 	"github.com/draugr-dev/draugr/pkg/report"
 	"github.com/draugr-dev/draugr/pkg/saga"
 )
@@ -28,11 +29,15 @@ func ghEnv(t *testing.T, apiURL string) {
 func TestGithubPublisherUploadsSARIF(t *testing.T) {
 	var gotAuth, gotPath string
 	var gotBody map[string]string
+	fake := &fakeCodeScanning{t: t}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		gotPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.WriteHeader(http.StatusAccepted)
+		if r.Method == http.MethodPost {
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			r.Body = http.NoBody
+		}
+		fake.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 	ghEnv(t, srv.URL)
@@ -72,13 +77,17 @@ func TestGithubPublisherUploadsSARIF(t *testing.T) {
 
 func TestGithubPublisherConfigOverridesEnv(t *testing.T) {
 	var gotPath, gotAuth string
+	fake := &fakeCodeScanning{t: t}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusAccepted)
+		if r.Method == http.MethodPost {
+			gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		}
+		fake.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 	t.Setenv("GITHUB_API_URL", srv.URL)
 	t.Setenv("MY_TOKEN", "custom-token")
+	t.Setenv(credential.TokenEnvsVar, "OTHER_TOKEN, MY_TOKEN")
 
 	p, err := For(saga.PublisherConfig{
 		Kind: "github", Repo: "org/repo", Commit: "abc", Ref: "refs/heads/dev", TokenEnv: "MY_TOKEN",
@@ -157,6 +166,13 @@ func TestGithubPublisherRequiresSARIF(t *testing.T) {
 	if err := p.Publish(context.Background(), []report.Artifact{md}); err == nil ||
 		!strings.Contains(err.Error(), "requires a 'sarif' report") {
 		t.Fatalf("expected sarif-required error, got %v", err)
+	}
+	// A sarif report that cannot be read is refused before anything is sent, rather than uploaded
+	// with copies the publisher could not find.
+	bad := report.Artifact{Format: "sarif", Bytes: []byte("not json")}
+	if err := p.Publish(context.Background(), []report.Artifact{bad}); err == nil ||
+		!strings.Contains(err.Error(), "could not read the report") {
+		t.Fatalf("expected an unreadable report refused, got %v", err)
 	}
 }
 

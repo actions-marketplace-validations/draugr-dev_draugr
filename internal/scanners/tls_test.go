@@ -11,7 +11,10 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
+	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +34,7 @@ func makeCert(t *testing.T, notAfter time.Time, sigAlg x509.SignatureAlgorithm, 
 	tmpl := &x509.Certificate{
 		SerialNumber:       big.NewInt(1),
 		Subject:            pkix.Name{CommonName: "example.test"},
+		DNSNames:           []string{"example.test", "*.example.test"},
 		NotBefore:          testNow.Add(-24 * time.Hour),
 		NotAfter:           notAfter,
 		SignatureAlgorithm: sigAlg,
@@ -80,7 +84,20 @@ func probeFunc(state tls.ConnectionState, okVersions ...uint16) func(context.Con
 func newTestScanner(probe func(context.Context, string, string, uint16, uint16) (tls.ConnectionState, error)) draugrTLSScanner {
 	s := NewTLSProbe().(draugrTLSScanner)
 	s.probe = probe
+	// Never the network from a test: a test that reaches the legacy probe stubs it itself.
+	s.probeLegacySuites = func(context.Context, string, string) (tls.ConnectionState, error) {
+		return tls.ConnectionState{}, errors.New("legacy suites probe not stubbed")
+	}
 	s.now = func() time.Time { return testNow }
+	// A test certificate is trusted by nothing on the machine running it; a test of verification
+	// sets its own.
+	s.verify = func([]*x509.Certificate, time.Time) error { return nil }
+	s.probeSuites = func(context.Context, string, string, uint16, []uint16) (tls.ConnectionState, error) {
+		return tls.ConnectionState{}, refusal()
+	}
+	s.probeTLS13Classic = func(context.Context, string, string) (tls.ConnectionState, error) {
+		return tls.ConnectionState{}, refusal()
+	}
 	return s
 }
 
@@ -193,6 +210,141 @@ func TestTLSProbeOnlyLegacyProtocols(t *testing.T) {
 	}
 }
 
+// A connection reset on the first modern handshake is not the server refusing TLS 1.2. The scanner
+// asks again at TLS 1.2 alone, which carries no post-quantum key share, and a server that answers it
+// gets no P1, though it still accepts the deprecated versions it accepts.
+func TestTLSProbeRetriesAModernHandshakeBeforeCallingItRefused(t *testing.T) {
+	cert := makeCert(t, testNow.Add(90*24*time.Hour), x509.SHA256WithRSA, rsaKey(t, 2048))
+	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, Version: tls.VersionTLS12}
+	var retried bool
+	s := newTestScanner(func(_ context.Context, _, _ string, minVer, maxVer uint16) (tls.ConnectionState, error) {
+		switch {
+		case minVer == tls.VersionTLS12 && maxVer == tls.VersionTLS13:
+			return tls.ConnectionState{}, errors.New("read tcp: connection reset by peer")
+		case minVer == tls.VersionTLS12 && maxVer == tls.VersionTLS12:
+			retried = true
+			return state, nil
+		case maxVer <= tls.VersionTLS11:
+			return state, nil
+		}
+		return tls.ConnectionState{}, errors.New("protocol not supported")
+	})
+
+	rep, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://example.test"}, nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !retried {
+		t.Fatal("the scanner did not retry at TLS 1.2 alone")
+	}
+	if hasRule(rep, "tls-modern-unsupported") {
+		t.Errorf("a reset first handshake was reported as the server refusing TLS 1.2: %v", ruleIDs(rep))
+	}
+	if !hasRule(rep, "tls-deprecated-protocol") {
+		t.Errorf("want the deprecated versions it accepts still reported, got %v", ruleIDs(rep))
+	}
+}
+
+// Some servers and middleboxes reset a handshake carrying a post-quantum key share and serve the same
+// protocol versions without it. Such a server is scanned like any other: its certificate is read, and
+// no version it speaks is reported as missing.
+func TestTLSProbeReadsAServerThatResetsAPostQuantumHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		minVer, maxVer uint16
+		want, not      []string
+	}{
+		{"TLS 1.2 and 1.3", tls.VersionTLS12, tls.VersionTLS13,
+			[]string{"tls-cert-expiring"}, []string{"tls-no-tls13", "tls-modern-unsupported", "tls-deprecated-protocol"}},
+		{"TLS 1.3 alone", tls.VersionTLS13, tls.VersionTLS13,
+			[]string{"tls-cert-expiring"}, []string{"tls-no-tls13", "tls-modern-unsupported", "tls-deprecated-protocol"}},
+		{"TLS 1.0 to 1.3", tls.VersionTLS10, tls.VersionTLS13,
+			[]string{"tls-cert-expiring", "tls-deprecated-protocol"}, []string{"tls-no-tls13", "tls-modern-unsupported"}},
+		{"TLS 1.0 and 1.1", tls.VersionTLS10, tls.VersionTLS11,
+			[]string{"tls-cert-expiring", "tls-modern-unsupported", "tls-no-tls13"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, resets := postQuantumResetter(t, tc.minVer, tc.maxVer)
+			s := NewTLSProbe().(draugrTLSScanner)
+			s.now = func() time.Time { return testNow }
+			s.verify = func([]*x509.Certificate, time.Time) error { return nil }
+
+			rep, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://" + addr}, nil)
+			if err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if resets.Load() == 0 {
+				t.Fatal("no handshake carried a post-quantum key share, so the server reset nothing")
+			}
+			for _, id := range tc.want {
+				if !hasRule(rep, id) {
+					t.Errorf("want %s, got %v", id, ruleIDs(rep))
+				}
+			}
+			for _, id := range tc.not {
+				if hasRule(rep, id) {
+					t.Errorf("%s is false of this server: %v", id, ruleIDs(rep))
+				}
+			}
+		})
+	}
+}
+
+// postQuantumResetter serves TLS on loopback between the two versions and resets any handshake that
+// offers X25519MLKEM768. It returns its address and how many handshakes it has reset.
+func postQuantumResetter(t *testing.T, minVer, maxVer uint16) (string, *atomic.Int32) {
+	t.Helper()
+	key := rsaKey(t, 2048)
+	cert := makeCert(t, testNow.Add(20*24*time.Hour), x509.SHA256WithRSA, key)
+	cfg := &tls.Config{MinVersion: minVer, MaxVersion: maxVer,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}}}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var resets atomic.Int32
+	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if !slices.Contains(hello.SupportedCurves, tls.X25519MLKEM768) {
+			return nil, nil
+		}
+		resets.Add(1)
+		if c, ok := hello.Conn.(*net.TCPConn); ok {
+			_ = c.SetLinger(0)
+		}
+		_ = hello.Conn.Close()
+		return nil, errors.New("reset")
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				_ = tls.Server(c, cfg).Handshake()
+			}()
+		}
+	}()
+	return ln.Addr().String(), &resets
+}
+
+// A host nothing connects to fails before any handshake, so no protocol version is tried on it twice.
+func TestTLSProbeStopsWhenNothingConnects(t *testing.T) {
+	probes := 0
+	s := newTestScanner(func(context.Context, string, string, uint16, uint16) (tls.ConnectionState, error) {
+		probes++
+		return tls.ConnectionState{}, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+	})
+	if _, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://example.test"}, nil); err == nil {
+		t.Error("an unreachable host should be a scan error")
+	}
+	if probes != 2 {
+		t.Errorf("opened %d connections to a host nothing connects to, want 2", probes)
+	}
+}
+
 func TestTLSProbeUnreachableIsError(t *testing.T) {
 	s := newTestScanner(probeFunc(tls.ConnectionState{})) // every version fails
 	if _, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://example.test"}, nil); err == nil {
@@ -227,6 +379,26 @@ func TestCertificateFindingsExpiry(t *testing.T) {
 				t.Fatalf("got %+v, want rule %q level %q", got, c.wantRule, c.wantLvl)
 			}
 		})
+	}
+}
+
+// The day count agrees with its noun, one day included.
+func TestCertificateFindingsCountDays(t *testing.T) {
+	for _, c := range []struct {
+		left time.Duration
+		want string
+	}{
+		{36 * time.Hour, "Certificate expires in 1 day, on "},
+		{5*24*time.Hour + time.Hour, "Certificate expires in 5 days, on "},
+		{20*24*time.Hour + time.Hour, "Certificate expires in 20 days, on "},
+	} {
+		cert := makeCert(t, testNow.Add(c.left), x509.SHA256WithRSA, rsaKey(t, 2048))
+		got := certificateFindings("https://example.test", tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{cert},
+		}, testNow, defaultThresholds())
+		if len(got) != 1 || !strings.HasPrefix(got[0].Message, c.want) {
+			t.Errorf("%s left: got %+v, want a message starting %q", c.left, got, c.want)
+		}
 	}
 }
 
@@ -294,20 +466,24 @@ func TestCertHandshakeFinding(t *testing.T) {
 	}
 }
 
-// The scanner should surface a certificate problem found during the handshake as a finding.
-func TestTLSProbeCertErrorBecomesFinding(t *testing.T) {
-	s := newTestScanner(func(context.Context, string, string, uint16, uint16) (tls.ConnectionState, error) {
-		return tls.ConnectionState{}, x509.UnknownAuthorityError{}
-	})
-	rep, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://self-signed.test"}, nil)
+// A certificate that does not verify is a finding, and the host's protocols are still tested: the
+// handshakes do not verify, so a failing chain no longer ends the scan.
+func TestTLSProbeCertErrorBecomesFindingAndProtocolsAreStillTested(t *testing.T) {
+	cert := makeCert(t, testNow.Add(90*24*time.Hour), x509.SHA256WithRSA, rsaKey(t, 2048))
+	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	s := newTestScanner(probeFunc(state, tls.VersionTLS13, tls.VersionTLS10))
+	s.verify = func([]*x509.Certificate, time.Time) error { return x509.UnknownAuthorityError{} }
+	rep, err := s.Scan(context.Background(), plugin.HostTarget{URL: "https://self-signed.example.test"}, nil)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
-	if len(rep.Results) != 1 || rep.Results[0].RuleID != "tls-cert-untrusted" {
-		t.Fatalf("got %v, want a single tls-cert-untrusted finding", ruleIDs(rep))
+	if !hasRule(rep, "tls-cert-untrusted") || !hasRule(rep, "tls-deprecated-protocol") {
+		t.Fatalf("got %v, want the untrusted certificate and TLS 1.0 both", ruleIDs(rep))
 	}
-	if !strings.Contains(rep.Results[0].Message, "trusted") {
-		t.Errorf("message should explain the problem: %q", rep.Results[0].Message)
+	for _, r := range rep.Results {
+		if r.RuleID == "tls-cert-untrusted" && !strings.Contains(r.Message, "trusted") {
+			t.Errorf("message should explain the problem: %q", r.Message)
+		}
 	}
 }
 

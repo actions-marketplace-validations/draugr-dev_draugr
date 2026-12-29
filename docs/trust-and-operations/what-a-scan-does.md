@@ -53,9 +53,9 @@ or `--allow-effects mutate` for a single run. A scanner whose effect has not bee
 the run *before* it does anything, and the refusal says what it would have done:
 
 ```
-infrastructure/platform/kube-bench-job: this scanner has effects that have not been accepted:
-  mutate (creates a short-lived Job in the cluster and deletes it when the scan finishes);
-  privilege (that Job runs with hostPID and mounts host paths read-only…)
+kubernetes/platform/kube-bench-job: this scanner has effects that have not been accepted. Add
+  them to config.allowEffects in your Saga, or pass --allow-effects mutate,privilege. mutate:
+  creates a short-lived Job in the cluster and deletes it when the scan finishes; privilege:…
 ```
 
 The permission applies to everything the descriptor points at. A scan that may do different things
@@ -75,3 +75,6 @@ and recorded instead, and the obligation it carries, that you are entitled to pr
 What a run actually did appears in the report, so evidence describes what happened rather than what
 was configured. Only scans that really executed count: a cache hit means the traffic was not sent
 this time.
+
+In `report.json` the record is [`effects`](../reference/report-schema.md#effects), which also holds
+the effects the run accepted and the ones the descriptor's `config.allowEffects` declares.

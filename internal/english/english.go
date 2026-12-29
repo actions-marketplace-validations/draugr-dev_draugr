@@ -8,7 +8,11 @@
 // markdown renderer and a gate's error message depend on the report package to say "one finding".
 package english
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 // Two shapes, named apart so neither can be called for the other's job. Count and Noun derive the
 // plural from the word, which is right for a regular noun. Choose takes both forms, which is what a
@@ -36,6 +40,17 @@ func Noun(n int, word string) string {
 	return word + "s"
 }
 
+// Word spells n out from zero through twelve, the numbers prose writes as words, and in digits
+// beyond.
+func Word(n int) string {
+	words := [...]string{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+		"nine", "ten", "eleven", "twelve"}
+	if n >= 0 && n < len(words) {
+		return words[n]
+	}
+	return strconv.Itoa(n)
+}
+
 // Choose picks between two given forms by count: one for exactly one, many for anything else,
 // zero and negative included.
 func Choose(n int, one, many string) string {
@@ -51,4 +66,15 @@ func isVowel(b byte) bool {
 		return true
 	}
 	return false
+}
+
+// And joins names the way a sentence does, so three of them do not read as a chain of ands.
+func And(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }

@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "python-uv",
+      "control": "sca",
+      "ecosystem": "uv",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "bc3758e46b93468b",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 15,
+          "path": "uv.lock",
+          "repository": "./python-uv"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "uv.lock:15"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "python-uv": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -34,6 +72,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -53,6 +96,15 @@
       "url": "./python-uv"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "trivy-fs",
@@ -70,7 +122,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "python-uv"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./python-uv"
+    }
+  ],
   "verdict": "fail"
 }

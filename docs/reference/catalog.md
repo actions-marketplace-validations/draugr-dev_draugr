@@ -31,13 +31,14 @@ executing on your machine, which is a question worth being able to answer withou
 | Control | Industry term | Scope | Status | Scanner(s) | Doc |
 |---------|---------------|-------|:------:|------------|-----|
 | `images` | Container image scanning | component | ✅ | `trivy` (default), `grype` (opt-in) | [doc](../../internal/controllers/images.md) |
-| `sca` | Software Composition Analysis | component | ✅ | `trivy-fs` (default), `grype-fs` (opt-in), `retirejs` (opt-in), `mend-sca` (opt-in), `govulncheck` (opt-in) | [doc](../../internal/controllers/sca.md) |
+| `sca` | Software Composition Analysis | component | ✅ | `trivy-fs` (default), `grype-fs` (opt-in), `osv-scanner` (opt-in), `retirejs` (opt-in), `mend-sca` (opt-in), `govulncheck` (opt-in) | [doc](../../internal/controllers/sca.md) |
 | `sast` | Static Application Security Testing | component | ✅ | `semgrep` (default), `gosec` (opt-in) | [doc](../../internal/controllers/sast.md) |
 | `secrets` | Secret detection | component | ✅ | `gitleaks` | [doc](../../internal/controllers/secrets.md) |
-| `iac` | IaC / misconfiguration | component | ✅ | `trivy-config` | [doc](../../internal/controllers/iac.md) |
+| `iac` | IaC / misconfiguration | component | ✅ | `trivy-config` (default), `kics` (opt-in) | [doc](../../internal/controllers/iac.md) |
 | `headers` | HTTP security headers | component | ✅ | `draugr-headers` (native) | [doc](../../internal/controllers/headers.md) |
 | `dast` | Dynamic Application Security Testing | component | ✅ | `nuclei` | [doc](../../internal/controllers/dast.md) |
-| `infrastructure` | CIS benchmarks / posture | component | ✅ | `draugr-k8s-policies` (default), `kube-bench` and `kube-bench-job` (opt-in) | [doc](../../internal/controllers/infrastructure.md) |
+| `kubernetes` | CIS Kubernetes Benchmark / cluster posture | component | ✅ | `draugr-k8s-policies` (default), `kube-bench` and `kube-bench-job` (opt-in) | [doc](../../internal/controllers/kubernetes.md) |
+| `cloud` | CIS cloud foundations benchmarks / cloud posture | component | ✅ | `prowler` | [doc](../../internal/controllers/cloud.md) |
 | `tls` | TLS/certificate assessment | component | ✅ | `draugr-tls` (native) | [doc](../../internal/controllers/tls.md) |
 | `licenses` | Dependency license compliance, in repositories and images | component | ✅ | `trivy-license` (default), `mend-licenses` (opt-in) | [doc](../../internal/controllers/licenses.md) |
 | `threats` | Threat intelligence | component | ✅ | `urlhaus` (default), `virustotal` (opt-in) | [doc](../../internal/controllers/threats.md) |
@@ -67,6 +68,7 @@ reference](saga-schema.md#sbom-generation).
 | `trivy-fs` | sca | Aqua Trivy (fs) | Apache-2.0 | ✅ | [doc](../../internal/scanners/trivy-fs.md) |
 | `grype` | images | Anchore Grype | Apache-2.0 | ✅ | [doc](../../internal/scanners/grype.md) |
 | `grype-fs` | sca | Anchore Grype (dir) | Apache-2.0 | ✅ | [doc](../../internal/scanners/grype-fs.md) |
+| `osv-scanner` | sca | Google OSV-Scanner (offline) | Apache-2.0 (data: each source's, mostly CC-BY 4.0 and CC0 1.0) | ✅ | [doc](../../internal/scanners/osv-scanner.md) |
 | `retirejs` | sca | retire.js (binary: `retire`, from npm) | Apache-2.0 | ✅ | [doc](../../internal/scanners/retirejs.md) |
 | `govulncheck` | sca | Go team govulncheck (reachability for Go) | BSD-3-Clause (data CC-BY-4.0) | ✅ | [doc](../../internal/scanners/govulncheck.md) |
 | `gitleaks` | secrets | Gitleaks | MIT | ✅ | [doc](../../internal/scanners/gitleaks.md) |
@@ -75,10 +77,13 @@ reference](saga-schema.md#sbom-generation).
 | `mend-sca` | sca | Mend CLI (Unified Agent) | proprietary | ✅ | [doc](../../internal/scanners/mend-sca.md) |
 | `mend-licenses` | licenses | Mend CLI (Unified Agent) | proprietary | ✅ | [doc](../../internal/scanners/mend-licenses.md) |
 | `trivy-config` | iac | Aqua Trivy (config) | Apache-2.0 | ✅ | [doc](../../internal/scanners/trivy-config.md) |
+| `kics` | iac | Checkmarx KICS (container image `checkmarx/kics`, pinned by digest) | Apache-2.0 | ✅ | [doc](../../internal/scanners/kics.md) |
 | `trivy-license` | licenses | Aqua Trivy (license) | Apache-2.0 | ✅ | [doc](../../internal/scanners/trivy-license.md) |
-| `kube-bench` | infrastructure | Aqua kube-bench | Apache-2.0 | ✅ | [doc](../../internal/scanners/kube-bench.md) |
-| `kube-bench-job` | infrastructure | Aqua kube-bench (in-cluster Job) | Apache-2.0 | ✅ | [doc](../../internal/scanners/kube-bench-job.md) |
-| `draugr-k8s-policies` | infrastructure | native (no tool) | Apache-2.0 | ✅ | [doc](../../internal/scanners/draugr-k8s-policies.md) |
+| `kube-bench` | kubernetes | Aqua kube-bench | Apache-2.0 | ✅ | [doc](../../internal/scanners/kube-bench.md) |
+| `kube-bench-job` | kubernetes | Aqua kube-bench (in-cluster Job) | Apache-2.0 | ✅ | [doc](../../internal/scanners/kube-bench-job.md) |
+| `draugr-k8s-policies` | kubernetes | native (no tool) | Apache-2.0 | ✅ | [doc](../../internal/scanners/draugr-k8s-policies.md) |
+| `sarif-import` | named in `components[].imports` | native (reads a SARIF file another tool wrote) | Apache-2.0 | ✅ | [doc](../../internal/scanners/sarif-import.md) |
+| `prowler` | cloud | Prowler | Apache-2.0 | ✅ | [doc](../../internal/scanners/prowler.md) |
 | `draugr-headers` | headers | native (no tool) | Apache-2.0 | ✅ | [doc](../../internal/scanners/draugr-headers.md) |
 | `nuclei` | dast | ProjectDiscovery Nuclei | MIT | ✅ | [doc](../../internal/scanners/nuclei.md) |
 | `draugr-tls` | tls | native (no tool) | Apache-2.0 | ✅ | [doc](../../internal/scanners/draugr-tls.md) |
@@ -92,7 +97,7 @@ reference](saga-schema.md#sbom-generation).
 | Surveyor | Discovers | Auth | Status | Doc |
 |----------|-----------|------|:------:|-----|
 | `k8s-images` | container images (with running digests) in a k8s cluster | kubeconfig | ✅ | [doc](../../internal/surveyors/k8s-images.md) |
-| `k8s-cluster` | the cluster itself, as an `infrastructure` component | kubeconfig | ✅ | [doc](../../internal/surveyors/k8s-cluster.md) |
+| `k8s-cluster` | the cluster itself, as a component's `kubernetes:` entry | kubeconfig | ✅ | [doc](../../internal/surveyors/k8s-cluster.md) |
 | `github-org-repos` | repositories in a GitHub org | `GITHUB_TOKEN` | ✅ | [doc](../../internal/surveyors/github-org-repos.md) |
 | `gitlab-group-projects` | projects in a GitLab group, subgroups included | `GITLAB_TOKEN` | ✅ | [doc](../../internal/surveyors/gitlab-group-projects.md) |
 | `azure-devops-repos` | Git repositories in an Azure DevOps organization or project | `AZURE_DEVOPS_EXT_PAT` | ✅ | [doc](../../internal/surveyors/azure-devops-repos.md) |
@@ -108,9 +113,10 @@ Scan results render in any of these formats, selected with `draugr scan --format
 | `evidence` | The console report plus what makes it defensible: tools, revisions, and what each control measured against. |
 | `markdown` | The report as prose and tables, for a merge request comment or a wiki. |
 | `html` | A self-contained page, for attaching to a ticket or an audit. |
-| `junit` | One failed test per finding, for a CI test panel. |
+| `junit` | One failed test per finding, or per new finding that met a gate on new findings, and one test in error per control with a scan error, for a CI test panel. |
 | `json` | The whole run as one document, for a platform or a script. |
 | `sarif` | SARIF 2.1.0, which code scanning and editors read. |
+| `code-scanning` | The sarif report as GitHub code scanning accepts it, for an upload-sarif step: a finding on an image is on the line that declares it, and one with no file, such as a host's, has no location. |
 | `vex` | An OpenVEX document saying which vulnerabilities apply to this product. |
 | `gitlab-sast` | GitLab's own security schema, for its Vulnerability Report. A build artifact rather than an upload. |
 | `gitlab-dependency-scanning` | The same, for vulnerable dependencies. |
@@ -131,11 +137,14 @@ rendered report is delivered to every publisher.
 | Kind | Delivers to | Config |
 |------|-------------|--------|
 | `file` | a local directory (one file per report format) | `dir` |
-| `github` | GitHub code scanning (uploads the `sarif` report to the Security tab) | `repo`, `commit`, `ref` (default from the GitHub Actions env); token from `$GITHUB_TOKEN` (or `tokenEnv`) |
+| `github` | GitHub code scanning (uploads the `sarif` report; dismisses the alerts of accepted findings) | `repo`, `commit`, `ref` (default from the GitHub Actions env); token from `$GITHUB_TOKEN` (or `tokenEnv`) |
 | `github-pr-comment` | a sticky pull-request comment (posts the `markdown` report) | `repo`, `pr` (default from the env); token from `$GITHUB_TOKEN` (or `tokenEnv`) |
 | `azure-pr-comment` | a sticky Azure DevOps pull-request comment (posts the `markdown` report) | `org`, `project`, `repo`, `pr` (default from the Azure Pipelines env); token from `$SYSTEM_ACCESSTOKEN` (or `tokenEnv`) |
 | `gitlab-mr-comment` | a sticky GitLab merge-request comment (posts the `markdown` report) | `repo`, `pr` (default from the GitLab CI env); token from `$GITLAB_TOKEN` (or `tokenEnv`) |
-| `draugr-api` | any server implementing Draugr's run-ingest API (posts the `json` report, uploads the `sarif` one) | `url` (or `$DRAUGR_API_URL`); token from `$DRAUGR_API_TOKEN` (or `tokenEnv`) |
+| `github-issue` | a GitHub issue that is open while the gate fails, closed when it passes | `repo` (default from the env), `select`, `split`, `minPriority`, `label`, `labelBy`, `branches`, `item`; token from `$GITHUB_TOKEN` (or `tokenEnv`) |
+| `gitlab-issue` | a GitLab issue that is open while the gate fails, closed when it passes | `repo` (default from the GitLab CI env), `select`, `split`, `minPriority`, `label`, `labelBy`, `branches`, `item`; token from `$GITLAB_TOKEN` (or `tokenEnv`) |
+| `azure-work-item` | an Azure Boards work item that is open while the gate fails, closed when it passes | `org`, `project` (default from the Azure Pipelines env), `select`, `split`, `minPriority`, `label`, `labelBy`, `branches`, `item`; token from `$SYSTEM_ACCESSTOKEN` (or `tokenEnv`) |
+| `draugr-api` | any server implementing Draugr's run-ingest API (posts the `json` report, uploads the `sarif` one) | `$DRAUGR_API_URL`, or a `url` on its origin; token from `$DRAUGR_API_TOKEN` (or `tokenEnv`) |
 
 No publisher stores a secret in the Saga. Every token comes from an environment variable, and each
 no-ops outside its own context (not in CI, or no PR) so the same Saga still runs locally. Every
@@ -162,6 +171,7 @@ Not scanners, but tools Draugr provisions/uses:
 | Tool | Purpose | Install |
 |------|---------|:------:|
 | `cosign` | verify release/tool signatures (Sigstore) | `draugr tools install cosign` |
+| `docker` | runs the `kics` scanner from its image, with no network and the checkout read-only | system |
 | `git` | check out repositories for repo-scanning controls | system |
 | `kubectl` | required by the `kube-bench` scanner, whose `policies` checks shell out to it | system |
 | `syft` | generate SBOMs when a Saga sets `config.sbom` | `draugr tools install syft` |

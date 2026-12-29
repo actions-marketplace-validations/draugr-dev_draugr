@@ -12,10 +12,10 @@
 #     landed.
 #
 #   ./scripts/changelog.sh check              structure + released sections unchanged
-#   ./scripts/changelog.sh show [version]     print what a tag would publish (default: Unreleased)
+#   ./scripts/changelog.sh show [version]     print what a tag would publish (default: what is waiting)
 #   ./scripts/changelog.sh summary 0.59.0     one line describing that section, for a tag message
-#   ./scripts/changelog.sh add fixed          read an entry from stdin into [Unreleased]
-#   ./scripts/changelog.sh promote 0.59.0     [Unreleased] -> a dated section, links updated
+#   ./scripts/changelog.sh add <section> [name]  write the entry on stdin as a fragment in changelog.d/
+#   ./scripts/changelog.sh promote 0.59.0     assemble the fragments into a dated section, links updated
 #
 # `check` runs in `make gate` and in CI. `show` is worth running before you tag: it prints exactly
 # what the release workflow will extract, which is the last chance to notice something missing.
@@ -25,10 +25,10 @@ FILE="${CHANGELOG_FILE:-CHANGELOG.md}"
 
 # Where an unreleased entry actually lives: one file per change, assembled at release.
 #
-# Entries used to be appended straight into [Unreleased], which meant every open pull request
-# edited the same few lines of the same file. Two of them is a conflict, and the conflict is worse
-# than it looks: resolving it by hand is how a section ends up in the wrong order, or how somebody
-# drops the other change while fixing their own. A file per change cannot collide with anything.
+# Entries written into [Unreleased] would have every open pull request editing the same few lines
+# of the same file. Two of them is a conflict, and resolving it by hand is how a section ends up in
+# the wrong order, or how somebody drops the other change while fixing their own. A file per change
+# cannot collide with anything.
 FRAGMENTS="${CHANGELOG_FRAGMENTS:-changelog.d}"
 
 # The headings Keep a Changelog defines, in the order they should appear. Anything else is a typo
@@ -199,7 +199,7 @@ cmd_next() {
 	[ -n "$previous" ] || die "no released section in $FILE to count from"
 	IFS=. read -r major minor patch <<<"$previous"
 
-	if printf '%s\n' "$body" | grep -qE '^### (Added|Changed|Deprecated|Removed)$'; then
+	if grep -qE '^### (Added|Changed|Deprecated|Removed)$' <<<"$body"; then
 		echo "$major.$((minor + 1)).0"
 	else
 		echo "$major.$minor.$((patch + 1))"
@@ -307,7 +307,7 @@ cmd_check() {
 			# Short enough to read as a list item. The entries that read well say what changed and
 			# stop; the long ones argue for the change or recount how it was found, which belongs in
 			# the pull request. A link counts as the one word of its text, not its URL, and the bullet is not a word.
-			words=$(sed -E 's/^- //; s/\]\([^)]*\)/]/g' "$frag" | wc -w)
+			words=$(entry_words <"$frag")
 			if [ "$words" -gt "$MAX_ENTRY_WORDS" ]; then
 				echo "  $frag: $words words, over $MAX_ENTRY_WORDS. Say what changed and stop, or split it into two entries" >&2
 				problems=1
@@ -336,6 +336,12 @@ cmd_check() {
 	echo "changelog: structure ok"
 }
 
+# entry_words counts an entry on stdin: a link is the one word of its text, not its URL, and the bullet
+# is not a word.
+entry_words() {
+	sed -E 's/^- //; s/\]\([^)]*\)/]/g' | wc -w
+}
+
 # cmd_add writes one entry as its own file, for the release to assemble.
 #
 # A file rather than a line in CHANGELOG.md, because every open pull request would otherwise edit
@@ -355,6 +361,11 @@ cmd_add() {
 	local entry
 	entry=$(cat)
 	[ -n "${entry//[[:space:]]/}" ] || die "nothing on stdin to add"
+	# Refused here as well as in check, because a fragment is often written after the last gate run,
+	# and the first thing to read it would then be CI.
+	local words
+	words=$(printf '%s\n' "$entry" | entry_words)
+	[ "$words" -le "$MAX_ENTRY_WORDS" ] || die "$words words, over $MAX_ENTRY_WORDS. Say what changed and stop, or split it into two entries"
 
 	# A name from the entry's own first bold phrase, so a directory listing reads as a list of
 	# changes rather than a list of hashes. An explicit second argument wins, for when the derived

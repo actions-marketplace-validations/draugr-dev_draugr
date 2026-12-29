@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -108,6 +109,144 @@ components:
 	}
 	if len(c.Repositories) != 1 {
 		t.Errorf("the fragment's surface should still have been added: %+v", c)
+	}
+}
+
+// The root names two components and classifies them partly; two fragments describe both. A value
+// the root sets stands, a value it leaves unset comes from a fragment, and where both fragments set
+// one the first in resolution order supplies it. Origins names the file behind every value.
+func TestResolveFillsWhatTheRootLeavesUnset(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "draugr.saga.yaml", rootHeader+`
+components:
+  - name: payments
+    exposure: restricted
+    repositories: [{ url: "." }]
+  - name: ledger
+    labels: { team: ledger }
+    repositories: [{ url: "." }]
+fragments:
+  - path: "services/*.saga-fragment.yaml"
+`)
+	first := write(t, dir, "services/a.saga-fragment.yaml", `
+components:
+  - name: payments
+    exposure: public
+    criticality: important
+  - name: ledger
+    exposure: internal
+    labels: { team: platform, tier: back }
+`)
+	second := write(t, dir, "services/b.saga-fragment.yaml", `
+components:
+  - name: payments
+    criticality: critical
+    builtBy: upstream
+  - name: ledger
+    exposure: public
+    criticality: supporting
+`)
+	res, err := resolveIn(t, dir)
+	if err != nil {
+		t.Fatalf("ResolveFile: %v", err)
+	}
+	byName := map[string]Component{}
+	for _, c := range res.Model.Components {
+		byName[c.Name] = c
+	}
+
+	payments, ledger := byName["payments"], byName["ledger"]
+	if payments.Exposure != ExposureRestricted {
+		t.Errorf("payments exposure = %q, want the root's restricted", payments.Exposure)
+	}
+	if payments.Criticality != CriticalityImportant {
+		t.Errorf("payments criticality = %q, want important from the first fragment", payments.Criticality)
+	}
+	if payments.BuiltBy != BuiltByUpstream {
+		t.Errorf("payments builtBy = %q, want upstream from the second fragment", payments.BuiltBy)
+	}
+	if ledger.Exposure != ExposureInternal {
+		t.Errorf("ledger exposure = %q, want internal from the first fragment", ledger.Exposure)
+	}
+	if ledger.Criticality != CriticalitySupporting {
+		t.Errorf("ledger criticality = %q, want supporting from the second fragment", ledger.Criticality)
+	}
+	if ledger.Labels["team"] != "ledger" || ledger.Labels["tier"] != "back" {
+		t.Errorf("ledger labels = %v, want the root's team and the fragment's tier", ledger.Labels)
+	}
+
+	root := filepath.Join(dir, "draugr.saga.yaml")
+	want := map[string]map[string]string{
+		"payments": {"exposure": root, "criticality": first, "builtBy": second},
+		"ledger":   {"labels.team": root, "exposure": first, "labels.tier": first, "criticality": second},
+	}
+	for comp, fields := range want {
+		for field, src := range fields {
+			if got := res.Origins[comp][field]; got != filepath.ToSlash(src) && got != src {
+				t.Errorf("origin of %s.%s = %q, want %q", comp, field, got, src)
+			}
+		}
+		if len(res.Origins[comp]) != len(fields) {
+			t.Errorf("origins for %s = %v, want exactly %v", comp, res.Origins[comp], fields)
+		}
+	}
+}
+
+// A fragment's imports reach a component the root also names. The same control and file named in
+// two files is one import, so the merged descriptor validates; the same file into another control
+// is a second import.
+func TestResolveUnionsImportsAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "draugr.saga.yaml", rootHeader+`
+components:
+  - name: payments
+    repositories: [{ url: "." }]
+    imports:
+      - { control: sast, file: reports/payments-sast.sarif }
+  - name: ledger
+    repositories: [{ url: "." }]
+fragments:
+  - path: "services/*.saga-fragment.yaml"
+`)
+	write(t, dir, "services/a.saga-fragment.yaml", `
+components:
+  - name: payments
+    imports:
+      - { control: sast, file: reports/payments-sast.sarif }
+      - { control: sca, file: reports/payments-sast.sarif }
+  - name: ledger
+    imports:
+      - { control: sca, file: reports/ledger-sca.sarif }
+`)
+	write(t, dir, "services/b.saga-fragment.yaml", `
+components:
+  - name: ledger
+    imports:
+      - { control: sca, file: reports/ledger-sca.sarif }
+      - { control: secrets, file: reports/ledger-secrets.sarif }
+`)
+	res, err := resolveIn(t, dir)
+	if err != nil {
+		t.Fatalf("ResolveFile: %v", err)
+	}
+	got := map[string][]Import{}
+	for _, c := range res.Model.Components {
+		got[c.Name] = c.Imports
+	}
+	want := map[string][]Import{
+		"payments": {
+			{Control: "sast", File: "reports/payments-sast.sarif"},
+			{Control: "sca", File: "reports/payments-sast.sarif"},
+		},
+		"ledger": {
+			{Control: "sca", File: "reports/ledger-sca.sarif"},
+			{Control: "secrets", File: "reports/ledger-secrets.sarif"},
+		},
+	}
+	for name, imports := range want {
+		if !slices.Equal(got[name], imports) {
+			t.Errorf("%s imports = %+v, want %+v", name, got[name], imports)
+		}
 	}
 }
 
@@ -334,6 +473,9 @@ func TestLoadFromBytesRefusesADescriptorWithFragments(t *testing.T) {
 	if !strings.Contains(err.Error(), "Load it from a path") {
 		t.Errorf("error should say what to do instead: %v", err)
 	}
+	if !strings.HasPrefix(err.Error(), "this descriptor's `fragments:` resolve relative to its file") {
+		t.Errorf("error should say why bytes are not enough: %v", err)
+	}
 }
 
 // Provenance is what pays for the split: the resolution says where every part came from.
@@ -548,9 +690,48 @@ func TestLoadFragmentRejectsBrokenYAMLAndUndefinedVars(t *testing.T) {
 	if _, err := LoadFragment([]byte("components: [oops"), "f.saga-fragment.yaml"); err == nil {
 		t.Error("broken YAML was accepted")
 	}
+	t.Setenv(SagaEnvsVar, "NOPE_UNSET_VAR")
 	_, err := LoadFragment([]byte("components: [{ name: \"${{ NOPE_UNSET_VAR }}\" }]"), "f.saga-fragment.yaml")
-	if err == nil || !strings.Contains(err.Error(), "NOPE_UNSET_VAR") {
+	if err == nil || !strings.Contains(err.Error(),
+		`fragment "f.saga-fragment.yaml" references ${{ NOPE_UNSET_VAR }}, which the environment does not set`) {
 		t.Errorf("an undefined variable should be named: %v", err)
+	}
+}
+
+// A fragment from another repository is written by somebody other than the pipeline's owner, and is
+// held to the same rule as the descriptor: an unlisted name refuses the whole resolution.
+func TestARemoteFragmentSubstitutesOnlyWhatThePipelineLists(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+	t.Setenv("STAGING_HOST", "staging.acme.example")
+	remote := t.TempDir()
+	write(t, remote, "f.saga-fragment.yaml", `
+components:
+  - name: api
+    hosts:
+      - name: api
+        url: https://${{ STAGING_HOST }}/?k=${{ AWS_SECRET_ACCESS_KEY }}
+`)
+	dir := t.TempDir()
+	root := write(t, dir, "draugr.saga.yaml", rootHeader+`
+fragments:
+  - url: https://github.com/acme/platform.git
+    revision: v2.4.0
+    path: "f.saga-fragment.yaml"
+`)
+	t.Setenv(SagaEnvsVar, "STAGING_HOST")
+	_, err := ResolveFile(root, &fakeFetcher{dir: remote, resolved: "a1b3f9c0d2e4f6a8b0c2"})
+	if err == nil || !strings.Contains(err.Error(), "references ${{ AWS_SECRET_ACCESS_KEY }}, which $DRAUGR_SAGA_ENVS does not list") ||
+		strings.Contains(err.Error(), "aws-secret") {
+		t.Fatalf("err = %v", err)
+	}
+
+	t.Setenv(SagaEnvsVar, "STAGING_HOST,AWS_SECRET_ACCESS_KEY")
+	res, err := ResolveFile(root, &fakeFetcher{dir: remote, resolved: "a1b3f9c0d2e4f6a8b0c2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Model.Components[0].Hosts[0].URL; got != "https://staging.acme.example/?k=aws-secret" {
+		t.Errorf("url = %q, want both listed names substituted", got)
 	}
 }
 
@@ -563,7 +744,7 @@ func TestLoadFragmentRejectsAnInvalidComponent(t *testing.T) {
 
 func TestAFragmentKeyWithNoValueIsRefused(t *testing.T) {
 	_, err := LoadFragment([]byte("components:\n  - name: web\n    images:\n"), "f.saga-fragment.yaml")
-	if err == nil || !strings.Contains(err.Error(), "line 3: components[0].images has no value") {
+	if err == nil || !strings.Contains(err.Error(), "components[0].images: no value on line 3") {
 		t.Fatalf("err = %v, want the empty key named with its line", err)
 	}
 }

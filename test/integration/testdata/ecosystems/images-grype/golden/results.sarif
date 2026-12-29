@@ -5,8 +5,53 @@
       "automationDetails": {
         "id": "images-grype/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "not-checked"
+              },
+              "level": "warning",
+              "message": {
+                "text": "repositories: controls off: iac, sast, sca, secrets"
+              },
+              "properties": {
+                "component": "images-grype",
+                "controls": [
+                  "iac",
+                  "sast",
+                  "sca",
+                  "secrets"
+                ],
+                "kind": "not-checked"
+              }
+            }
+          ]
+        }
+      ],
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "images-grype",
+            "fields": {
+              "controls": "[\"images\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./images-grype\"]",
+              "repositoryScopes": "[{\"url\":\"./images-grype\"}]",
+              "settings": "{\"images\":{\"grype\":\"26b3426b2593763c\",\"trivy\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "tool": "grype",
             "version": "<cleared>"
@@ -29,20 +74,23 @@
             "text": "A high vulnerability in python package: flask, version 0.12.2 was found in image 127.0.0.1:18080/images-grype:1.0 at: /usr/lib/python3.12/site-packages/Flask-0.12.2.dist-info/METADATA"
           },
           "partialFingerprints": {
-            "primaryLocationLineHash": "c1ff21c8d522ac6832d540695fa4e00af7cba5a90a58b1e45d9df546dd6368e1:1"
+            "primaryLocationLineHash": "fea3caeee788ff2aba2eb041a886e1fd52a87d83e9abf9ba4da32f3d3be500c7:1"
           },
           "properties": {
             "component": "images-grype",
             "control": "images",
+            "fingerprint": "<cleared>",
             "image": "127.0.0.1:18080/images-grype:1.0",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
               "version": "0.12.2"
             },
             "priority": "P1",
+            "scanner": "grype",
             "security-severity": "7",
             "tool": "grype"
           },

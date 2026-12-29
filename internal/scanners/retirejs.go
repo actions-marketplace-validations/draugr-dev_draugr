@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,7 +46,70 @@ func NewRetireJS() plugin.Scanner {
 	)
 	s.cacheVersion = sharedRetireJSVersion.version
 	s.prewarm = sharedRetireJSRepo.warm
+	s.dataState = retireData
+	s.run = retireRun(execArgvInDir)
 	return s
+}
+
+// retireRun runs retire.js and, when it fails, says what retire.js said.
+//
+// retire.js reports a failure in the `errors` array of the JSON it prints on stdout, exits 1, and
+// writes nothing to stderr, so the message built from stderr is Go's `exit status 1` alone. A
+// download that failed and a crash read the same, and neither names the URL or the cause.
+//
+// Offline, it runs only against a local copy of the advisory database. retireJSArgs passes
+// --jsrepo when there is one; without it retire.js downloads the database itself.
+func retireRun(run func(ctx context.Context, dir string, argv []string) ([]byte, error)) func(context.Context, string, []string) ([]byte, error) {
+	return func(ctx context.Context, dir string, argv []string) ([]byte, error) {
+		if netpolicy.Offline() && !slices.Contains(argv, "--jsrepo") {
+			cache := retireCache()
+			where, copyIt := "on this machine", "copy its data folder"
+			if cache != "" {
+				where, copyIt = "in "+cache, "copy "+cache
+			}
+			return nil, fmt.Errorf("retire.js cannot run offline: its advisory database is not %s, and it "+
+				"would download one from GitHub (%s). Scan once on a machine with a network, then %s to "+
+				"this one", where, netpolicy.Because(), copyIt)
+		}
+		out, err := run(ctx, dir, argv)
+		if err == nil {
+			return out, nil
+		}
+		var report struct {
+			Errors []json.RawMessage `json:"errors"`
+		}
+		if json.Unmarshal(out, &report) != nil || len(report.Errors) == 0 {
+			return out, err
+		}
+		said := make([]string, 0, len(report.Errors))
+		for _, e := range report.Errors {
+			said = append(said, retireError(e))
+		}
+		return out, fmt.Errorf("%s (%w)", strings.Join(said, "; "), err)
+	}
+}
+
+// retireError renders one entry of retire.js's `errors` array. A failed download is a sentence,
+// and a filesystem error is Node's error object, `{"code":"ENOENT","syscall":"mkdir","path":…}`,
+// which reads as its code, the call and the path.
+func retireError(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+		Syscall string `json:"syscall"`
+		Path    string `json:"path"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return string(raw)
+	}
+	if obj.Message != "" {
+		return obj.Message
+	}
+	return strings.TrimSpace(strings.Join([]string{obj.Code, obj.Syscall, obj.Path}, " "))
 }
 
 // retireJSRepoWarmer fetches the advisory database once, before the jobs fan out.
@@ -69,7 +133,7 @@ type retireJSRepoWarmer struct {
 	cacheDir func() string
 }
 
-var sharedRetireJSRepo = &retireJSRepoWarmer{run: execArgvInDir, cacheDir: retireCacheDir}
+var sharedRetireJSRepo = &retireJSRepoWarmer{run: retireRun(execArgvInDir), cacheDir: retireCache}
 
 func (w *retireJSRepoWarmer) warm(ctx context.Context) error {
 	w.once.Do(func() {
@@ -173,7 +237,7 @@ func pruneRetireCache(cache string) {
 // copy across.
 func retireJSArgs(dir string, _ plugin.Config) []string {
 	argv := []string{"retire", "--path", dir, "--outputformat", "json", "--exitwith", "0"}
-	cache := retireCacheDir()
+	cache := retireCache()
 	if cache == "" {
 		return argv
 	}
@@ -193,11 +257,19 @@ func retireJSArgs(dir string, _ plugin.Config) []string {
 // directory, in which case retire.js uses its own default rather than the scan failing over a
 // cache location.
 func retireCacheDir() string {
-	root, err := tools.DataRoot()
-	if err != nil {
+	return tools.ScanDataDir("retire")
+}
+
+// retireCache is retireCacheDir, created. retire.js makes the last directory of --cachedir and not
+// its parents, so on a machine where nothing has written under ~/.draugr/data yet every run fails
+// with ENOENT before it reads a file. "" where the directory cannot be made, so retire.js falls back
+// to its own default rather than failing over where it keeps a cache.
+func retireCache() string {
+	dir := retireCacheDir()
+	if dir == "" || os.MkdirAll(dir, 0o750) != nil {
 		return ""
 	}
-	return filepath.Join(root, "retirejs")
+	return dir
 }
 
 // retireReport is the part of retire.js's JSON output Draugr reads.
@@ -206,7 +278,10 @@ type retireReport struct {
 		File    string `json:"file"`
 		Results []struct {
 			Component string `json:"component"`
-			Version   string `json:"version"`
+			// NPMName is the library's package name on npm, where retire.js's advisory repository
+			// records one: "dompurify" for the component it calls "DOMPurify".
+			NPMName string `json:"npmname"`
+			Version string `json:"version"`
 			// Detection is how the library was recognized, "filecontent", "filename", "uri".
 			Detection       string             `json:"detection"`
 			Vulnerabilities []retireVulnerable `json:"vulnerabilities"`
@@ -238,21 +313,24 @@ func parseRetireJS(out []byte, _ string, _ plugin.Config) (sarif.Report, error) 
 	var results []sarif.Result
 	for _, entry := range report.Data {
 		for _, found := range entry.Results {
+			name := retirePackageName(found.Component, found.NPMName)
 			for _, v := range found.Vulnerabilities {
 				level, score, hasScore := retireSeverity(v.Severity)
+				rule := retireRuleID(found.Component, v)
 				results = append(results, sarif.Result{
 					Tool:     "retirejs",
-					RuleID:   retireRuleID(found.Component, v),
+					RuleID:   rule,
+					Aliases:  retireAliases(rule, v),
 					Level:    level,
 					Score:    score,
 					HasScore: hasScore,
-					Message:  retireMessage(found.Component, found.Version, found.Detection, v),
+					Message:  retireMessage(name, found.Version, found.Detection, v),
 					Location: sarif.Location{URI: entry.File},
 					Package: &sarif.Package{
-						Name:         found.Component,
+						Name:         name,
 						Version:      found.Version,
 						FixedVersion: v.Below,
-						PURL:         retirePURL(found.Component, found.Version),
+						PURL:         retirePURL(name, found.Version),
 						Ecosystem:    "npm",
 					},
 				})
@@ -260,6 +338,34 @@ func parseRetireJS(out []byte, _ string, _ plugin.Config) (sarif.Report, error) 
 		}
 	}
 	return sarif.Report{Tool: "retirejs", Results: results}, nil
+}
+
+// retirePackageName is the name a library's findings carry: its npm package name where retire.js
+// gives one, and the component name retire.js identifies it by where it does not.
+//
+// The two differ for libraries named one way in their own banner and another on npm, DOMPurify and
+// dompurify, underscore.js and underscore. The npm name is the one a lockfile scanner reports, so a
+// vendored copy and the installed package carry one package URL and correlation can count their
+// shared flaws once.
+func retirePackageName(component, npmName string) string {
+	if npmName != "" {
+		return npmName
+	}
+	return component
+}
+
+// retireAliases are the advisory's identifiers other than the one the rule id carries: each CVE and
+// the GitHub advisory id, in that order. retire.js lists them together on one entry, so they are its
+// statement that the identifiers name one flaw, and correlation matches another scanner's copy keyed
+// on any of them.
+func retireAliases(rule string, v retireVulnerable) []string {
+	var ids []string
+	for _, id := range append(slices.Clone(v.Identifiers.CVE), v.Identifiers.GitHubID) {
+		if id != "" && id != rule && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // retireRuleID picks the most portable identifier the advisory carries.
@@ -284,8 +390,9 @@ func retireRuleID(component string, v retireVulnerable) string {
 	return "retirejs:" + component + ":below-" + v.Below
 }
 
-// retireMessage says what was found, in which library, and what fixes it.
-func retireMessage(component, version, detection string, v retireVulnerable) string {
+// retireMessage says what was found, in which library, and what fixes it. The library is named as
+// its package is, so the message opens with the subject the report draws from the package.
+func retireMessage(name, version, detection string, v retireVulnerable) string {
 	summary := strings.TrimSpace(v.Identifiers.Summary)
 	if summary == "" {
 		summary = "known vulnerability"
@@ -293,7 +400,7 @@ func retireMessage(component, version, detection string, v retireVulnerable) str
 	// The version to move to goes with the library, before the advisory's own words, the same shape
 	// every other dependency finding takes. A line has to fit a column and the advisory decides how
 	// long its half is, so anything after it is the part that gets cut.
-	subject := fmt.Sprintf("%s %s", component, version)
+	subject := fmt.Sprintf("%s %s", name, version)
 	if v.Below != "" {
 		subject += " → " + v.Below
 	} else {
@@ -312,16 +419,16 @@ func retireMessage(component, version, detection string, v retireVulnerable) str
 	return msg
 }
 
-// retirePURL builds the package URL for a library retire.js named.
+// retirePURL builds the package URL for a library retire.js named, from retirePackageName.
 //
 // npm, because that is the ecosystem retire.js identifies against even for a file that was never
 // installed from it, the vendored copy of jQuery and the npm package are the same library, and
 // saying so is what lets a consumer correlate them.
-func retirePURL(component, version string) string {
-	if component == "" {
+func retirePURL(name, version string) string {
+	if name == "" {
 		return ""
 	}
-	purl := "pkg:npm/" + component
+	purl := "pkg:npm/" + name
 	if version != "" {
 		purl += "@" + version
 	}

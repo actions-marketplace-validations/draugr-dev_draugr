@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,10 +15,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/internal/detect"
+	"github.com/draugr-dev/draugr/internal/enrich"
+	"github.com/draugr-dev/draugr/internal/exploitdata"
 	"github.com/draugr-dev/draugr/internal/git"
 	"github.com/draugr-dev/draugr/internal/netpolicy"
+	"github.com/draugr-dev/draugr/internal/preflight"
+	"github.com/draugr-dev/draugr/internal/registry"
 	sbomgen "github.com/draugr-dev/draugr/internal/sbom"
-	"github.com/draugr-dev/draugr/internal/scanners"
 	"github.com/draugr-dev/draugr/internal/tools"
 	"github.com/draugr-dev/draugr/internal/version"
 	"github.com/draugr-dev/draugr/internal/vexload"
@@ -33,6 +38,7 @@ import (
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/skald"
+	"github.com/draugr-dev/draugr/pkg/tui"
 
 	"github.com/draugr-dev/draugr/internal/english"
 	"github.com/draugr-dev/draugr/internal/scanpolicy"
@@ -62,13 +68,19 @@ type scanOptions struct {
 	// setFlags names the flags the user actually typed. Needed because the descriptor supplies
 	// defaults for the same settings, and a flag with a non-zero default. --epss-threshold is
 	// 0.5, cannot be told apart from an unset one by its value.
-	setFlags        map[string]bool
-	jobs            int
-	format          string
-	template        string
-	templateFile    string
-	noPublish       bool
-	top             int
+	setFlags map[string]bool
+	// limits are --jobs, --limit-tool-threads and --share-workers, with scan.* folded under them.
+	limits        scanpolicy.Limits
+	format        string
+	template      string
+	templateFile  string
+	noPublish     bool
+	requirePolicy bool
+	// policyWait is how long to wait, in all, for the servers' verdict on the published run.
+	policyWait time.Duration
+	top        int
+	// topConfigured is output.top having set top, which chooses a number as --top does.
+	topConfigured   bool
 	noTips          bool
 	components      []string
 	labels          []string
@@ -76,7 +88,17 @@ type scanOptions struct {
 	criticality     []string
 	controls        []string
 	allowScanErrors bool
-	view            string
+	// failOnCaveats is --fail-on-caveats as typed, read only when setFlags says it was passed.
+	failOnCaveats []string
+	// base is --base: the results.sarif of the scan this one is compared against, so the run can
+	// gate on what it reports that the base does not.
+	base string
+	// failOnNew is --fail-on-new as typed, which replaces config.gate.failOnNew for this run.
+	failOnNew string
+	// trustDescriptorChange is --trust-descriptor-change: the digest of the descriptor that decides
+	// the comparison with --base instead of the base's, where this run's is that one.
+	trustDescriptorChange string
+	view                  string
 	// group and compact are the two flags --view replaces, kept so a pipeline written against
 	// them keeps working while it says so.
 	group   string
@@ -91,14 +113,16 @@ type scanOptions struct {
 // made in.
 var scanFlagGroups = []flagGroup{
 	{"What is scanned", []string{"components", "labels", "exposure", "criticality", "controls", "working-tree"}},
-	{"What fails the build", []string{"fail-on", "fail-on-priority", "no-gate", "allow-scan-errors"}},
+	{"What fails the build", []string{
+		"fail-on", "fail-on-priority", "fail-on-caveats", "base", "fail-on-new", "trust-descriptor-change", "no-gate", "allow-scan-errors",
+	}},
 	{"Exploitability data", []string{"kev", "epss", "epss-threshold"}},
 	{"Output", []string{
 		"format", "output", "report", "view", "group", "compact", "evidence", "top",
 		"min-priority", "artifact-min-priority", "template", "template-file", "no-tips",
 	}},
 	{"Caching", []string{"cache-dir", "cache-ttl", "cache-read-only", "cache-require-digest"}},
-	{"Running the scan", []string{"jobs", "allow-effects", "no-publish"}},
+	{"Running the scan", []string{"jobs", "limit-tool-threads", "share-workers", "tool-memory", "allow-effects", "no-publish", "policy", "policy-wait"}},
 }
 
 func newScanCommand() *cobra.Command {
@@ -108,9 +132,12 @@ func newScanCommand() *cobra.Command {
 		Short: "Scan an application described by a Saga (or a directory) and produce a verdict",
 		Long: "Load a Saga descriptor, run the applicable security controls, and produce\n" +
 			"pass/fail evidence. Exits non-zero when the policy verdict is fail.\n\n" +
-			"Zero-config: point it at a directory (or omit the argument to use the current\n" +
-			"one) and Draugr scans that repository with " + ZeroConfigControls("and") + ", no\n" +
-			"Saga required. Write a Saga (or run `draugr init`) when you need more control.\n\n" +
+			"Zero-config: with no Saga, point it at a directory (or omit the argument for the\n" +
+			"current one). Draugr scans that repository with " + ZeroConfigControls() + ",\n" +
+			"plus the controls and scanners `draugr init` would enable for its files, such as\n" +
+			"iac for a Dockerfile or Terraform, and gosec and govulncheck for a go.mod. The\n" +
+			"report's FOUND section lists what it read, and a scanner the tree calls for that\n" +
+			"cannot run here is reported as a not-checked caveat.\n\n" +
 			"Answers you give every time, the cache, scanner builds, how you like the report,\n" +
 			"belong in draugr.config.yaml rather than on this command line. `draugr config show`\n" +
 			"prints what is in effect and where each setting came from.",
@@ -130,20 +157,35 @@ func newScanCommand() *cobra.Command {
 			"fix without committing. The result is not reproducible and the report says so")
 	cmd.Flags().BoolVar(&opts.noGate, "no-gate", false,
 		"report the verdict but exit 0 on a fail, for producing a report to compare later, "+
-			"where `draugr diff` is the gate")
+			"where draugr diff is the gate")
 	cmd.Flags().StringVar(&opts.failOn, "fail-on", "",
 		"what fails the gate: a priority band (P1-P4, the default is P1) or a severity "+
 			"(critical, high, medium, low)")
 	cmd.Flags().StringVar(&opts.failOnPriority, "fail-on-priority", "",
 		"deprecated: write the band in --fail-on, which takes either vocabulary")
 	_ = cmd.Flags().MarkDeprecated("fail-on-priority", "use --fail-on, which takes a band or a severity")
+	// The kinds come from saga.CaveatKinds, the list the flag is checked against, so a new kind is
+	// offered here the moment the descriptor accepts it.
+	cmd.Flags().StringSliceVar(&opts.failOnCaveats, "fail-on-caveats", nil,
+		"kinds of caveat that fail the run as an error does: "+strings.Join(namesOf(saga.CaveatKinds), ", ")+
+			", or none; overrides config.gate.failOnCaveats")
+	cmd.Flags().StringVar(&opts.base, "base", "",
+		"the `results.sarif` of the scan to compare against; a finding this scan reports and the "+
+			"base does not is new, and config.gate.failOnNew or --fail-on-new judges it")
+	cmd.Flags().StringVar(&opts.failOnNew, "fail-on-new", "",
+		"the gate on new findings: a priority band (P1-P4) or a severity (critical, high, medium, "+
+			"low); overrides config.gate.failOnNew")
+	cmd.Flags().StringVar(&opts.trustDescriptorChange, "trust-descriptor-change", "",
+		"`digest` of the descriptor that decides the comparison in place of the base's; a comparison "+
+			"held to its base prints it")
 	cmd.Flags().BoolVar(&opts.evidence, "evidence", false,
 		"also print what stands behind the verdict: tool provenance, what each control measured "+
 			"against, the scanned revision, and what the run cost")
 	cmd.Flags().StringVar(&opts.view, "view", string(report.ViewFindings),
 		"what the report shows: `findings` (a block each: what it is, what is known about it, and "+
-			"where), actions (a row per thing to do) or compact (one line each; in json and sarif, "+
-			"no indentation and no rule prose)")
+			"where), actions (a row per thing to do), compact (one line each; in json and sarif, "+
+			"no indentation and no rule prose) or verdict (the verdict, the count in each band and "+
+			"where the reports went, naming no finding; the console only)")
 	cmd.Flags().StringVar(&opts.group, "group", "",
 		"deprecated: --view findings or --view actions")
 	_ = cmd.Flags().MarkDeprecated("group", "use --view, which also covers what --compact did")
@@ -159,11 +201,24 @@ func newScanCommand() *cobra.Command {
 			"--min-priority alone narrows only what is printed, because a file that silently "+
 			"omits findings is read as a scan that did not find them")
 	cmd.Flags().StringSliceVar(&opts.allowEffects, "allow-effects", nil,
-		"accept scanner effects for this run (mutate, privilege); config.allowEffects is the reviewed equivalent")
+		"accept scanner effects for this run ("+saga.EffectKindList()+"); config.allowEffects is the reviewed equivalent")
 	cmd.Flags().StringVar(&opts.kevFile, "kev", "", "CISA KEV catalog: a file path, or `auto`/`cache` to read ~/.draugr/feeds. A CVE on it is escalated to critical")
-	cmd.Flags().StringVar(&opts.epssFile, "epss", "", "FIRST EPSS scores: a file path, or `auto`/`cache` to read ~/.draugr/feeds. A CVE at/above --epss-threshold is bumped one band")
-	cmd.Flags().Float64Var(&opts.epssThreshold, "epss-threshold", 0.5, "EPSS probability (0-1) that triggers a severity bump")
-	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 0, "max scan jobs to run in parallel (0 = auto, one per CPU); reported as stats.concurrency")
+	cmd.Flags().StringVar(&opts.epssFile, "epss", "", "FIRST EPSS scores: a file path, or `auto`/`cache` to read ~/.draugr/feeds. A CVE at/above --epss-threshold is bumped one level")
+	cmd.Flags().Float64Var(&opts.epssThreshold, "epss-threshold", exploitdata.DefaultThreshold, "EPSS probability (0-1) that triggers a severity bump")
+	cmd.Flags().IntVarP(&opts.limits.Jobs, scanpolicy.JobsFlag, "j", 0,
+		"max scan jobs to run in parallel (0 = auto, one per CPU or per 2 GiB of memory, whichever is fewer); reported as stats.concurrency (also scan.jobs in draugr.config.yaml)")
+	cmd.Flags().BoolVar(&opts.limits.LimitToolThreads, scanpolicy.LimitToolThreadsFlag, false,
+		"hold each tool's threads and Go build processes to its job's share of the parallelism bound "+
+			"(half the CPUs or one per 4 GiB of memory, whichever is fewer), for less memory and a slower run; "+
+			"each tool otherwise sizes itself to the machine (also scan.limitToolThreads in draugr.config.yaml)")
+	cmd.Flags().BoolVar(&opts.limits.ShareWorkers, scanpolicy.ShareWorkersFlag, false,
+		"hold Semgrep's analysis processes and Trivy's files in flight to each job's share of the parallelism bound, "+
+			"for less memory and CPU and a slower run where a long Semgrep job starts beside many short ones; "+
+			"implies --limit-tool-threads (also scan.shareWorkers in draugr.config.yaml)")
+	cmd.Flags().StringVar(&opts.limits.ToolMemory, scanpolicy.ToolMemoryFlag, "",
+		"stop a tool once it and the processes it starts use more than this much resident memory, such as 8GiB, "+
+			"failing its control and keeping the rest of the scan; Linux only, no bound by default "+
+			"(also scan.toolMemory in draugr.config.yaml)")
 	cmd.Flags().StringVar(&opts.format, "format", "console",
 		"what to print: "+strings.Join(report.StreamFormats, ", "))
 	// Built from the registry, not restated. --format already does this; --report listed its
@@ -174,8 +229,15 @@ func newScanCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.template, "template", "", "inline Go text/template (with --format template)")
 	cmd.Flags().StringVar(&opts.templateFile, "template-file", "", "Go text/template file (with --format template)")
 	cmd.Flags().BoolVar(&opts.noPublish, "no-publish", false, "skip the Saga's configured publishers (still writes -o artifacts and stdout)")
-	cmd.Flags().IntVar(&opts.top, "top", 10, "console: max findings to list in the ranked table (0 = all)")
-	cmd.Flags().BoolVar(&opts.noTips, "no-tips", false, "suppress the console's contextual tips (also DRAUGR_NO_TIPS)")
+	cmd.Flags().BoolVar(&opts.requirePolicy, "policy", false,
+		"require the organization's policy check against the draugr-api server the descriptor publishes to; "+
+			"not being able to check it is then an error")
+	cmd.Flags().DurationVar(&opts.policyWait, "policy-wait", publish.DefaultPolicyWait,
+		"total time to wait for the draugr-api servers' policy verdict on the published run; a verdict not decided by then "+
+			"is named on the POLICY line, and is an error under --policy (0 = do not wait)")
+	cmd.Flags().IntVar(&opts.top, "top", 10, "console: max rows in the ranked table; findings of one rule share a row (0 = every finding, one row each)")
+	cmd.Flags().BoolVar(&opts.noTips, "no-tips", false,
+		"suppress the console's contextual tips and progress line (also DRAUGR_NO_TIPS, or output.tips: false in draugr.config.yaml)")
 	cmd.Flags().StringSliceVar(&opts.components, "components", nil,
 		"scan only these components; the verdict says what it covered")
 	cmd.Flags().StringSliceVar(&opts.labels, "labels", nil,
@@ -201,32 +263,62 @@ func newScanCommand() *cobra.Command {
 
 // runScan executes the full pipeline: describe → plan → scan → aggregate → judge → report.
 // target is a Saga file, a directory to scan zero-config, or "" for the current directory.
+// scanInstallOffer is the offer a scan makes before it runs. A variable so tests can answer it.
+var scanInstallOffer = defaultInstallOffer()
+
 func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.Registry, w io.Writer) error {
-	resolved, synthesized, err := scanResolved(target)
+	// Refused before the descriptor is read. An effect no scanner declares accepts nothing, so the
+	// run would proceed without the effect it was meant to accept and report.json would still list
+	// the typo as allowed.
+	if err := errors.Join(saga.CheckEffects("--allow-effects", opts.allowEffects)...); err != nil {
+		return err
+	}
+	resolved, detected, err := scanResolved(target)
 	if err != nil {
 		return err
 	}
+	// The reports this run writes are its own output. Written inside a repository it scans, they
+	// are not work the scan left out, and counting them would say so.
+	ctx = git.WithOwnOutput(ctx, opts.outputDir)
 	model := resolved.Model
-	if synthesized {
+	if detected.isSynthesized() {
 		// To stderr so it never pollutes a machine-readable stdout format (json/sarif).
-		// Only reachable when the directory has no descriptor, which is what makes suggesting one
-		// safe: the same words printed over a descriptor that exists tell the reader to create a
-		// file they already have.
 		// Names the shape rather than one filename: a reader whose file is called `web.saga.yaml`
 		// would otherwise read "no draugr.saga.yaml here" as a filename mismatch and rename it,
 		// when the real answer is that the file is somewhere else.
-		_, _ = fmt.Fprintf(os.Stderr, "No *.saga.yaml here, scanning %s with controls: "+ZeroConfigControls("")+".\n"+
-			"(run `draugr init` to scaffold one you can customize)\n\n", model.Components[0].Repositories[0].URL)
+		_, _ = io.WriteString(os.Stderr, zeroConfigNotice(model))
+	}
+	if detected != nil {
+		writeUnreadRepositories(os.Stderr, detected.result)
+	}
+	rootLocalRepositories(ctx, model)
+	// Refused before anything runs, as validate refuses it: an exclusion naming a line matches no
+	// finding, and a run that went ahead would count the finding its author believes is set aside.
+	if err := checkExclusionLines(ctx, model); err != nil {
+		return err
 	}
 	// Organization defaults are merged *underneath* the descriptor, so the engine sees one
 	// effective Saga and nothing downstream has to know there were two files. Merged after the
 	// descriptor has been validated on its own, so an error still names what the author wrote.
-	cfg, err := applyConfigDefaults(ctx, model)
+	cfg, supplied, err := applyConfigDefaults(ctx, model)
 	if err != nil {
 		return err
 	}
+	// The merged digest is taken over those defaults, so each file that supplied one is a source of
+	// the descriptor that ran, and the report says which settings came from it.
+	for _, c := range supplied {
+		resolved.AddConfig(c.source, c.settings)
+	}
+	// The descriptor, its fragments and the configuration files say how to scan, and are not code
+	// the scan reads. Uncommitted, as the descriptor `draugr init` just wrote is, they are no file
+	// the scan left out.
+	ctx = git.WithOwnInputs(ctx, localSources(resolved.Sources)...)
 	cacheOptionsFrom(&opts, cfg.Cache)
 	outputOptionsFrom(&opts, cfg.Output)
+	opts.limits.Configure(cfg.Scan, opts.setFlags)
+	// After the defaults are merged, so a deprecated setting the configuration file supplied is named
+	// as well as one the descriptor wrote.
+	writeDescriptorWarnings(os.Stderr, reg, model)
 
 	// Validated before anything runs, and against this descriptor. A misspelled name matches
 	// nothing, scans nothing, and passes. The "we did not look" verdict the scope is otherwise
@@ -240,18 +332,51 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 	}
 	// Resolved once, here, where the descriptor is: everything downstream reads what was left out
 	// off the scope rather than needing the descriptor again. A rendered report knows what ran,
-	// not what was declared.
+	// not what was declared. The request is kept too, for what is keyed on it.
+	requested := scope
 	scope = scope.Resolve(*model)
+	// Before the checks below and the scanners, so a person at a terminal who is missing a scanner
+	// can install it and get the scan they asked for rather than one with controls marked ERROR.
+	scanInstallOffer.run(ctx, reg, model, scope, cfg)
+	// With the offer answered, a scanner the tree chose that still cannot run here is turned off and
+	// named as a caveat, rather than failing a control nobody configured. Looked up on the PATH the
+	// offer looked on, so the two cannot disagree about what is installed.
+	var unexamined []report.Unexamined
+	var found []report.Found
+	if detected != nil {
+		unexamined = detected.turnOffUnrunnable(reg, scope, scanInstallOffer.lookPath)
+		found = detected.found(reg)
+	}
 
 	minPriority, err := validatePriority("--min-priority", opts.minPriority)
 	if err != nil {
 		return err
 	}
+	if opts.artifactMinPriority, err = validatePriority("--artifact-min-priority", opts.artifactMinPriority); err != nil {
+		return err
+	}
 	// Before the scan, not after. A typo discovered once the scanners have finished is a wasted
 	// pipeline minute for a mistake that was visible on the command line.
-	failOn, failOnPriority, err := resolveGate(opts.failOn, opts.failOnPriority, model.Config.Gate)
+	// The gate as this run reads it: a per-control threshold for a control --controls leaves out
+	// decides nothing here, so it neither refuses the flag nor changes the run's gate.
+	gate := scanpolicy.GateForControls(model.Config.Gate, scope.Controls)
+	failOn, failOnPriority, err := resolveGate(opts.failOn, opts.failOnPriority, gate)
 	if err != nil {
 		return err
+	}
+	failOnCaveats, caveatSetting, err := resolveFailOnCaveats(opts.failOnCaveats, opts.setFlags["fail-on-caveats"], model.Config.Gate)
+	if err != nil {
+		return err
+	}
+	// The gate on new findings and the base it compares against, both read before the scan: a
+	// mistyped threshold, a base that names no file and a base of another scope are all visible
+	// now, and each would otherwise be learned once the scanners had finished.
+	againstBase, err := newBaseGate(opts, model.Config.Gate, scope)
+	if err != nil {
+		return err
+	}
+	if !opts.noGate {
+		againstBase.noteUnapplied(os.Stderr)
 	}
 	// Before the scanners run, because the answer does not depend on what they find and a wasted
 	// pipeline is a poor way to learn that the gate was never going to fire.
@@ -259,8 +384,10 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 	// Not under --no-gate. Refusing a run because its gate cannot fire, on the flag that exists to
 	// stop the gate deciding anything, is the check arguing with the person who already answered
 	// it. `draugr diff` gating the pair either side of it is the ordinary case.
+	//
+	// To stderr, so a json or sarif report on stdout stays one document a pipeline can parse.
 	if !opts.noGate {
-		if err := reportUnreachableGate(w, model, failOnPriority); err != nil {
+		if err := reportUnreachableGate(os.Stderr, model, failOnPriority); err != nil {
 			return err
 		}
 	}
@@ -274,18 +401,61 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 		if err := checkReportNames(model); err != nil {
 			return err
 		}
+		// A credential the environment does not let the descriptor name, or a server it does not
+		// let the descriptor choose, refuses the publisher. Said now rather than once every scanner
+		// has finished. Offline, a publisher that would deliver off this machine is held rather than
+		// run, so its credential is not asked for.
+		deliver, _ := publish.HeldOffline(model.Config.Publishers)
+		for _, cfg := range deliver {
+			if err := publish.CheckCredential(cfg); err != nil {
+				return fmt.Errorf("no scanner ran: %w", err)
+			}
+		}
 	}
-	settings := exploitSettings(opts, model.Config.Exploitability)
-	// The same limit governs every cached feed, including the Go vulnerability database
-	// govulncheck reads, which a scanner cannot see in the descriptor for itself.
-	scanners.SetFeedMaxAge(settings.maxAge)
-	expl, feedProv, err := loadExploitSource(ctx, settings)
+	// The organization's policy, before any tool runs, so a refused run costs nothing. Asked where
+	// the run will be published, or where --policy demands it: a scan with --no-publish, the diff
+	// workflow's two sides among them, is judged nowhere and would spend the token's allowance for
+	// nothing.
+	var orgPolicy *skald.PolicyCheck
+	if !opts.noPublish || opts.requirePolicy {
+		held := ""
+		if netpolicy.Offline() {
+			held = policyOffline
+		}
+		orgPolicy, err = checkOrgPolicy(ctx, model, resolved.Effective(), held)
+		if err != nil {
+			return err
+		}
+		if opts.requirePolicy {
+			if err := requirePolicy(orgPolicy); err != nil {
+				return err
+			}
+		}
+		if orgPolicy != nil && orgPolicy.Outcome == skald.PolicyRefuse {
+			// Where a person reads it. A machine format on stdout stays one parseable document, and
+			// the error below is what a pipeline acts on.
+			out := w
+			if opts.format != "" && opts.format != "console" {
+				out = os.Stderr
+			}
+			report.WritePolicyRefused(out, tui.For(out), model.ProjectName(), model.Release.Version, orgPolicy)
+			return fmt.Errorf("the organization's policy refuses this run: %s", refusedRules(orgPolicy))
+		}
+	}
+	// Through LogWriter: the dependency-health lookup runs mid-scan, while the progress line is
+	// drawn, and its warning would otherwise land on the end of that line.
+	enrichment, err := enrich.Load(ctx, exploitSettings(opts, model.Config.Exploitability),
+		model.Config.DependencyHealth, LogWriter(os.Stderr))
 	if err != nil {
 		return err
 	}
+	feedProv := enrichment.Feeds
 
-	if opts.jobs < 0 {
-		return fmt.Errorf("--jobs must be >= 0 (0 = auto, one per CPU)")
+	if opts.limits.Jobs < 0 {
+		return fmt.Errorf("--jobs must be >= 0 (0 = auto)")
+	}
+	if err := opts.limits.Check(opts.setFlags); err != nil {
+		return err
 	}
 	if opts.top < 0 {
 		return fmt.Errorf("--top must be >= 0 (0 = show all)")
@@ -294,21 +464,14 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 		return err
 	}
 
-	// Empty until the scan has found packages to ask about; see dependencyHealth.
-	health, healthOpts := dependencyHealth(model.Config.DependencyHealth, os.Stderr)
-
-	eopts := []engine.Option{
-		engine.WithPrioritization(scanpolicy.PrioritizerWith(expl, health)),
-		// Beside the prioritizer, because they describe the same decision from two sides: what
-		// it did, and what it had to work from. A run that enriched without saying what it
-		// consulted produces evidence nobody can check the ranking against.
-		engine.WithConsulted(append(expl.Consulted(), health.Consulted()...)),
+	eopts := append(enrichment.Options,
 		engine.WithSBOM(sbomgen.New()),
 		// So a cache entry names the commit it describes rather than a branch that has moved
 		// under it. One `ls-remote` per repository, against the server a clone would use anyway,
 		// and only when caching is on.
 		engine.WithRevisionResolver(git.ResolveRevision),
 		engine.WithTreeResolver(git.ResolveTree),
+		engine.WithModuleResolver(git.ModuleRoots),
 		// Name a local checkout by the repository it came from, so a scan here and a scan in a
 		// pipeline recognize each other as one source rather than two.
 		engine.WithRemoteResolver(func(path string) string {
@@ -317,8 +480,11 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 			}
 			return git.RemoteURL(context.Background(), path)
 		}),
-	}
-	eopts = append(eopts, healthOpts...)
+		// So an image a registry refused says whether this machine has a login for it, read where
+		// the scanners read one.
+		engine.WithRegistryCredentials(registry.HasCredential),
+		engine.WithLocalImages(preflight.LookInDaemon),
+	)
 	if netpolicy.Offline() {
 		eopts = append(eopts, engine.WithoutPrewarm())
 	}
@@ -343,9 +509,7 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 		}
 		eopts = append(eopts, engine.WithCache(c))
 	}
-	if opts.jobs > 0 {
-		eopts = append(eopts, engine.WithConcurrency(opts.jobs))
-	}
+	eopts = append(eopts, opts.limits.Options()...)
 	// Drawn on stderr so a report on stdout stays a report, and only for somebody watching one.
 	progress := newProgressLine(os.Stderr, opts)
 	if progress != nil {
@@ -363,11 +527,11 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 	}
 
 	// One checkout per repository for this run, shared by every scanner that asks for the same one.
-	// Owned by the invocation rather than the engine: the lifetime is this run's, and pkg/engine
-	// orchestrates targets in general. It should not learn about git to make repositories cheaper.
+	// Owned by the invocation rather than the engine: no checkout outlives this run. The engine
+	// declares which jobs will read each one, so each is removed when the last of them is done.
 	pool := git.NewPool()
 	defer pool.Close()
-	ctx = git.WithPool(ctx, pool)
+	ctx = opts.limits.Context(git.WithPool(ctx, pool))
 
 	// The error is deliberately not logged here. Every failure it joins is also recorded against a
 	// control in run.ScanErrors, a planning failure against a pseudo-control precisely so it has
@@ -388,22 +552,42 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 	for name, cr := range run.Controls {
 		reports[name] = cr.Report
 	}
-	perControl, perControlBand := scanpolicy.GateThresholds(model.Config.Gate)
-	policy := norn.Policy{
-		FailOn:         failOn,
-		PerControl:     perControl,
-		FailOnPriority: failOnPriority,
-		PerControlBand: perControlBand,
-	}
+	policy := scanpolicy.Policy(failOn, failOnPriority, gate)
 	verdict := policy.Evaluate(reports)
 	components, unattributed := componentVerdicts(policy, model, reports, scope, run.Stats.Unscanned)
+	// Compared before the report is built, so every document the run writes or publishes states the
+	// gate on new findings beside the verdict rather than leaving it to a later command.
+	compared, err := againstBase.compare(run)
+	if err != nil {
+		return err
+	}
+	// A run given a --base and a gate on new findings is judged on its change, as `draugr diff` judges
+	// a pair of scans: the gate on new findings gives the verdict, and the whole run's outcome against
+	// its own gate is recorded and decides nothing. The reasons below that a run fails whatever its
+	// findings say still apply.
+	var wholeRun norn.Verdict
+	if againstBase.judges(compared) {
+		wholeRun, verdict.Verdict = verdict.Verdict, norn.Pass
+		if compared.tripped > 0 || compared.result.Held.Fails() {
+			verdict.Verdict = norn.Fail
+		}
+	}
 	// A control that couldn't run didn't find nothing. It found out nothing. Reporting that as a
 	// pass makes the gate a false negative exactly when it matters: in CI, where a scanner failing
 	// to provision is the common case and the warning scrolls past unread.
 	unwaived, waived := splitScanErrors(run.ScanErrors)
 	incomplete := len(unwaived) > 0 || (len(waived) > 0 && !opts.allowScanErrors)
+	// gateFails is whether the run fails on its findings or its organization's policy, kept apart from
+	// the verdict a scan that did not finish also fails. A run that fails both ways names both when it
+	// exits, and accepting the partial results changes its outcome only where this is false.
+	gateFails := verdict.Verdict == norn.Fail
 	if incomplete {
 		verdict.Verdict = norn.Fail
+	}
+	// A setting in force that the descriptor breaks fails the gate, whatever the findings say.
+	if orgPolicy != nil && orgPolicy.Outcome == skald.PolicyFail {
+		verdict.Verdict = norn.Fail
+		gateFails = true
 	}
 
 	format := opts.format
@@ -432,7 +616,7 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 		Run:         run,
 		Verdict:     verdict,
 		MinPriority: minPriority,
-		TopN:        fixFirstLimit(opts.top),
+		TopN:        topN(&opts),
 		Evidence:    opts.evidence,
 		// Built from the same policy the verdict came from, so the report cannot describe a gate
 		// the run did not use.
@@ -442,19 +626,40 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 			FailOnPriority: policy.FailOnPriority,
 			PerControlBand: policy.PerControlBand,
 			Disabled:       opts.noGate,
+			FailOnNew:      againstBase.setting(),
+			FailOnNewFrom:  againstBase.from,
+			DeclaredNew:    declaredNew(model.Config.Gate),
+			HeldToBase:     againstBase.gate.Base != "",
+			HeldNotes:      compared.result.Held.Notes(),
+			New:            compared.findings,
+			BasePath:       againstBase.basePath,
+			WholeRun:       wholeRun,
 		},
-		View:      report.View(opts.view),
-		Uncovered: uncoveredFor(model),
+		Change:     againstBase.view(compared),
+		View:       report.View(opts.view),
+		Uncovered:  uncoveredFor(model),
+		Unexamined: unexamined,
+		Found:      found,
 		Suggestions: scanSuggestions(tipContext{
 			model: model, run: run, verdict: verdict, opts: &opts, tools: builds,
+			noDescriptor: detected.isSynthesized(),
 		}),
-		// With nothing declared, every component is read as public and critical, so the bands rank
-		// severity alone. The report says so beside the counts rather than leaving a reader to
-		// take a ranking as a statement about their application.
+		ReportsDir: opts.outputDir,
+		// Only where a file publisher will write: -o names its own folder, and --no-publish runs none.
+		PublishedSARIF: publishedSARIF(opts.outputDir == "" && !opts.noPublish, model.Config.Publishers),
+		Reports:        reportFormats(&opts),
+		// With nothing declared, every component is read as public and critical. The report says so
+		// beside the counts rather than leaving a reader to take a ranking as a statement about their
+		// application.
 		Unclassified:         !usesRiskClassification(model),
+		NoDescriptor:         detected.isSynthesized(),
 		Components:           components,
 		Scope:                reportScope(scope),
+		Requested:            requested,
+		Incomplete:           incomplete,
+		Labels:               componentLabels(model),
 		UnattributedFindings: unattributed,
+		AcceptedErrors:       len(waived) > 0 && opts.allowScanErrors,
 		Exploitability:       feedProv,
 		Tools:                builds,
 		Repositories:         report.RepositoriesFrom(run),
@@ -463,11 +668,63 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 		// gone when the process exits: a platform reading the report can see which controls ran
 		// and not what enabled them, and can see a repository and not which pipeline scanned it.
 		Descriptor: skald.DescriptorFrom(resolved),
+		Policy:     orgPolicy,
 		CI:         detectedCI(model.Config.CI),
 		// Stamped so a rendered report can say when it ran and what produced it. A report
 		// offered as evidence has to answer both, and only the CLI knows either.
 		Generated: time.Now(),
 		Version:   reportVersion(),
+		Commit:    buildCommit(),
+		// The repository code scanning files the run under is the one Draugr runs in, so an image is
+		// placed only where a file in it declares the image.
+		Declared: report.ImageDeclarations(model, git.RepositoryPaths(ctx, ".")),
+	}
+	// A caveat of a kind the gate lists fails the run as an error does, and is accepted the way an
+	// error is. Decided once the report data exists, because a caveat is read off the same data the
+	// report prints, so the two cannot disagree about which ones there were.
+	data.FailOnCaveats, data.FailOnCaveatsFrom = failOnCaveats, caveatSetting
+	failedCaveats := report.FailedCaveats(data)
+	if len(failedCaveats) > 0 {
+		markCaveatComponents(data.Components, failedCaveats)
+		if opts.allowScanErrors {
+			data.AcceptedErrors = true
+		} else {
+			incomplete = true
+			data.Incomplete = true
+			verdict.Verdict = norn.Fail
+			data.Verdict = verdict
+		}
+	}
+	// The run goes to the draugr-api servers before anything is rendered. A server judges a rule over
+	// findings only once they arrive, and what it decides is a reason the run fails, so it has to be
+	// known before the console, the artifacts and the other publishers say what happened.
+	//
+	// Held rather than returned: a run that both failed its gate and could not publish is two
+	// facts, and the gate is the one the command exists to report. Returning here named the
+	// publisher as the outcome and never mentioned the verdict, which sends a reader to fix a
+	// token when what actually happened is that the build should not ship.
+	var publishErr error
+	if !opts.noPublish {
+		var got publish.Judged
+		got, publishErr = publish.Judge(ctx, model.Config.Publishers, data, opts.policyWait)
+		// Before anything renders, so the console and the reports written below name where it went.
+		data.Published = got.Runs
+		judged := got.Check
+		// The pre-flight asked the same servers, so it is never nil where a server judged the run.
+		if judged != nil && orgPolicy != nil {
+			orgPolicy.Run = judged
+			if judged.Fails() {
+				verdict.Verdict = norn.Fail
+				data.Verdict = verdict
+				gateFails = true
+			}
+		}
+		// The publishers delivering after the console, named so the verdict view can say where the
+		// findings it leaves out went. Offline, the ones held say so themselves.
+		later, _ := publish.HeldOffline(publish.ExceptAPI(model.Config.Publishers))
+		for _, cfg := range later {
+			data.Publishing = append(data.Publishing, publish.Destination(cfg))
+		}
 	}
 	if format == "template" {
 		art, err := report.Build(saga.ReportConfig{
@@ -493,41 +750,40 @@ func runScan(ctx context.Context, target string, opts scanOptions, reg *engine.R
 			return err
 		}
 	}
-	// Deliver each publisher's reports (Saga config.publishers).
-	// --no-publish suppresses this so a caller (e.g. the diff workflow, which scans both sides
-	// of a PR) can produce artifacts without triggering side effects like a code-scanning upload.
-	//
-	// Held rather than returned: a run that both failed its gate and could not publish is two
-	// facts, and the gate is the one the command exists to report. Returning here named the
-	// publisher as the outcome and never mentioned the verdict, which sends a reader to fix a
-	// token when what actually happened is that the build should not ship.
-	var publishErr error
+	// Deliver each remaining publisher's reports (Saga config.publishers), with the servers' verdict
+	// in them. --no-publish suppresses this so a caller (e.g. the diff workflow, which scans both
+	// sides of a PR) can produce artifacts without triggering side effects like a code-scanning
+	// upload.
 	if !opts.noPublish {
-		publishErr = publish.Run(ctx, model.Config.Publishers, data)
+		publishErr = errors.Join(publishErr, publish.Run(ctx, publish.ExceptAPI(model.Config.Publishers), data))
 	}
 
 	if incomplete {
-		// Distinct from a policy failure: nothing was necessarily found, the scan just didn't
-		// finish. Saying so is the difference between a bug report and a shrug.
-		//
-		// The flag is only offered when it would actually help. Recommending it for a planning failure
-		// sent readers to a green PASS over a scan that had checked nothing, the flag accepts a scanner
-		// that failed, and there was no scanner.
-		if len(unwaived) > 0 {
-			return alsoPublish(fmt.Errorf("scan incomplete: %s could not run. "+
-				"--allow-scan-errors does not apply: it accepts a failed scanner, and no scanner ran",
-				strings.Join(unwaived, ", ")), publishErr)
+		// A run that fails its gate as well fails whatever is accepted, so the gate leads and the flag
+		// that accepts partial results is not offered: following it would only fail the run again on
+		// a reason the message never gave. --no-gate takes the gate's exit away, so it leaves the scan
+		// error the run's only reason.
+		var gate error
+		if gateFails && !opts.noGate {
+			gate = againstBase.failure(compared, orgPolicy)
 		}
-		return alsoPublish(fmt.Errorf("scan incomplete: %s could not run "+
-			"(use --allow-scan-errors to accept partial results)",
-			strings.Join(waived, ", ")), publishErr)
+		return alsoPublish(incompleteError(gate, unwaived, waived, failedCaveats, caveatSetting, opts.allowScanErrors), publishErr)
 	}
 	// --no-gate suppresses the *verdict's* exit code only. A scan that could not run still fails,
 	// above: the flag says "I am producing a report to compare later, and the comparison is the
 	// gate", not "ignore whatever happened". `|| true` in a pipeline cannot tell the two apart, and
 	// swallows the scan error that leaves no report for the diff to read.
+	//
+	// On a run the gate on new findings judged, the verdict is that gate's, and the message names
+	// the organization's policy beside it where that failed too. report.json states the whole run's
+	// outcome either way.
 	if verdict.Verdict == norn.Fail && !opts.noGate {
-		return alsoPublish(fmt.Errorf("policy verdict: fail"), publishErr)
+		return alsoPublish(againstBase.failure(compared, orgPolicy), publishErr)
+	}
+	if opts.requirePolicy {
+		if err := requireRunPolicy(orgPolicy, opts.policyWait); err != nil {
+			return alsoPublish(err, publishErr)
+		}
 	}
 	return publishErr
 }
@@ -564,15 +820,29 @@ func resolveView(opts *scanOptions) error {
 	case opts.group != "":
 		return fmt.Errorf("--group %q is not action or none; --view replaces it", opts.group)
 	}
-	switch report.View(opts.view) {
 	// Empty is unset rather than mistyped: a caller building the options directly, or a test, gets
 	// the same default the flag does rather than an error about a flag it never set.
-	case "", report.ViewFindings, report.ViewActions, report.ViewCompact:
-		return nil
-	default:
-		return fmt.Errorf("--view %q is not %s, %s or %s", opts.view,
-			report.ViewFindings, report.ViewActions, report.ViewCompact)
+	var names []string
+	for _, v := range report.Views() {
+		if opts.view == "" || report.View(opts.view) == v {
+			return nil
+		}
+		names = append(names, string(v))
 	}
+	return fmt.Errorf("--view %q is not %s or %s", opts.view,
+		strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
+}
+
+// topChosen reports whether --top or output.top chose how many rows to list.
+func (o *scanOptions) topChosen() bool { return o.setFlags["top"] || o.topConfigured }
+
+// topN is report.Data.TopN for this run: 0 where neither --top nor the configuration chose a
+// number, so each view applies its own default, ten findings or three actions per list.
+func topN(opts *scanOptions) int {
+	if !opts.topChosen() {
+		return 0
+	}
+	return fixFirstLimit(opts.top)
 }
 
 // fixFirstLimit maps the --top flag to report.Data.TopN: 0 (show all) becomes -1, and any
@@ -585,7 +855,8 @@ func fixFirstLimit(top int) int {
 }
 
 // validatePriority validates and upper-cases a priority-band flag value. Empty is allowed
-// (feature disabled); flag names the flag for the error message.
+// (feature disabled); flag names the flag for the error message, which takes the shape of the
+// --fail-on refusal so a band mistyped in either flag reads the same.
 func validatePriority(flag, v string) (string, error) {
 	if v == "" {
 		return "", nil
@@ -595,7 +866,7 @@ func validatePriority(flag, v string) (string, error) {
 	case prioritization.P1, prioritization.P2, prioritization.P3, prioritization.P4:
 		return up, nil
 	default:
-		return "", fmt.Errorf("invalid %s %q (want one of P1, P2, P3, P4)", flag, v)
+		return "", fmt.Errorf("%s: %q is not a priority band (%s)", flag, v, strings.Join(saga.Priorities, ", "))
 	}
 }
 
@@ -637,21 +908,28 @@ func criticalities(vals []string) []saga.Criticality {
 // another. The renderers a person reads turn it into a label themselves.
 func reportVersion() string { return strings.TrimPrefix(version.Version, "v") }
 
-// buildRef is the Draugr that produced a report, for the documents that record it.
-//
-// The commit as well as the version, because a version alone does not identify a development
-// build and those are what most runs of an unreleased change are.
-func buildRef() *skald.Build {
-	b := &skald.Build{Version: reportVersion()}
-	if version.Commit != "" && version.Commit != "none" {
-		b.Commit = version.Commit
+// buildCommit is the commit the binary was built from, or "" when the build was not stamped.
+func buildCommit() string {
+	if version.Commit == "none" {
+		return ""
 	}
-	return b
+	return version.Commit
 }
 
 // defaultArtifacts is what -o writes when --report says nothing: the two a pipeline already
 // depends on.
 var defaultArtifacts = []string{"json", "sarif"}
+
+// reportFormats is what -o writes on this run, and nil where the run writes no report files.
+func reportFormats(opts *scanOptions) []string {
+	switch {
+	case opts.outputDir == "":
+		return nil
+	case len(opts.reports) == 0:
+		return defaultArtifacts
+	}
+	return opts.reports
+}
 
 // declaredBand is the priority band the artifacts were asked to be narrowed to, or "" for the
 // complete set.
@@ -697,6 +975,7 @@ func writeArtifacts(dir string, formats []string, data report.Data, release saga
 	if len(formats) == 0 {
 		formats = defaultArtifacts
 	}
+	data = data.Filed()
 
 	for _, format := range formats {
 		name := report.Filename(format)
@@ -714,10 +993,8 @@ func writeArtifacts(dir string, formats []string, data report.Data, release saga
 			if err := writeTo(filepath.Join(dir, name), func(w io.Writer) error {
 				// Named, because a document with no project in it is one a platform files under nothing. And
 				// there is no release name left for it to be recovered from.
-				prov := data.JSONProvenance()
-				prov.Gate, prov.Build = data.GateForReport(), buildRef()
 				return skald.RenderJSONFor(w, data.ProjectName(), release, run, verdict,
-					firstNonEmpty(declared, minPriority), data.JSONFeeds(), sarif.MarshalOptions{}, prov)
+					firstNonEmpty(declared, minPriority), data.JSONFeeds(), sarif.MarshalOptions{}, data.JSONProvenance())
 			}); err != nil {
 				return err
 			}
@@ -726,11 +1003,16 @@ func writeArtifacts(dir string, formats []string, data report.Data, release saga
 				// Named, because the file is what gets uploaded to code scanning, usually by an
 				// action rather than by Draugr, and an upload with no automation id in it
 				// replaces the last one filed under the empty category. See report.AutomationID.
-				return skald.WriteSARIFNarrowed(w, report.FilterByPriority(run, declared), declared,
-					sarif.MarshalOptions{
-						AutomationID: report.AutomationID(data.ProjectName(), run.Scope),
-						ToolVersion:  data.Version,
-					})
+				return skald.WriteSARIFNarrowed(w, report.FilterByPriority(run, declared), declared, data.SARIFOptions())
+			}); err != nil {
+				return err
+			}
+		case report.CodeScanningFormat:
+			// The same document, narrowed the same way, in the form code scanning accepts.
+			if err := writeTo(filepath.Join(dir, name), func(w io.Writer) error {
+				return report.WriteCodeScanning(w, data.Declared, func(w io.Writer) error {
+					return skald.WriteSARIFNarrowed(w, report.FilterByPriority(run, declared), declared, data.SARIFOptions())
+				})
 			}); err != nil {
 				return err
 			}
@@ -793,7 +1075,7 @@ func splitScanErrors(scanErrors map[string][]string) (unwaived, waived []string)
 // disagree with the whole, and the disagreement would surface as a component reading PASS under a
 // headline that says FAIL.
 //
-// Findings with no component come from project-scoped controls (infrastructure). They are
+// Findings with no component come from project-scoped controls. They are
 // counted rather than assigned: a breakdown that quietly omits them makes the parts look like
 // the whole.
 func componentVerdicts(
@@ -926,44 +1208,102 @@ func digestPinnedOnly(t plugin.Target) bool {
 	return img.Digest != ""
 }
 
-// applyConfigDefaults merges the machine/organization controller defaults under the descriptor.
+// configuredAPIURLs splits publish.apiUrl by who wrote it.
+//
+// machine is from ~/.draugr/config.yaml, or from the one file --config or $DRAUGR_CONFIG names,
+// which the operator of the machine chose. project is from the draugr.config.yaml in the directory
+// being scanned, which is committed with the repository and changes by pull request like the
+// descriptor, so the draugr-api publisher holds it to the descriptor's rule.
+func configuredAPIURLs(res config.Resolved, wd string) (machine, project string) {
+	for _, src := range res.Sources {
+		url := src.File.Publish.APIURL
+		switch {
+		case url == "":
+		case configOrigin(src.Path, wd) == originProject:
+			project = url
+		default:
+			machine = url
+		}
+	}
+	return machine, project
+}
+
+// Where a configuration file was found, as a run's descriptor block records it. A file named by
+// --config or $DRAUGR_CONFIG is recorded by the name of the flag or variable, which is what
+// explicitSource calls it.
+const (
+	originMachine = "machine"
+	originProject = "project"
+)
+
+// configOrigin names where a configuration file was found: the flag or variable that named it,
+// since a named file is read alone; project for the draugr.config.yaml in wd; and machine for
+// ~/.draugr/config.yaml.
+func configOrigin(path, wd string) string {
+	switch {
+	case config.Explicit(rootConfigPath) != "":
+		return explicitSource()
+	case path == config.ProjectFile(wd):
+		return originProject
+	default:
+		return originMachine
+	}
+}
+
+// configSource is a configuration file whose control defaults reached the descriptor, as the
+// descriptor block records it, and the settings it supplied.
+type configSource struct {
+	source   saga.Source
+	settings []string
+}
+
+// applyConfigDefaults merges the machine/organization controller defaults under the descriptor,
+// and returns each file whose defaults reached it.
 //
 // Under, not over: a project that has an opinion keeps it, and inherits the rest. The
 // alternative, defaults that a Saga cannot override. Is a guarantee a CLI cannot keep, because
 // the config lives on a machine the same person controls.
-func applyConfigDefaults(ctx context.Context, model *saga.Model) (config.File, error) {
+func applyConfigDefaults(ctx context.Context, model *saga.Model) (config.File, []configSource, error) {
 	wd, err := os.Getwd()
 	if err != nil {
-		return config.File{}, err
+		return config.File{}, nil, err
 	}
-	res, err := config.Load(rootConfigPath, wd)
+	res, err := loadConfig(wd)
 	if err != nil {
-		return config.File{}, err
+		return config.File{}, nil, err
 	}
 	// The organization's default endpoint, carried to the publishers that may want it. Applied
-	// here rather than merged into the descriptor's url: the two sit at opposite ends of the
-	// precedence chain, and a default that overwrote an explicit choice would be the wrong way
-	// round.
-	if url := res.File.Publish.APIURL; url != "" {
-		for i := range model.Config.Publishers {
-			model.Config.Publishers[i].DefaultURL = url
-		}
+	// here rather than merged into the descriptor's url, because the two are trusted differently:
+	// the machine's configuration names where the token may go, and the descriptor only asks.
+	machineURL, projectURL := configuredAPIURLs(res, wd)
+	for i := range model.Config.Publishers {
+		model.Config.Publishers[i].DefaultURL = machineURL
+		model.Config.Publishers[i].ProjectURL = projectURL
 	}
 
-	if len(res.File.Controllers) == 0 {
-		return res.File, nil
+	if len(res.File.Controls) == 0 {
+		return res.File, nil, nil
 	}
-	if model.Config.Controls == nil {
-		model.Config.Controls = map[string]saga.ControllerSettings{}
-	}
-	for control, defaults := range res.File.Controllers {
-		model.Config.Controls[control] = config.DeepMerge(defaults, model.Config.Controls[control])
-	}
+	merged, supplied := res.MergeControls(model.Config.Controls, model.Components)
+	model.Config.Controls = merged
 	// Said once, at debug: a reader wondering why a control behaved unexpectedly needs to know a
-	// second file had a say, and `draugr config show` is where the detail lives.
+	// second file had a say. The report names each file and what it supplied, and `draugr config
+	// show` names the file behind every setting.
 	slog.DebugContext(ctx, "merged controller defaults from configuration",
-		"files", len(res.Sources), "controls", len(res.File.Controllers))
-	return res.File, nil
+		"files", len(res.Sources), "controls", len(res.File.Controls))
+	sources := make([]configSource, 0, len(supplied))
+	for _, s := range supplied {
+		// Named as `config show` names it, so a report carries no home directory and a reader can
+		// match the row to that command's.
+		sources = append(sources, configSource{
+			source: saga.Source{
+				Path: displayPath(s.Source.Path, wd), Digest: s.Source.Digest,
+				Config: configOrigin(s.Source.Path, wd),
+			},
+			settings: s.Settings,
+		})
+	}
+	return res.File, sources, nil
 }
 
 // outputOptionsFrom folds the configured rendering preferences under the flags.
@@ -973,15 +1313,56 @@ func applyConfigDefaults(ctx context.Context, model *saga.Model) (config.File, e
 // (show everything, deliberately) would read as absent and a configured cap would override an
 // explicit instruction.
 func outputOptionsFrom(opts *scanOptions, cfg config.OutputSettings) {
-	if cfg.View != "" && !opts.setFlags["view"] {
-		opts.view = cfg.View
+	d := untypedOutput(cfg, opts.setFlags)
+	if d.view != "" {
+		opts.view = d.view
 	}
-	if cfg.Evidence && !opts.setFlags["evidence"] {
-		opts.evidence = true
+	if d.evidence != nil {
+		opts.evidence = *d.evidence
 	}
-	if cfg.Top != 0 && !opts.setFlags["top"] {
-		opts.top = cfg.Top
+	if d.top != 0 {
+		opts.top = d.top
+		opts.topConfigured = true
 	}
+	if cfg.Tips != nil && !opts.setFlags["no-tips"] {
+		opts.noTips = !*cfg.Tips
+	}
+}
+
+// tipsOff reports whether the console's advisory output, the tips and the progress line, is off.
+// The first source that answers decides: --no-tips as typed, then DRAUGR_NO_TIPS, then output.tips,
+// which outputOptionsFrom has folded into noTips.
+func (o *scanOptions) tipsOff() bool {
+	if o.setFlags["no-tips"] {
+		return o.noTips
+	}
+	return tipsDisabled() || o.noTips
+}
+
+// configuredOutput is what output.* sets for the rendering flags a command was not given. Each
+// field is its zero value where the flag was typed or the file is silent.
+type configuredOutput struct {
+	view     string
+	evidence *bool
+	// top is never zero when set: `top: 0` in the file means the built-in default, so it sets
+	// nothing, where `--top 0` asks for every row.
+	top int
+}
+
+// untypedOutput folds output.* under the flags named in typed, the rule `scan` and `diff` share,
+// so the two commands read one file the same way.
+func untypedOutput(cfg config.OutputSettings, typed map[string]bool) configuredOutput {
+	var d configuredOutput
+	if cfg.View != "" && !typed["view"] {
+		d.view = cfg.View
+	}
+	if cfg.Evidence != nil && !typed["evidence"] {
+		d.evidence = cfg.Evidence
+	}
+	if cfg.Top != 0 && !typed["top"] {
+		d.top = cfg.Top
+	}
+	return d
 }
 
 // cacheOptionsFrom folds the configured cache settings under the flags.
@@ -993,16 +1374,17 @@ func cacheOptionsFrom(opts *scanOptions, cfg config.CacheSettings) {
 	if cfg.Dir != "" && !opts.setFlags["cache-dir"] {
 		opts.cacheDir = cfg.Dir
 	}
-	if cfg.TTL != 0 && !opts.setFlags["cache-ttl"] {
-		opts.cacheTTL = cfg.TTL
+	// Present means written in the file, so `ttl: 0s` asks for no expiry as `--cache-ttl 0` does.
+	if cfg.TTL != nil && !opts.setFlags["cache-ttl"] {
+		opts.cacheTTL = *cfg.TTL
 	}
 	// Booleans only ever turn on: a config that says read-only means somebody decided this
 	// machine's results should not be trusted by the next run, and a flag's absence is not an
 	// argument against that. --cache-read-only=false is still honored, because it was typed.
-	if cfg.ReadOnly && !opts.setFlags["cache-read-only"] {
+	if config.On(cfg.ReadOnly) && !opts.setFlags["cache-read-only"] {
 		opts.cacheReadOnly = true
 	}
-	if cfg.RequireDigest && !opts.setFlags["cache-require-digest"] {
+	if config.On(cfg.RequireDigest) && !opts.setFlags["cache-require-digest"] {
 		opts.cacheRequireDigest = true
 	}
 }
@@ -1020,7 +1402,7 @@ func toolBuilds(ctx context.Context, run engine.Result) []report.ToolBuild {
 	for _, name := range run.Scanners {
 		// The registry is the only thing that maps a scanner to its executable. A finding's Tool is the
 		// SARIF driver name the tool gives itself, "Trivy" for trivy-fs, so matching on it finds
-		// nothing, which is exactly what the first version of this did.
+		// no binary and the report would name no build at all.
 		if sc, ok := builtins.Registry().Scanner(name); ok {
 			if b := sc.Info().Binary; b != "" {
 				binaries[b] = true
@@ -1064,7 +1446,8 @@ func toolBuilds(ctx context.Context, run engine.Result) []report.ToolBuild {
 // missing version is the state this improves on, not a regression to guard against.
 func probeVersion(ctx context.Context, binary string) string {
 	t, ok := tools.Catalog()[binary]
-	if !ok || len(t.VersionArgs) == 0 {
+	// A tool run from its image has no version probe; the image it is found at names the release.
+	if !ok || (len(t.VersionArgs) == 0 && t.Image == "") {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, versionProbeTimeout)
@@ -1078,6 +1461,32 @@ func probeVersion(ctx context.Context, binary string) string {
 // versionProbeTimeout bounds the extra call. Two seconds is far longer than any of these take and
 // far shorter than a reader waiting on a report will tolerate.
 const versionProbeTimeout = 2 * time.Second
+
+// zeroConfigNotice is the line a zero-config scan prints before it runs. It names the directory by
+// its absolute path, because the url the synthesized descriptor records for the working directory
+// is the `.` that `init` writes.
+//
+// One line. What the run read from the tree, and what each kind of file turned on, is the report's
+// FOUND section, which the HTML and markdown reports carry as well.
+func zeroConfigNotice(m *saga.Model) string {
+	dir := m.Components[0].Repositories[0].URL
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return fmt.Sprintf("No *.saga.yaml here, scanning %s.\n\n", dir)
+}
+
+// writeUnreadRepositories warns, before the scan runs, of each repository config.detect could not
+// read. The controls it would have turned on for that repository's files alone are off, and a
+// reader who set detect expecting them is told now rather than left to notice a control missing
+// from the report. The report's FOUND section says it again, for whoever reads the run later.
+func writeUnreadRepositories(w io.Writer, res *detect.Result) {
+	for _, u := range res.Unread {
+		_, _ = fmt.Fprintf(w, "warning: config.detect did not read %s (%s): %s. A control only its files "+
+			"call for is off unless config.controls turns it on.\n",
+			u.URL, english.And(u.Components), detect.UnreadReason)
+	}
+}
 
 // checkWorkingTree refuses --working-tree for a descriptor Draugr cannot honor it for.
 //
@@ -1131,7 +1540,9 @@ func declaredTargets(c saga.Component) map[string]int {
 		string(plugin.TargetImage):      len(c.Images),
 		string(plugin.TargetRepository): len(c.Repositories),
 		string(plugin.TargetHost):       len(c.Hosts),
-		string(plugin.TargetInfra):      len(c.Infrastructure),
+		string(plugin.TargetKubernetes): len(c.Kubernetes),
+		string(plugin.TargetAccount):    len(c.Cloud),
+		string(plugin.TargetFile):       len(c.Imports),
 	} {
 		if n > 0 {
 			counts[kind] = n
@@ -1158,4 +1569,103 @@ func detectedCI(cfg *saga.CIConfig) *ci.Context {
 		return &c
 	}
 	return nil
+}
+
+// componentLabels is each declared component's labels by name, with an entry for every component.
+func componentLabels(model *saga.Model) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(model.Components))
+	for i := range model.Components {
+		out[model.Components[i].Name] = model.Components[i].Labels
+	}
+	return out
+}
+
+// incompleteError is the error a scan exits with when it did not finish or a caveat the gate lists
+// failed it. gate is the run's failure on its findings or its policy, nil where those pass.
+//
+// Where the gate fails too it leads, since the findings fail the run with or without what is
+// missing, and --allow-scan-errors is left out because accepting the partial results would not let
+// the run pass.
+func incompleteError(gate error, unwaived, waived []string, failedCaveats []report.FailedCaveat, caveatSetting string, allowScanErrors bool) error {
+	var why, hint string
+	switch {
+	case len(unwaived) > 0:
+		// Distinct from a policy failure: nothing was necessarily found, the scan just didn't
+		// finish. Saying so is the difference between a bug report and a shrug.
+		//
+		// The flag is only offered when it would actually help. Recommending it for a planning failure
+		// sent readers to a green PASS over a scan that had checked nothing, the flag accepts a scanner
+		// that failed, and there was no scanner.
+		why = strings.Join(unwaived, ", ") + " could not run"
+		hint = ". --allow-scan-errors does not apply: it accepts a failed scanner, and no scanner ran"
+	case len(waived) > 0 && !allowScanErrors:
+		why = strings.Join(waived, ", ") + " could not run"
+		if len(failedCaveats) > 0 {
+			why += fmt.Sprintf(", and %s under %s", caveatClause(failedCaveats), caveatSetting)
+		}
+		hint = " (use --allow-scan-errors to accept partial results)"
+	default:
+		// Nothing failed to run; the gate fails on what the run did not cover.
+		why = fmt.Sprintf("%s under %s", caveatClause(failedCaveats), caveatSetting)
+		hint = " (use --allow-scan-errors to accept partial results)"
+	}
+	if gate == nil {
+		return fmt.Errorf("scan incomplete: %s%s", why, hint)
+	}
+	return fmt.Errorf("%w; the scan is also incomplete: %s", gate, why)
+}
+
+// caveatClause says how many caveats fail the run, for the exit message.
+func caveatClause(failed []report.FailedCaveat) string {
+	return english.Count(len(failed), "caveat") + " " + map[bool]string{true: "fails", false: "fail"}[len(failed) == 1] + " it"
+}
+
+// markCaveatComponents records, on each component's row, the caveats of its that fail the run, so
+// the row reads FAIL as it does for a finding past the gate.
+func markCaveatComponents(components []report.ComponentVerdict, failed []report.FailedCaveat) {
+	for i := range components {
+		for _, c := range failed {
+			if c.Component == components[i].Name {
+				components[i].FailedCaveats = append(components[i].FailedCaveats, c)
+			}
+		}
+	}
+}
+
+// localSources are the files on this machine a descriptor was assembled from: the descriptor, each
+// fragment it named by path, and each configuration file that supplied a default. A fragment from
+// another repository is not in any repository this run reads uncommitted.
+func localSources(sources []saga.Source) []string {
+	var out []string
+	for _, s := range sources {
+		if s.URL == "" {
+			out = append(out, s.Path)
+		}
+	}
+	return out
+}
+
+// publishedSARIF is the file the first `file` publisher writes this run's full SARIF to, where
+// publishers run: the path `draugr explain -r` reads. A SARIF narrowed by minPriority leaves rules
+// out, so explain would not find them in it, and is passed over. Empty where none writes one.
+func publishedSARIF(publishing bool, pubs []saga.PublisherConfig) string {
+	if !publishing {
+		return ""
+	}
+	for _, p := range pubs {
+		if p.Kind != "file" || p.Dir == "" {
+			continue
+		}
+		for _, r := range p.Reports {
+			if r.Format != "sarif" || r.MinPriority != "" {
+				continue
+			}
+			name := r.Filename
+			if name == "" {
+				name = report.Filename("sarif")
+			}
+			return filepath.Join(p.Dir, name)
+		}
+	}
+	return ""
 }

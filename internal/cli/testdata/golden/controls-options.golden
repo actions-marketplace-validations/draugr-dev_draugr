@@ -1,31 +1,35 @@
 CONTROLS
-Control         Scanners                                                 Purpose
-dast            nuclei                                                   Find problems only visible from outside a running app (dynamic testing).
-headers         draugr-headers                                           Check how a running site answers a browser, the settings that stop a page being abused.
-iac             trivy-config                                             Find settings that leave a door open, in Terraform, Kubernetes and Dockerfiles.
-images          trivy, grype*                                            Find known flaws in the operating system and packages baked into a container image.
-infrastructure  draugr-k8s-policies, kube-bench*, kube-bench-job*        Check a Kubernetes cluster against the CIS Benchmark, rather than taking it on trust.
-licenses        trivy-license, mend-licenses*                            Report license terms attached to code you did not write, where they carry an obligation.
-provenance      cosign, notation                                         Check that a container image is signed by the identity this descriptor expects.
-sast            semgrep, gosec*                                          Find patterns in a repo's own code that let somebody in (static analysis).
-sca             trivy-fs, govulncheck†, grype-fs*, mend-sca*, retirejs*  Find known flaws in the libraries a repo depends on (software composition analysis).
-secrets         gitleaks                                                 Find passwords and keys committed by accident, history included.
-threats         urlhaus, virustotal*                                     Check whether a component's hosts appear on public lists of known-hostile addresses.
-tls             draugr-tls                                               Check the certificates and encryption a component's running endpoints offer visitors.
+Control     Scanners                                                               Purpose
+cloud       prowler                                                                Check a live cloud account against the provider's CIS Benchmark.
+dast        nuclei                                                                 Find problems only visible from outside a running app (dynamic testing).
+headers     draugr-headers                                                         Check how a running site answers a browser, the settings that stop a page being abused.
+iac         trivy-config, kics*                                                    Find settings that leave a door open, in Terraform, Kubernetes and Dockerfiles.
+images      trivy, grype*                                                          Find known flaws in the operating system and packages baked into a container image.
+kubernetes  draugr-k8s-policies, kube-bench*, kube-bench-job*                      Check a Kubernetes cluster against the CIS Benchmark, rather than taking it on trust.
+licenses    trivy-license, mend-licenses*                                          Report license terms attached to code you did not write, where they carry an obligation.
+provenance  cosign, notation                                                       Check that a container image is signed by the identity this descriptor expects.
+sast        semgrep, gosec*                                                        Find patterns in a repo's own code that let somebody in (static analysis).
+sca         trivy-fs, govulncheck†, grype-fs*, mend-sca*, osv-scanner*, retirejs*  Find known flaws in the libraries a repo depends on (software composition analysis).
+secrets     gitleaks                                                               Find passwords and keys committed by accident.
+threats     urlhaus, virustotal*                                                   Check whether a component's hosts appear on public lists of known-hostile addresses.
+tls         draugr-tls                                                             Check the certificates and encryption a component's running endpoints offer visitors.
 
 PUBLISHERS  (who each scanner comes from)
   Origin               Scanners
-  draugr               draugr-headers, draugr-k8s-policies, draugr-tls
+  draugr               draugr-headers, draugr-k8s-policies, draugr-tls, sarif-import
   Go team              govulncheck
   RetireJS             retirejs
   VirusTotal (Google)  virustotal
   abuse.ch             urlhaus
   anchore              grype, grype-fs
   aquasecurity         kube-bench, kube-bench-job, trivy, trivy-config, trivy-fs, trivy-license
+  checkmarx            kics
   gitleaks             gitleaks
+  google               osv-scanner
   mend.io              mend-licenses, mend-sca
   notaryproject        notation
   projectdiscovery     nuclei
+  prowler-cloud        prowler
   securego             gosec
   semgrep              semgrep
   sigstore             cosign
@@ -37,9 +41,10 @@ license. `draugr tools list` shows which are installed and where.
 
 EFFECTS  (scanners that do more than read)
   Scanner         Effect      What happens
-  cosign          disclosure  the digest of each image checked, to the registry holding it and, where a signature carries no inclusion proof, to the Sigstore transparency log
-  draugr-headers  network     sends an HTTP GET to the endpoint and follows its redirects
-  draugr-tls      network     opens TLS connections to the endpoint, one handshake per protocol version tested
+  cosign          disclosure  the digest of each image checked, to the registry holding it
+  cosign          disclosure  where a signature carries no inclusion proof, the signature, its certificate and a hash of what it signed, to the Sigstore transparency log
+  draugr-headers  network     sends an HTTP GET to the endpoint and follows its redirects, and sends it again at TLS 1.2 alone when the TLS handshake is reset, closed or times out
+  draugr-tls      network     opens TLS connections to the endpoint, one handshake per protocol version tested, retries without a post-quantum key exchange when one offering TLS 1.3 fails, one per weak cipher-suite family (RC4, 3DES, RSA key exchange, CBC), plus one offering insecure cipher suites if the endpoint refuses the current ones
   kube-bench-job  mutate      creates a short-lived Job in the cluster and deletes it when the scan finishes
   kube-bench-job  privilege   that Job runs with hostPID and mounts host paths read-only, which is what reading a node's kubelet and control-plane configuration requires
   mend-licenses   disclosure  uploads this component's resolved dependency inventory to Mend, names, versions, checksums, and the absolute paths they were found at
@@ -48,6 +53,13 @@ EFFECTS  (scanners that do more than read)
   mend-sca        mutate      creates or updates a project inside your Mend product, which outlives the scan
   notation        disclosure  the digest of each image checked, to the registry holding it. No transparency log is involved: a Notary Project signature is verified against certificates on this machine
   nuclei          network     sends probe traffic to the endpoint, which is lawful only against systems you own or have written permission to test
+  nuclei          mutate      with intrusive: true, runs the templates tagged intrusive, some of which change the endpoint, such as creating a user or uploading a file with PUT
+  nuclei          mutate      with spec on a host, sends injection payloads into every parameter of the spec's operations, a GET that changes state included
+  nuclei          disclosure  unless interactsh: false, the templates that detect out-of-band callbacks have the endpoint contact ProjectDiscovery's public interactsh servers, which see where each callback came from and what it sent
+  sarif-import    network     with source: github-code-scanning on an import, asks GitHub's REST API for the repository's code-scanning alerts, with the import's token
+  sarif-import    network     with source: github-dependabot on an import, asks GitHub's REST API for the repository's Dependabot alerts, with the import's token
+  sarif-import    network     with source: sonarqube on an import, asks SonarQube's Web API for the project's security issues, with the import's token
+  trivy-fs        disclosure  with resolveMaven: true, sends the group, artifact and version of each dependency a pom.xml declares, and of theirs, to Maven Central and the repositories the pom names
   urlhaus         disclosure  sends each host's name to abuse.ch to ask whether it is known to serve malware, a third party learns the hostname
   virustotal      disclosure  sends each host's domain to VirusTotal, a Google service, to read what their engines already say about it
 Effects marked mutate or privilege do not run until accepted. List them under
@@ -71,8 +83,8 @@ What each scanner accepts in its Saga block:
 
   gitleaks
     Option   Type     What it does
-    config   string   Path to a Gitleaks TOML rules file, relative to where Draugr runs. Use it for a ruleset shared across repositories; a .gitleaks.toml committed in the scanned repository is already picked up without this.
-    history  boolean  Also scan the repository's commit history, in addition to the working tree. Off by default: it needs a full clone rather than a shallow one, so it is slower on a large repository. A secret committed and later removed is still fetchable by anyone who can clone, so it is still compromised, this is what finds it. History findings are marked as such, because they name the path the secret had when it was introduced, and are kept only when that path would be checked out by this component's paths and ignore. A secret still in the tree at the same path is reported once, as the tree finding.
+    config   string   Path to a Gitleaks TOML rules file, relative to where Draugr runs, for a ruleset shared across repositories. It replaces each scanned repository's own .gitleaks.toml. Without it, that file applies, or Gitleaks' built-in rules where the repository has none.
+    history  boolean  Also scan the repository's commit history, for credentials removed from the tree but still fetchable by anyone who can clone. Off by default: it needs a full clone with every branch and tag, and takes several times as long as a tree scan. On a repository that commits large data many times it can also need tens of GB of memory. paths and ignore lower neither cost.
 
   gosec
     Option   Type   What it does
@@ -91,32 +103,30 @@ What each scanner accepts in its Saga block:
     Option  Type     What it does
     byCve   boolean  Report a finding under its CVE rather than the advisory ID the source used, where a CVE exists. On by default. Turn it off to see the advisory identifier Grype matched on.
 
+  kics
+    no options, configured by choosing it; any other key is an error
+
   kube-bench
     Option     Type    What it does
-    benchmark  string  kube-bench benchmark to run, e.g. cis-1.9 or eks-1.5.0. Defaults to letting kube-bench detect the cluster's version.
     configDir  string  Path to kube-bench's cfg/ tree of benchmark definitions. Needed when the binary is on PATH and its cfg lives beside it rather than in /etc/kube-bench/cfg.
-    context    string  kubeconfig context to run against. Defaults to the current context.
-    targets    string  Comma-separated kube-bench targets to run, e.g. "master,node". Defaults to the node checks, which are what a scan from outside the control plane can answer.
-    version    string  Kubernetes version to select the benchmark for, e.g. "1.29". Ignored when benchmark is set.
+    targets    string  Comma-separated kube-bench targets to run, e.g. "master,node". Defaults to policies, the section a scan from outside the control plane can answer.
 
   kube-bench-job
     Option        Type    What it does
-    benchmark     string  kube-bench benchmark to run, e.g. cis-1.9. Defaults to letting kube-bench detect the cluster's version.
-    context       string  kubeconfig context to create the Job in. Defaults to the current context.
     image         string  kube-bench image the Job runs. Pin it to a digest for a reproducible benchmark, and to an internal mirror where the cluster cannot reach a public registry.
     namespace     string  Namespace to create the Job in. It must already exist; Draugr does not create namespaces.
-    nodeSelector  string  Node selector for the Job, as comma-separated key=value pairs. Use it to benchmark a specific node pool.
+    nodeSelector  string  Node selector for the Job, as comma-separated key=value pairs. One Job runs every target on a node it matches. Unset, one Job runs on a control-plane node and one on a worker.
     targets       string  Comma-separated kube-bench targets to run, e.g. "master,node".
     timeout       string  How long to wait for the Job to finish, e.g. "5m".
 
   mend-licenses
     Option                   Type    What it does
     productToken (required)  string  The Mend product this component reports into. Required. It identifies a product and grants no access, so it belongs in the descriptor rather than the environment.
-    deny                     array   SPDX identifiers that fail the gate, e.g. ["AGPL-3.0-only", "SSPL-1.0"].
+    deny                     array   SPDX identifiers that fail the gate, e.g. ["AGPL-3.0-only", "SSPL-1.0"]. "unknown" matches any license the scanner could not identify.
     project                  string  Prefix for each Mend project name, <project>-<repository>. Each repository reports into its own project, suffixed with the paths and an 8-character hash when the component sets paths or ignore. Unset, names start at the repository.
     resultTimeout            string  How long to wait for Mend to finish analyzing an upload, e.g. "15m". Raise it for large monorepos, where the agent's upload finishes long before the analysis does.
     settings                 object  Unified Agent configuration keys, passed through verbatim. The agent runs over a checkout already restricted to the component's paths and ignore.
-    warn                     array   SPDX identifiers reported as warnings rather than failures, e.g. ["GPL-3.0-only"].
+    warn                     array   SPDX identifiers reported as warnings rather than failures, e.g. ["GPL-3.0-only"]. "unknown" matches any license the scanner could not identify.
 
   mend-sca
     Option                   Type    What it does
@@ -129,14 +139,31 @@ What each scanner accepts in its Saga block:
     no options, configured by choosing it; any other key is an error
 
   nuclei
+    Option       Type     What it does
+    concurrency  integer  Most templates run at once. 1 to 1000.
+    excludeTags  array    Template tags to skip, e.g. ["wordpress"]. Lowercase. Added to headers and intrusive, which are skipped whatever this lists, intrusive until intrusive is true.
+    interactsh   boolean  Whether to run the templates that need Nuclei's public callback servers (oast.pro, oast.live, oast.site, oast.online, oast.fun, oast.me). false skips them and contacts none of the servers.
+    intrusive    boolean  Also run the templates tagged intrusive, some of which write to the endpoint, such as creating a user or uploading a file with PUT. Declares the mutate effect, so config.allowEffects must list mutate.
+    rateLimit    integer  Most requests sent per second, across the whole scan. 1 to 10000.
+    retries      integer  Times a failed request is sent again. 0 to 10.
+    tags         array    Run only the templates carrying one of these tags, e.g. ["cve", "exposure"]. Lowercase. headers is refused, and intrusive needs intrusive: true.
+    templates    array    Template files or directories to run instead of the community set, relative to where Draugr runs. Tag exclusions apply to them too, so a template of yours that writes to the endpoint should carry the intrusive tag. They run as written, including any that connect to another port or host.
+    timeout      string   How long to wait for each response, in whole seconds, e.g. "30s". 1s to 10m.
+
+  osv-scanner
     no options, configured by choosing it; any other key is an error
+
+  prowler
+    Option      Type    What it does
+    compliance  string  The Prowler compliance framework to run, such as cis_4.0_gcp or cis_6.0_aws. It applies to the accounts of the cloud its suffix names; the others are checked against cis_5.0_gcp on Google Cloud, cis_7.0_aws on AWS and cis_6.0_azure on Azure. `prowler <gcp|aws|azure> --list-compliance` lists them.
 
   retirejs
     no options, configured by choosing it; any other key is an error
 
   semgrep
-    Option  Type    What it does
-    config  string  Ruleset to run: a Semgrep registry ref (e.g. p/owasp-top-ten) or a path/URL to a rules file. Defaults to p/default.
+    Option             Type    What it does
+    config             string  Ruleset to run: a Semgrep registry ref (e.g. p/owasp-top-ten), a URL, or a rules file or directory on disk, resolved relative to where Draugr runs. Defaults to p/default.
+    writeAccessInputs  string  How a GitHub Actions run-shell-injection finding is ranked where only people with write access to the repository set every value its step inserts: the event's name, the kind of ref, and inputs of a workflow dispatched by hand. One of: lower, report.
 
   trivy
     Option        Type   What it does
@@ -153,14 +180,15 @@ What each scanner accepts in its Saga block:
     dbRepository       array    OCI repositories to pull the vulnerability database from, in priority order. Point it at an internal mirror where the runner cannot reach a public registry.
     detectionPriority  string   How Trivy decides which version of a dependency is installed. One of: precise, comprehensive.
     filePatterns       array    More files for an analyzer to read, each analyzer:regex, e.g. ["pip:requirements-.*\\.txt"]. Trivy's pip analyzer reads only requirements.txt.
-    includeDevDeps     boolean  Report development dependencies too. Trivy leaves them out by default. Applies to npm, Yarn and Gradle.
+    includeDevDeps     boolean  Deprecated: write config.controls.sca.devDependencies instead. true is read as devDependencies: report. Trivy reads development dependencies on every run.
     pkgTypes           array    Which package types to analyze. Defaults to both. Narrow it to ["library"] when the OS layer is somebody else's responsibility, a base image maintained by a platform team, so the report covers what this component controls. One of: os, library.
+    resolveMaven       boolean  Fetch each dependency's pom from Maven Central and the repositories the pom names, to read a pom.xml's transitive dependencies. Sends every dependency's coordinates to them. Ignored with --offline.
 
   trivy-license
     Option  Type     What it does
-    deny    array    SPDX identifiers that fail the gate, e.g. ["AGPL-3.0-only", "SSPL-1.0"].
+    deny    array    SPDX identifiers that fail the gate, e.g. ["AGPL-3.0-only", "SSPL-1.0"]. "unknown" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.
     full    boolean  Also read LICENSE files and source headers, not only package metadata. Finds licenses no manifest declares, and is markedly slower, it reads every file rather than the dependency list.
-    warn    array    SPDX identifiers reported as warnings rather than failures, e.g. ["GPL-3.0-only"].
+    warn    array    SPDX identifiers reported as warnings rather than failures, e.g. ["GPL-3.0-only"]. "unknown" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form.
 
   urlhaus
     no options, configured by choosing it; any other key is an error

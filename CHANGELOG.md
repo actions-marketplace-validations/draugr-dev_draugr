@@ -12,6 +12,2096 @@ and move it under a version on release.
 
 _Nothing yet._
 
+## [0.207.0] - 2026-12-28
+
+### Added
+
+- **A scan says how many distinct findings it has where several components report the same finding.** Each component still counts it at its own band, so the counts can run above the work to do. The closing line adds `· N distinct findings`, and `report.json` adds `priorities.distinct`; a script adding up `priorities` should add only `p1` to `p4`.
+
+- **The GitHub Action runs on a repository with no descriptor.** Leave out `saga`, or name a directory, and it scans zero-config, as `draugr scan` does. `tools: true` installs the scanners that scan runs, and `draugr tools install --saga <dir>` does the same on the command line.
+
+### Fixed
+
+- **A Semgrep scan now lists each file where Semgrep ran out of time tracing data through a function.** Semgrep keeps only the findings it made before stopping, so Draugr lists the file as an `unread-files` caveat saying findings may be missing.
+
+- **`draugr init --per-deployable` notes when a Compose service may not be deployed because it has `profiles:`.** A plain `docker compose up` does not start such a service, so the comment beside its component says so, for you to judge before classifying it.
+
+- **`draugr init --per-deployable` says when a component may not run the Go code it lists.** Where a Dockerfile builds only from another language's runtime or a web server, such as `python` or `nginx`, a comment above `paths:` names the Go module's shared code and says to delete it if the image runs no Go.
+
+- **`draugr init --per-deployable` writes no component for a development container, or for a Dockerfile or Compose file named for CI, tests or evaluations.** It keeps the component for a file in a dot-directory, or a Dockerfile named as a base image, with a comment saying it may not be deployed. `draugr classify` shows the comment when it asks.
+
+- **Findings under `docs`, `examples` or `tests` are labeled when that directory is one of a component's `paths`**, as on the root component `draugr init --per-deployable` writes. They were counted as shipped code, so a documentation site's lockfile could rank first. A component rooted at `examples/demo` is still shipped code.
+
+- **The `headers` check tries once more at TLS 1.2 when the TLS handshake is reset, closed or times out.** A server that resets a handshake offering TLS 1.3's post-quantum key exchange used to leave `headers` in `ERROR`; its headers are now read on the second request. When both requests fail, the error holds both messages.
+
+- **The TLS check retries at TLS 1.2 alone before reporting `tls-modern-unsupported`.** A connection reset, a timeout, or a rejected post-quantum key exchange, which Go's client offers with TLS 1.3, could get a server that accepts TLS 1.2 reported as refusing it.
+
+## [0.206.0] - 2026-12-28
+
+### Added
+
+- **A report names the one release that clears a finding.** A package finding in `results.sarif` now carries `fixedRelease`, and so does each finding `report.json` lists with `--min-priority`. It is chosen by the ecosystem's own version order, so a tool reading the report no longer has to order the scanner's list. Absent where there is no fix or Draugr cannot choose.
+
+- **Each release attaches the demo scan's Markdown report and SARIF**, as `draugr-demo-report.md` and `draugr-demo-results.sarif`, beside `draugr-demo-report.html`. All three come from one scan by the release's own binary.
+
+- **`draugr init --per-deployable` writes a component for each Dockerfile, Compose service and Kubernetes workload**, with the source it builds from and the image it runs, plus a root component for the rest. Go code two deployables share is on both. When `draugr classify` asks about a component's exposure and criticality, it shows what deploys it.
+
+- **Import Snyk Open Source's JSON with `format: snyk-json`.** Each finding gets the versions that fix it, the dependency that brings it in, and its CVE, so KEV and EPSS reach it. Snyk's policy ignores are honored as the tool's suppressions, and a suppression from any imported tool stops applying once its expiry date passes.
+
+- **A `snyk-json` Go finding is named by the module the checkout's `go.mod` requires**, such as `golang.org/x/text`, rather than the package Snyk names, so it merges with Trivy's and govulncheck's copy of the advisory and takes govulncheck's reachability. Snyk's package stays in the detail.
+
+- **Keep findings out of a CI log anyone can read.** `draugr scan --view verdict` prints the verdict, the count in each band, each control's result and where the reports went, naming no rule, file or package. `draugr diff --view verdict` prints and posts the gate and the new and fixed counts. Reports, JSON, SARIF and publishers keep every finding.
+
+### Changed
+
+- **A GitHub Actions shell injection only people with write access can reach now ranks P4.** Semgrep's `run-shell-injection` finding is marked `↓ write access only` where the step inserts only the event's name, the kind of ref, or a hand-dispatched workflow's inputs with written defaults such as `inputs.channel || 'dev'`, and no workflow in the repository dispatches others. `config.controls.sast.semgrep.writeAccessInputs: report` keeps the finding in its original band.
+
+- **A run gated with `failOnCaveats: [unread-files]` now fails where a `.gitleaksignore` entry that names a commit cannot apply**, as in a shallow clone of a remote, which has no history to match it in. Add a copy of the entry without its commit beside the original, as the run says, or scan with `history: true`.
+
+- **`draugr login` needs no address for the hosted server.** With none given, `draugr login` and `draugr logout` use `$DRAUGR_API_URL`, then `publish.apiUrl` in your machine's configuration, then `https://app.draugr.dev`. Login prints which server it uses before anything else, and sends the hosted server no hostname unless you give one. Other commands never fall back to it.
+
+- **`draugr tools install` fetches newer scanners**: cosign 3.1.7 (was 3.1.6), grype 0.124.0 (was 0.122.1), osv-scanner 2.8.0 (was 2.7.1), retire 6.1.3 (was 6.1.2), semgrep 1.190.0 (was 1.189.0) and syft 1.58.0 (was 1.57.2). The `kics` scanner runs KICS 2.2.3 (was 2.2.1).
+
+- **On a public repository, the GitHub Action keeps findings out of its log by default.** The log, a fork's job summary and the diff-mode comment show the gate's verdict and the count in each priority band, since anyone signed in to GitHub can read them. Reports and code scanning still get every finding. Set `log: findings` for the previous output.
+
+### Fixed
+
+- **A finding in your own code, configuration or credentials now ranks with a dependency upgrade in its priority band.** An edit fixes it as an upgrade fixes a package. Exploitation, reachability and severity then decide which comes first, so a Dockerfile running as root can lead an advisory of lower severity.
+
+- **A `.gitleaksignore` entry that names a commit now sets aside the tree finding it was written for.** It applies where `git blame` shows the line last changed in that commit, fetching a local repository's history first. Elsewhere the run says how many entries set nothing aside, why, and the line to add beside each.
+
+- **A KICS finding is no longer counted under Trivy's finding about another container.** Where KICS reports a setting at a line inside a neighboring Pod, Draugr pairs the two only when both name the same Pod and container, so "also found by KICS" is about that row's own container. A finding that names neither is still matched by its line.
+
+- **An image scan ranks a kernel advisory on a kernel headers package, such as `linux-libc-dev`, at P4 whichever scanner found it.** The package holds no kernel code. The row is marked `↓ kernel headers` and names the kernel source it was matched through, These findings are counted under Signals, and Grype's copies are now listed instead of dropped.
+
+- **An imported SARIF file with a run per repository counts each repository's findings.** Where one file's runs name different repositories of a component, a result reported in both is now a finding in each, instead of one finding that lists the other as a repeat. Findings from a file about one repository keep their fingerprints.
+
+- **Snyk Open Source findings imported from SARIF are checked against KEV and EPSS.** Draugr reads the CVEs Snyk states in each rule's description, so a Snyk finding whose CVE is on the KEV catalog is escalated to critical, and the import no longer reports every Snyk finding as naming no CVE.
+
+- **A dependency finding no longer tells you to upgrade to a release older than the one you have.** Where the scanner lists fixes only for older versions, such as `6.5.3` for `qs` 6.7.0, the console and the HTML report now say `none listed above 6.7.0`.
+
+- **The GitHub Action no longer fills `/tmp` on a self-hosted runner.** It downloaded each Draugr release, about 94 MB, into `/tmp` and left it there after the job. It now uses the job's `RUNNER_TEMP`, which the runner empties itself.
+
+## [0.205.1] - 2026-12-21
+
+### Fixed
+
+- **A `go.mod` that could not load because a dependency is missing from the module cache now says to run `go mod download`**. Its reason under Caveats names the first missing import and counts the rest. Before, it said to generate code, which was wrong offline or when the module proxy could not be reached (https://github.com/draugr-dev/draugr/issues/2766).
+
+### Security
+
+- **`--offline` now stops `draugr survey`** ([GHSA-35vr-3xmq-wmcj](https://github.com/draugr-dev/draugr/security/advisories/GHSA-35vr-3xmq-wmcj)). From 0.81.0 to 0.205.0, `--offline` and `offline: true` did not stop `survey` asking the code host, cluster, registry or Sigstore it reads, with credentials sent only to their own host. `DRAUGR_OFFLINE=1` did, and `scan` was unaffected. If you ran `survey` offline on those versions, check your egress logs for those hosts.
+
+## [0.205.0] - 2026-12-20
+
+### Changed
+
+- **`draugr tools install` builds govulncheck 1.11.0 with go1.27.5**, up from 1.10.0 with go1.27.4. Run it again to replace a copy you already installed.
+
+- **`draugr tools install` fetches semgrep 1.189.0**, up from 1.188.0. Run it again to replace a copy you already installed.
+
+- **The `cloud` control now expects Prowler 5.55.0**, up from 5.53.0. With that release installed, the AWS checks follow CIS 7.1.0, which adds four Amazon Bedrock checks and RDS deletion protection; Prowler still names it `cis_7.0_aws`. `draugr doctor` gives the `pip install` command when the Prowler on PATH is older or newer, and other releases still run.
+
+### Fixed
+
+- **Grype findings in a pom.xml cite the line that declares the dependency.** A finding about a dependency declared in a pom now cites its `<dependency>` instead of line 1, and one whose dependency comes from a parent POM or a BOM loses the line rather than pointing at the top of the file.
+
+## [0.204.0] - 2026-12-16
+
+### Changed
+
+- **`--offline` no longer delivers reports off this machine or fetches VEX.** Reports bound for an issue, a pull-request comment, a code-scanning upload or a Draugr server are not sent, and each is logged as `not delivered: offline`; the verdict is unchanged. A VEX document at a URL or in a remote repository stops the run with an error; point `path` at a local copy. `draugr survey` refuses offline too.
+
+### Fixed
+
+- **An offline scan through the MCP server no longer downloads scanner data first.** retire.js with no local advisory database now stops with an error naming the folder to copy one into, instead of fetching it.
+
+- **Offline, Draugr no longer contacts vuln.go.dev to find govulncheck's version.** `doctor`, `tools list` and the report read it from the govulncheck binary. The lookup sent nothing about the code scanned.
+
+### Security
+
+- **`--offline` no longer sends Mend your dependency inventory or downloads Go modules** ([GHSA-rcpr-rxw5-hq5m](https://github.com/draugr-dev/draugr/security/advisories/GHSA-rcpr-rxw5-hq5m)). On a runner that could still reach the network, two things left the machine. From 0.70.0 to 0.203.0, a Saga with `mendSca` or `mendLicenses` enabled sent the Mend server the repository's dependency inventory. From 0.56.0 to 0.203.0, gosec and govulncheck reachability fetched a Go module missing from `vendor/` and the module cache from `GOPROXY`, naming its path and version. Offline, both Mend scanners now refuse to run, and every tool runs with `GOPROXY=off`, so a missing module is reported as an unread file: vendor it, or fill the module cache, before scanning offline.
+
+## [0.203.0] - 2026-12-15
+
+### Added
+
+- **`draugr tools outdated` reports the KICS image and the Go that builds Draugr.** The `kics` row compares the pinned image with the newest KICS release and the digest its tag names, and the `go` row counts a Go patch release as behind. There is nothing to run for either: both come with a Draugr release.
+
+### Security
+
+- **`--offline` no longer reaches Sigstore** ([GHSA-q843-pg5w-fm2c](https://github.com/draugr-dev/draugr/security/advisories/GHSA-q843-pg5w-fm2c)). From 0.126.0 to 0.202.4, an offline scan with the provenance control enabled fetched Sigstore's trust root and, for a signature with no inclusion proof, sent the signature, its certificate and a hash of what it signed to the transparency log. If you ran one where nothing was meant to leave the machine, the log may have learned which images it checked. Offline, the provenance control now needs `config.controls.provenance.trustRoot`, and reports a signature only the log could confirm as not checked.
+
+## [0.202.4] - 2026-12-15
+
+### Fixed
+
+- **The effects list names what dependency health sends.** A run that asks deps.dev now lists `disclosure: the name and version of every package the run found, to deps.dev` beside its scanners' effects, in the console and under `effects.used` in `report.json` (https://github.com/draugr-dev/draugr/issues/2670).
+
+### Security
+
+- **An offline scan no longer sends your package list to deps.dev.** In 0.128.0 through 0.202.3, `--offline` and `DRAUGR_OFFLINE` did not stop `config.dependencyHealth` from sending deps.dev the name and version of every package a scan found. If a Saga you scanned offline on a connected machine sets `dependencyHealth.enabled: true`, that list was sent (https://github.com/draugr-dev/draugr/security/advisories/GHSA-8phv-hf3q-9g4m, https://github.com/draugr-dev/draugr/issues/2747).
+
+## [0.202.3] - 2026-12-15
+
+### Fixed
+
+- **A Dockerfile with no `USER` is one finding and one fix.** Trivy (iac) and Semgrep (sast) each reported it, at different priorities, so it counted up to three times. Semgrep's copies now count under Trivy's finding, at the stronger rating, and the fix list has one action. An exclusion of any copy covers them all.
+
+## [0.202.2] - 2026-12-11
+
+### Fixed
+
+- **License findings in `results.sarif` now name their package.** Each finding's `properties.package` holds the package's `name` and, where the manifest lists a single version of it, its `version`; before, it was empty or missing. Console output and other reports are unchanged.
+
+## [0.202.1] - 2026-12-11
+
+### Fixed
+
+- **`draugr diff` now fails when the scan of your change could not run a control**, such as Semgrep, and names it. The GitHub Action's pull-request check passed in that case. Pass `--allow-scan-errors` to accept the partial results, as with `draugr scan`.
+
+- **`draugr diff` no longer reports a finding as fixed when the scan of your change could not run the control that found it.** The finding is set aside as not compared. The note names the control, and `--format json` lists it as `notCompared`.
+
+- **Semgrep no longer crashes on self-hosted runners whose home directory persists between jobs.** `draugr tools install` could build it with a Python that starts only in the installing job's environment. It now picks one that starts without it, and the next `draugr tools install` rebuilds a broken copy.
+
+- **A license finding now names its package and marks a development dependency with `dev`.** Its fix used to read `no package reported`. It now says to replace the package or accept its license.
+
+## [0.202.0] - 2026-12-10
+
+### Changed
+
+- **Building Draugr from source, `go install` included, now needs Go 1.27.1 or later.** It needed 1.26 before. The released binaries are unaffected.
+
+- **`draugr tools install` now fetches semgrep 1.188.0 and trivy 0.77.0**, up from 1.187.0 and 0.76.2. Run it again to replace a copy you already installed.
+
+### Fixed
+
+- **`cloud` no longer reports a Google service whose API is turned off as having nothing to check.** Prowler skips such a service without calling it, so its checks had no result, which read as a project holding none of those resources. They are now listed as unread, with the reason `iam.googleapis.com disabled`, or `state unknown` where Prowler could not tell whether the API is on.
+
+- **When `CLOUDSDK_CONFIG` is set, `draugr doctor` and the `cloud` control now check the Google credentials Prowler uses.** They had read `~/.config/gcloud`, which can hold another account, so a check could pass or fail for credentials the scan never used. Their messages now name the credentials file they checked.
+
+- **The ERRORS block no longer cuts a reason short when it contains an apostrophe.** A phrase such as "the pipeline's environment" was read as the start of a quoted name. For an `auth.tokenEnv` naming a variable `DRAUGR_TOKEN_ENVS` does not list, the block showed only `auth.tokenEnv` instead of the variable and what to set.
+
+## [0.201.7] - 2026-12-09
+
+0.201.6 was never published, so
+[its changes](https://github.com/draugr-dev/draugr/blob/main/CHANGELOG.md#02016---2026-12-09) ship
+in this release.
+
+### Security
+
+- **Every release before 0.201.7 can be driven to excessive CPU or memory by a server `draugr scan` contacts, through a long invalid hostname, many trailers, or a crafted media type or multipart header** (CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049). govulncheck traces all four from `draugr scan`. Fixed by building with Go 1.27.5 and `golang.org/x/net` v0.64.0. Upgrade to 0.201.7.
+
+## [0.201.6] - 2026-12-09
+
+### Fixed
+
+- **A pod or namespace that another component claims is now reported once, for that component.** The component that declares the whole cluster no longer counts it too, as long as the claiming component scans it in the same run, and its scan's scope lists the namespaces it left out.
+
+- **An authenticated `dast` scan now reports when its credential stops working.** With an OpenAPI `spec`, Draugr requests a GET the spec marks as needing the credential before and after the scan. A 401 or 403 first stops the scan. A failure at the end puts the control in error, keeps the findings, and names the operation and both status codes.
+
+## [0.201.5] - 2026-12-07
+
+### Fixed
+
+- **A run that fails on findings in docs, examples or tests no longer suggests `nonShippingPaths` for `secrets` findings.** The final lines now say how many findings the suggested settings clear and list the `secrets` ones separately. Those stay counted until you exclude each with a reason in `config.exclude`.
+
+- **`report.json` now records a failed dependency-health lookup.** Its `consulted` list matches `results.sarif`, including why the lookup failed. The new `asked` field gives how many packages were asked about, so a script can tell a failed lookup from no lookup. `summarize_report` returns both.
+
+## [0.201.4] - 2026-12-06
+
+### Fixed
+
+- **A failing run now says when every finding that fails the gate is in tests, docs or examples.** Its last lines count them and give two ways to clear them: exclude each with a reason in `config.exclude`, or set `config.controls.<control>.nonShippingPaths: suppress`. On a failing run, FIX FIRST now starts with the findings that fail the gate.
+
+- **The dependency-health warning now starts on its own line.** When deps.dev does not answer during a scan, the warning no longer runs onto the end of the progress line.
+
+## [0.201.3] - 2026-12-06
+
+### Fixed
+
+- **A passing sast gate can now fail: test files Semgrep skipped by default are now read.** Without a `.semgrepignore`, `test/`, `tests/` and Go `_test.go` files count, labeled non-shipping: fix or exclude each finding, or set `nonShippingPaths: suppress`. With `.semgrepignore` files only below the root, they stay skipped and are listed unread; a root `.semgrepignore` replaces Semgrep's built-in list.
+
+- **`--report vex` no longer publishes a supplier's claim as your own.** A vulnerability a supplier's VEX document excused is written as `under_investigation`, with `status_notes` naming the supplier, their document and the date of their claim. Your scan's gate still honors the claim, and an exclusion with its own `vex:` status keeps its `not_affected`.
+
+- **A Dart advisory that `trivy-fs` and `grype-fs` both find is counted once.** It was counted twice, because Grype names pub.dev in the package URL and Trivy does not. The counted row now says "also found by grype".
+
+- **A failed dependency-health lookup is reported.** When deps.dev does not answer, `SIGNALS` now shows `malicious` and `deprecated` as `not read · deps.dev did not answer` in the console, Markdown and HTML, and `results.sarif` records why under `consulted`, instead of reading like dependency health turned off. A partial answer still ranks what it found and says it is incomplete.
+
+- **A license denial says whose policy denied it.** A license listed only in a component's `controls.licenses` read `Denied by this project's license policy`, which the console cuts before the setting it names. It now reads `Denied by the "api" component's license policy`, and `this project's` is kept for a license `config.controls.licenses` lists.
+
+- **A scanner refused at planning is refused once.** A component with several repositories printed the same refusal for an unaccepted effect, or for an option the scanner rejects, once per repository. It now prints each refusal once per component.
+
+- **`draugr validate` prints a provenance signer's refusal once.** A signer declared under `config.controls` with no identity is now refused once rather than once per component that inherits it, and the refusal ends there instead of pointing to `draugr controls --options`, which lists scanner options and says nothing about signers.
+
+- **`draugr validate` refuses a project SBOM in a format it cannot be assembled in.** `config.sbom.scope` `project` or `both` with a format other than `cyclonedx-json` is now refused before a scan, by `validate` and the editor schema, with the message the scan gave at the end of the run.
+
+- **Each subtree listed for one repository gets its own SBOM, and per-component files are renamed.** Each inventory is now named for its `paths`, as `.#app`, so the project document gives each its own `bom-ref`, which CycloneDX requires to be unique, and the per-component files read `sbom-api-app.cdx.json` instead of `sbom-api--2.cdx.json`.
+
+- **Options for a scanner that never runs are named.** A block of options for a non-default scanner, such as `mendSca` with a product token, did nothing without `enabled: true`, and nothing said so. `draugr validate` and `draugr scan` now warn about it, naming the block, unless some block in the descriptor enables the scanner.
+
+- **The `draugr explain` hint names the report your run wrote.** With no `-o`, a run whose `file` publisher writes `results.sarif` to another folder was told to read `.draugr/out`, which could hold an older report. The hint now names that file, with `-r` where `draugr explain` would not find it by itself.
+
+## [0.201.2] - 2026-12-05
+
+### Fixed
+
+- **A first run fits an 80-column terminal.** The note under the counts, which says every component is read as public and critical, now wraps to fit 80 columns instead of running past the edge.
+
+- **A scan no longer lists Draugr's own committed reports as unread source.** A file over 1 MB with a report's name, beside a `report.json` or `results.sarif` Draugr wrote, is no longer listed as unread or counted by `failOnCaveats`. `report.json` and the HTML report's Evidence record it instead. Any file given a report's name there is treated the same.
+
+- **An exclusion past its `expires` date is now reported even when nothing else is suppressed.** Before, the console and the Markdown report said nothing about a lapsed exclusion unless another exclusion still matched, so its findings reappeared unexplained. Each lapsed entry now appears with its date and where it is written.
+
+- **`draugr diff` no longer counts an earlier scan's SBOM files as uncommitted.** With `sbom` on, each `-o` folder holds the inventories beside the reports, and a later scan counted them as your uncommitted changes. They are now left out, as the reports are.
+
+- **The fix list's upgrade-policy line now counts every action in the list.** In `--view actions` it counted only the rows printed, so a list cut at `--top` read `not applied to 3 actions` above `… and 37 actions not listed`. It now counts the whole list, as the HTML report does.
+
+## [0.201.1] - 2026-12-04
+
+### Fixed
+
+- **A `--fail-on` in a different vocabulary from `config.gate.controls` is now refused.** It left every control without its own threshold ungated, so a run with P1 findings could exit 0. The run now exits 1 before scanning: pass `--fail-on` in the thresholds' vocabulary, or rewrite them in the flag's. Under `--controls`, only the controls that run count.
+
+- **The MCP `scan` tool now gives the verdict `draugr scan` gives.** It judged every descriptor on high severity: with `failOn: P2` it could pass where `draugr scan` failed, and with `failOn: critical` fail where it passed. It now reads `config.gate`, per-control thresholds included.
+
+## [0.201.0] - 2026-12-04
+
+### Changed
+
+- **A passing component is no longer drawn in blue.** `draugr scan` draws every row's `pass` in the muted grey that passing controls already used, so the rows that fail stand out. The HTML report's tables match. The run's own verdict, `DRAUGR PASS` and the closing lines, keeps the pass color.
+
+- **The caveats row names the unread files it counts.** Where several unread files of one component share a reason, the row lists up to three and ends with `… and N more` when there are others, the only case that offers `--top 0`. The reason, said once for the group, reads `split them if they are source`.
+
+## [0.200.0] - 2026-12-03
+
+### Changed
+
+- **A scan with no `draugr.saga.yaml` no longer points you at config you do not have.** TRY suggests `draugr init` instead of a `config.exclude` example, SARIF files show `findings not read`, and CAVEATS names no config key. Under the priority counts, "These bands rank severity alone" is gone, and the classification warning is followed by a `draugr classify` pointer.
+
+### Fixed
+
+- **A narrow terminal no longer prints a file path with its start cut off.** When the terminal is too narrow to show a row's first path in full, the FOUND list now shows the file count, such as `2 files`, so every path shown is complete and can be copied into an exclude or a shell.
+
+## [0.199.0] - 2026-12-01
+
+### Changed
+
+- **`draugr tools install` fetches kube-bench 0.17.0**, up from 0.16.0, and the `kube-bench-job` scanner runs the same release. Kubernetes 1.34 and 1.35 are audited against CIS 2.0, which keeps CIS 1.12's check numbers. A k3s 1.28 cluster is audited against `k3s-cis-1.10`, and k3s 1.29 or later against `k3s-cis-1.11`.
+
+- **`draugr doctor` names 5.53.0 as the Prowler release Draugr's AWS, Azure and Google Cloud checks were verified against.** With another release on PATH, doctor warns that a check whose reads changed may be discarded though it ran, or kept though a permission it needs was denied, and suggests `pip install prowler==5.53.0`. Other releases still run.
+
+### Fixed
+
+- **A failed scanner download names who refused it.** The error from `draugr tools install` names the host that answered after redirects, its `Server` and `Via` headers when sent, and the error page's title or the first 200 characters of its body, so you can tell an upstream outage from a proxy or rate limit.
+
+- **`draugr tools install` retries a download that may succeed on a second try.** After a server error, a rate limit, a nonstandard status, a failed connection or a cut-short body, it tries three more times over seven seconds, warning with the reason each time. A missing or forbidden file, or a checksum or signature mismatch, still fails at once.
+
+- **`draugr tools outdated` works on shared CI runners for tools released on GitHub.** It reads each tool's newest release from github.com's `releases/latest` page, which needs no token, instead of GitHub's API, so neither the API's rate limit nor an organization's IP allow list stops the comparison.
+
+## [0.198.0] - 2026-11-30
+
+### Added
+
+- **A scan tells you where `ships: images` would lower findings.** Where no binary in a component's images installs a finding's version and the component does not declare `ships`, `SIGNALS` names the component and how many findings the key would lower, if those images are everything it ships. The HTML and markdown reports show the same.
+
+- **`SIGNALS` counts the findings `not shipped` lowered.** The row appears in the console, HTML and markdown reports, and links to its findings in HTML. The HTML row of a lowered finding now names the version each binary installs.
+
+### Fixed
+
+- **`draugr diff` no longer counts an earlier scan's reports as uncommitted files.** Scanning to `base/`, committing, then scanning to `head/` reported `base/` itself as `1 uncommitted file not compared`, and failed a gate listing `uncommitted-files`. A folder holding a `report.json` or `results.sarif` Draugr wrote is now left out, in `draugr scan` too. Any other file in it still counts.
+
+- **A finding lowered as `not shipped` now shows why at a normal terminal width.** The line under it names the version each binary in the images installs, ahead of the call path that used to push it off the edge.
+
+## [0.197.0] - 2026-11-30
+
+### Added
+
+- **A Go dependency finding can rank a level lower when no image ships it.** Declare `ships: images` on a component to say its images are everything it ships. A finding in a `go.mod` that no Go binary built from it installs at its version then drops one level, marked `↓ not shipped`. Without the line, `report.json` only records the comparison.
+
+### Fixed
+
+- **An AI assistant's scan now fails on the caveats your gate lists.** The MCP `scan` tool returns `fail` when a caveat listed in `config.gate.failOnCaveats` is raised, as `draugr scan` does. It names each one under `failedCaveats`, and a report it delivers gives the same verdict.
+
+- **`draugr diff` says when uncommitted changes were not compared.** A scan reads the committed revision, so the diff's first line now counts the uncommitted files it did not compare and names the commit it read. The diff fails where `config.gate.failOnCaveats` lists `uncommitted-files`.
+
+- **`draugr init --help` describes the file init writes.** It says init writes `config.detect: true`, that every scan turns on `sca`, `secrets`, `sast` and what the files call for, and that `draugr doctor` lists what was turned on, instead of describing a scanner per file found.
+
+- **`propose_saga` now describes its output correctly to AI assistants.** Its descriptions say the descriptor sets `config.detect: true`, and that the controls a scan turns on come back in a separate `controls` field.
+
+## [0.196.1] - 2026-11-29
+
+### Fixed
+
+- **`draugr scan --view actions` reads cleanly in a 50-column terminal.** Lines wrap between words instead of running past the edge. Each entry under TRY keeps its description, on the line below. Caveat notes are no longer cut short, and a `key: value` pair or a number and its noun stays on one line. Output to a file or a pipe is unchanged.
+
+## [0.196.0] - 2026-11-29
+
+### Added
+
+- **`draugr init` writes a short descriptor that keeps up with your files.** It sets `config.detect: true` instead of listing controls, so each run turns on what your files call for, as `draugr scan .` does, such as `iac` once a Dockerfile appears. Controls you write still apply as written. `draugr doctor` lists what was turned on and why.
+
+### Fixed
+
+- **A local scan ends on its closer and exit message.** Outside CI, the note that publishers needing GitHub Actions, GitLab CI or Azure Pipelines were skipped no longer prints after the closer. It is logged at debug level, so `--log-level debug` shows it locally. On a CI system it still prints at info.
+
+- **An assistant's scan on a machine missing a scanner now matches `draugr scan`.** When `config.detect` turns on a scanner such as gosec or retire.js and this machine can't run it, the `scan` tool your assistant calls lists the files it skipped under `notChecked` instead of ending in an error. `check_tools` reports that scanner as optional, as `draugr doctor` does.
+
+- **`draugr config keys` says when `output.palette` applies.** Its row now notes that the palette takes effect only on a terminal that announces full color in `$COLORTERM`.
+
+- **`draugr diff` rows fit the terminal.** A rule id too wide for the Rule column, such as a Semgrep id, is written whole on a line under its row, with `↓` left in the cell, so one long id no longer pushes every row of the RERANKED, CHANGED and PRIORITY CHANGED tables past the edge. Piped output is unchanged.
+
+- **`draugr scan --view actions` fits an 80-column terminal.** Long notes, receipts and the closing error wrap between words instead of running off the edge, and on a narrow terminal an action's location moves to a line of its own rather than being cut, so it can still be copied into `config.exclude` whole.
+
+- **The last lines of a scan name the caveats that fail it.** The closer now says which kind failed and where, such as `unread-files in api and storefront fail the run`, instead of only counting them. On a narrower terminal it names the kinds without the components, and on a narrower one still it counts them.
+
+## [0.195.0] - 2026-11-28
+
+### Added
+
+- **Choose colors that read on a white terminal.** Set `output.palette: light-background` in `~/.draugr/config.yaml` and P2, caveats and `↑ KEV` turn from yellow to amber, and P3 from blue-grey to blue, so every color keeps at least 3:1 contrast on white. `standard` is the default.
+
+### Changed
+
+- **A pass and a fixed version are blue, not green.** In the HTML report and on terminals that set `COLORTERM=truecolor`, `pass` and the version that ends a finding (`→ 3.5.0`) are blue, because green and red look alike to a reader with deuteranomaly. Other terminals keep green.
+
+- **A scan ends on its answer.** The last lines of `draugr scan` repeat the verdict and counts, name the controls and caveats that fail the run, and give the first `FIX FIRST` row again: its rule, its fix and where it is. A long run that scrolled its top away still ends with what failed and where to start.
+
+### Fixed
+
+- **A caveat that fails the run reads FAIL, not ERROR.** The caveat's component and the controls it names now read `FAIL` in the console, markdown and HTML reports. The component used to read `ERROR`, and a control `pass` or `FAIL`. `ERROR` stays for a target no scanner read, so a caveat no longer sends you looking for a scanner that broke.
+
+## [0.194.0] - 2026-11-28
+
+### Added
+
+- **`jfrog-simple-json` imports JFrog's SAST, secrets and IaC findings**, not only its dependency vulnerabilities. Import the file `jf audit --format simple-json` writes once into each of `sca`, `sast`, `secrets` and `iac`; each import reads that control's findings at their file and line, with JFrog's rule and severity and, for SAST, the CWE.
+
+### Changed
+
+- **A policy setting your organization's plan does not enforce reads as observed, not as failing.** Where a Draugr server marks an enforce setting `not-on-plan`, a scan's POLICY block and `draugr doctor` show `observed, enforcement not on the plan`, not `fails the gate`. Any other reason a server gives for not enforcing a setting reads as observed too, even one this version does not know.
+
+- **`draugr doctor` says when the Prowler on PATH is not 5.52.0.** Draugr's list of what each AWS, Azure and Google Cloud check reads comes from that release. For any other, doctor suggests `pip install prowler==5.52.0` and warns that a check's result may be dropped though it ran, or kept though a read it needs was denied. Other releases still run.
+
+### Fixed
+
+- **A run that fails on its findings and on a caveat or a scanner error says both.** The last line names the failing gate first, then what the scan did not cover, and no longer suggests `--allow-scan-errors` where accepting the partial results would still fail the run.
+
+- **A scan on a fresh machine lists every missing feed in one error.** With KEV, EPSS or OSV.dev advisories read from the cache, the error names every feed the cache lacks, the Go vulnerability database included, and gives one `draugr feeds update` that fetches them. Before, the scan stopped at the first missing feed.
+
+- **`get_saga_schema` answers one descriptor field at a time.** Pass `field` as a dotted path, such as `components.exposure`, for that field's meaning and accepted values, or leave it out for an outline of every field. The whole schema was longer than Claude Code passes to a model, which then guessed values such as an exposure.
+
+- **`draugr version` in an image built from `contrib/docker/Dockerfile` names its commit and build time.** It printed `commit none, built unknown`, so a report from the container could not say which build it came from.
+
+## [0.193.0] - 2026-11-26
+
+### Added
+
+- **A scan that publishes to a Draugr server says where the run went.** The console ends with a Published block, and the HTML report repeats it in its footer. Each names the project, and gives the address of the run's page, or the run's id and the server where the server returns no address.
+
+- **`draugr doctor` and `draugr scan --evidence` say how current the Sigstore trust root is.** They name the version of the trust root cosign holds and when cosign last refreshed it, as they do for the Trivy and Grype databases and the Nuclei template set.
+
+### Changed
+
+- **`draugr diff` counts what failed a run in its first line.** A control the change stops or narrows, or an ignore file or VEX document it edits, now appears as `1 control stopped` or `2 files need trust` ahead of the findings, and the note says the gate fails until the pipeline trusts the change.
+
+- **`draugr diff` says why a reranked finding moved.** A component that declared a new exposure or criticality gets one line under `RERANKED`, and a row names what moved that finding alone, such as `↑ KEV`, `↓ unreachable` or a new severity. The pull-request comment and `--format json` carry the same.
+
+- **`draugr tools install` fetches newer versions:** cosign 3.1.6 (was 3.1.4), grype 0.122.1 (was 0.121.0), retire 6.1.2 (was 6.1.0), semgrep 1.187.0 (was 1.182.1), syft 1.57.2 (was 1.55.0) and trivy 0.76.2 (was 0.76.1), and it builds govulncheck 1.10.0 with go1.27.4 (was 1.9.0 with go1.27.3).
+
+- **`draugr tools install semgrep` installs the pinned, hash-checked set on Python 3.10 to 3.14, on x86-64 Linux and Apple-silicon macOS.** Before, only the Python the set was resolved with got it, and the others installed unverified. `pip check` now confirms the pinned tree is complete. Linux on arm64 or musl still installs unverified.
+
+### Fixed
+
+- **`draugr diff` no longer cuts a word from its note about a base report that records no declarations.** The note now reads "so this change's own declarations decide".
+
+- **A saved report keeps each suppression's VEX details.** `results.sarif` now records a suppression's VEX status and justification, the VEX statement and document it came from, and the service an imported alert was dismissed in, so the MCP `summarize_report` and `draugr diff` read them back.
+
+- **The provenance control passes again on an image whose provenance is a GitHub artifact attestation.** cosign 3.1.6 refuses such an attestation where earlier versions printed it, which stopped the control. An attestation from a declared signer passes, and discovery names who signed it.
+
+## [0.192.0] - 2026-11-26
+
+### Added
+
+- **Import Aqua image scans.** An import with `format: aqua-json` reads what Aqua's `scannercli scan --jsonfile` writes into `images`: each vulnerable package with its installed and fixed versions, under its CVE so KEV and EPSS reach it, rated by Aqua's CVSS score or severity, whichever is more severe.
+
+- **Import Mend's dependency scan.** An import with `format: mend-json` reads the JSON `mend dep --format json --export-results` writes into `sca`: each vulnerable library with its installed version, the fixed version Mend names, its CVE so KEV and EPSS reach it, and Mend's severity. A transitive library's detail names the direct dependency that brings it in.
+
+- **Import Prisma Cloud image scans.** An import with `format: twistcli-json` reads what `twistcli images scan --output-file` writes into `images`: each vulnerable package with its installed and fixed versions, under its CVE so KEV and EPSS reach it, rated by its CVSS score, or by Prisma Cloud's severity where that is more severe.
+
+- **Import Semgrep's JSON, Supply Chain findings included.** `format: semgrep-json` reads what `semgrep ci --json-output` writes. Import the file once into `sast` for code results, rated from each rule's impact and likelihood, and once into `sca` for Supply Chain results, with the package, installed and fixed versions and CVE, so KEV and EPSS reach them.
+
+- **Read a SonarQube project's security issues into `sast`.** An import with `source: sonarqube` and `project:` reads them from SonarQube Cloud, or the server named in `$SONAR_HOST_URL`, with `$SONAR_TOKEN`. Each finding keeps its file, line, rule and severity. An accepted issue is set aside with its latest comment as the reason. Run the scan after SonarQube analyzes the same commit.
+
+- **Run Draugr in a container you build.** `contrib/docker/Dockerfile` builds an image holding Draugr and the scanners a first scan runs. Before a scan, the container fetches the KEV, EPSS and Go vulnerability feeds, keeping a copy less than a day old. [Run Draugr in a container](https://draugr.dev/docs/latest/guides/docker/) shows how to build it and keep the feeds and databases in volumes.
+
+### Fixed
+
+- **A Trivy import goes only into the control its scan belongs to.** `draugr validate` and the editor refuse a `trivy-json` file imported into `secrets`, `iac` or another control its scan does not cover. An image scan from `trivy image --format json` imports into `images`, each finding at the image Trivy scanned, and a filesystem scan into `sca`.
+
+- **Every import goes only into the control its format's findings belong to.** `draugr validate` and the editor refuse a JFrog, GitLab, Veracode, govulncheck, Grype or OSV-Scanner file imported into another control, such as JFrog's dependency findings into `sast`.
+
+- **`draugr tools outdated` reads a public release listing when GitHub refuses your `GITHUB_TOKEN`.** It asks again without the token, so a token GitHub rejects no longer stops a tool from being compared. When GitHub refuses the request without the token too, the error prints the reason GitHub gave beside its status.
+
+## [0.191.0] - 2026-11-26
+
+### Added
+
+- **`draugr doctor --json` lists every place a tool cannot write.** A tool's new `unwritable` field has one entry for each such place, with its `path` and the `variable` to set to move it. A script can now fix them all in one run. `cannotWrite` still names the first.
+
+- **Import Checkmarx One's own JSON.** An import with `format: checkmarx-one-json` reads what `cx results show --report-format json` writes. Import the file once for each of `sast`, `sca` and `iac`. It reads code findings with their CWE, dependency findings with their package, versions and CVE, and KICS findings. A result triaged Not Exploitable or Ignored counts as suppressed by the tool.
+
+- **Import GitLab security reports.** An import with `format: gitlab-sast` reads a GitLab SAST report, such as Semgrep writes with `--gitlab-sast`, and `format: gitlab-dependency-scanning` reads a Gemnasium dependency scanning report, each finding with its rule or package, CVE, fixed version and the severity the report states.
+
+- **Import JFrog Xray's dependency findings.** An import with `format: jfrog-simple-json` reads what `jf audit --format simple-json` writes, each vulnerable package with its installed and fixed version, CVE and Xray's severity, in each manifest that brings it in.
+
+- **Keep a scan's results when one tool runs out of memory, with `--tool-memory 8GiB` or `scan.toolMemory`.** On Linux, Draugr stops a tool once it and the processes it starts hold more than that much memory, and fails only that control. Without the bound, a memory limit on the scan can end every control at once.
+
+### Fixed
+
+- **`draugr diff` keeps an image or dependency finding unchanged when the vulnerability feed rewords its advisory.** The same package at the same version was reported fixed and new, which failed a gate on new findings for a pull request that changed nothing. A change in priority band on these findings now shows as reranked.
+
+## [0.190.1] - 2026-11-25
+
+### Fixed
+
+- **An advisory two imported files name by different ids is counted once.** One file names it by GitHub advisory id, the other by CVE. Where the first lists the CVE as an alias, or Draugr looked it up, the two now merge even where only one file gives a package URL, as Trivy's SARIF gives none for a Go module.
+
+- **`draugr doctor` lists every place a tool can't write.** Before, a row named only the first. With both `GOMODCACHE` and `GOCACHE` unwritable, the gosec and govulncheck rows now name both in the Notes column, so you can fix both before running again.
+
+## [0.190.0] - 2026-11-25
+
+### Added
+
+- **Find the CVE of npm, PyPI, crates.io and Go findings that name only an advisory id.** With `kev` or `epss` on, set `config.exploitability.advisories`, for example `[npm, pypi]`, and Draugr reads those ecosystems' OSV.dev advisories, so KEV and EPSS apply. Each CVE found names its source and license.
+
+### Fixed
+
+- **An imported finding whose path matches no file in the checkout is kept.** gosec writes such a relative path for a Go module in a subdirectory. The file is listed under `unread-files`, and `paths:` and `ignore:` no longer drop the finding.
+
+- **`draugr doctor` checks Go's module and build caches when gosec or govulncheck runs.** On a read-only home directory it reports `can't write` and names `GOMODCACHE` or `GOCACHE`, where it used to pass and the scan then failed.
+
+## [0.189.5] - 2026-11-25
+
+### Fixed
+
+- **A scan works when your home directory is read-only.** Set `DRAUGR_HOME` to a directory you can write to, and what Trivy, Grype, Syft, Semgrep, cosign and Nuclei write as they run goes under it, so the scan no longer fails. `draugr doctor` marks a tool that cannot write where it keeps its data, names the place, and fails.
+
+- **`draugr feeds --help` says when a scan fetches a feed itself.** A scan fetches KEV and EPSS, when set to `auto`, if the copy is missing or stale. Online, it fetches the Go vulnerability database again if a copy you fetched is too old or fails its checks.
+
+- **Pull requests no longer warn that the branch's code-scanning configuration is missing.** The GitHub Action now uploads a pull request's new findings under the same category as the branch's own scan, so GitHub can compare the two.
+
+- **REPORTS fits your terminal with a long `-o` path.** Each report's path stays whole on its line, with what the file is for on the next, instead of padding every row past the edge.
+
+- **The HTML report names every way findings were set aside.** It now lists a setting such as `config.controls.sca.devDependencies: suppress`, and a scanner configuration file such as `.semgrepignore` that kept findings without listing them, as the console and Markdown reports already did.
+
+## [0.189.4] - 2026-11-25
+
+### Fixed
+
+- **A pull request that adds or edits a `.semgrepignore` in any directory of a scanned repository now fails the gate until it merges, as one at the root already did.** Semgrep reads the file wherever it sits. The run names it by its path, such as `src/.semgrepignore`, and the console and Markdown reports list each one as set aside.
+
+- **Against a base report kept from Draugr 0.189.3 or earlier, `draugr diff` and `scan --base` pass a pull request that leaves a nested `.semgrepignore` alone.** Those releases did not record nested files, so the diff reads them at the base's commit. A shallow clone without that commit holds the file as added and prints the `git fetch` that clears it.
+
+## [0.189.3] - 2026-11-25
+
+### Fixed
+
+- **A pull request passes the gate again when a repository's `revision` is set from a pipeline variable, such as `${{ GITHUB_SHA }}`, and the descriptor is unchanged.** 0.189.2 read each commit as a moved revision and failed every such pull request. The gate now compares `url`, `paths`, `ignore` and `revision` as the descriptor writes them, not as the variables resolve.
+
+## [0.189.2] - 2026-11-25
+
+### Changed
+
+- **A finding set aside by an inline directive on a line a change adds is now listed as accepted by that change.** The console and the pull request comment read `accepted by this change: suppressed in source (nosemgrep)` for a `# nosemgrep`, `gitleaks:allow` or `#nosec`, and the gate does not hold.
+
+- **Comparing a 0.189.2 head against a base report from 0.189.1 or earlier can hold the change.** Scan the base with the same release as the head, as the GitHub, GitLab and Azure templates already do.
+
+### Fixed
+
+- **A pull request that adds an `ignore` entry or changes a repository's `revision` now fails the gate until it merges.** The run names what changed, and `--trust-descriptor-change` with the digest it prints lets an intended change through.
+
+- **A pull request that adds or edits a file that can set findings aside now fails the gate until it merges.** This covers a VEX document, `.trivyignore`, `.gitleaksignore`, `.semgrepignore`, `.gitleaks.toml` and a ruleset a setting names. Pass an intended change with the digest the run prints.
+
+- **A pull request that changes a control's settings now fails the gate until it merges.** This covers switching sca's scanner, narrowing a scanner's options and changing a control's own setting. Turning on one more scanner still passes. Trust an intended change with the digest the run prints.
+
+## [0.189.1] - 2026-11-24
+
+### Fixed
+
+- **A monorepo pull request that turns a control off for one component now fails the gate on new findings.** Where components split one repository by `paths`, `draugr diff` and `draugr scan --base` counted the control as running while any component ran it there, and the base's findings read as fixed. Narrowing `paths` now counts too.
+
+## [0.189.0] - 2026-11-24
+
+### Added
+
+- **A pull request that changes its descriptor on purpose can pass the gate.** A diff held to the base's descriptor prints a digest of the pull request's. Pass it as `--trust-descriptor-change` in that pull request's pipeline (the Action's `trust-descriptor-change`, GitLab's `DRAUGR_TRUST_DESCRIPTOR_CHANGE`, Azure's `trustDescriptorChange`), and that descriptor decides. A later edit changes the digest, so it is held again.
+
+### Changed
+
+- **`draugr init` turns on OSV-Scanner beside Trivy where the tree holds a `Cargo.lock`, and so does a scan with no descriptor.** On a Rust project it reported five flaws in pinned versions that Trivy missed, for about 0.3s more per scan. Its database is a 4 MB download from `osv-vulnerabilities.storage.googleapis.com`, so scan once online before scanning offline. Python stays opt-in.
+
+- **The GitHub workflows in the docs gate pull requests.** Each one is a file under `examples/` and sets `fail-on-new: P1`, so a pull request fails on a new P1 finding with the descriptor `draugr init` writes. `examples/github-actions-code-scanning.yml` now gates a push at the action's default, any P1 finding, instead of `fail-on: error`.
+
+### Fixed
+
+- **`draugr diff` no longer says a change sets no gate when it read no descriptor for it.** Where no descriptor is in reach, its note on why the base's gate applies now says no descriptor was read for the change.
+
+- **`draugr diff --view actions` names the version each upgrade goes to**, `Upgrade urllib3 1.26.5 → 2.6.0`, as `draugr scan` does. Where the findings one upgrade clears are fixed in different releases, it names the one that clears them all.
+
+### Security
+
+- **A pull request is held to its base's descriptor until it merges.** `draugr diff` and `draugr scan --base` rank a new finding by the two descriptors' higher exposure and criticality, fail where the change turns off a control the base ran, and gate a finding it excludes. Rescan the base with this release: an older `results.sarif` records no descriptor.
+
+- **Fixes [GHSA-3wqw-wvq7-v4rf](https://github.com/draugr-dev/draugr/security/advisories/GHSA-3wqw-wvq7-v4rf), which affects 0.20.0 through 0.188.1.** Upgrade if a pull request can edit the descriptor without the review the pipeline files get. Then check the pull requests the gate passed on those versions for a descriptor change that lowered a component's `exposure` or `criticality`, turned a control off, or excluded a finding the pull request added.
+
+## [0.188.1] - 2026-11-23
+
+### Security
+
+- **These changes fix [GHSA-qjj2-j3rr-4fq8](https://github.com/draugr-dev/draugr/security/advisories/GHSA-qjj2-j3rr-4fq8), which affects 0.164.0 through 0.188.0.** Upgrade if a pipeline on those versions takes its gate on new findings only from `config.gate.failOnNew` in the descriptor, with no `--fail-on-new` (the GitHub Action's `fail-on-new` input is empty by default). Check the pull requests it passed for one that removed or loosened that setting.
+
+- **A pull request can no longer turn off the new-findings gate by editing the descriptor.** `draugr diff` and `draugr scan --base` apply the stricter of the base's `config.gate.failOnNew` and the change's own, and print when the base's setting decided. `results.sarif` now records it, so scan the base with 0.188.1 or later. An explicit `--fail-on-new` still replaces both.
+
+## [0.188.0] - 2026-11-23
+
+### Changed
+
+- **`draugr init` writes `iac` commented out when the repository has no infrastructure code.** The `hosts:` example appears only where something serves, such as an OpenAPI document or a Dockerfile with `EXPOSE`. A scan with no descriptor turns on `iac` and shows `hosts` under the same conditions.
+
+### Fixed
+
+- **A Dependabot alert and your own scanner's finding of the same flaw now count once.** Where both name the same advisory, package and manifest, and the installed version is inside the versions the alert says are affected, the higher-priority copy counts and the other is listed as also found by. Before, each such advisory counted twice.
+
+- **OSV-Scanner's Go findings now merge with Trivy's and Grype's.** OSV-Scanner's Go module versions now carry the leading `v` go.mod writes, so a Go advisory is no longer counted, gated and listed twice. Imported Grype and OSV-Scanner files that name one Go module version now give one upgrade, not two.
+
+- **A govulncheck run that does not finish names the modules it left unchecked.** When govulncheck is killed, usually for lack of memory, or fails partway, the scan still fails, and every `go.mod` it was given is now listed as unread with the reason. `failOnCaveats: [unread-files]` reads them like any other unread file.
+
+- **A scan of an image built here and never pushed now says why when no Docker daemon is reachable.** The error suggests pushing the image to a registry the scan can reach, or mounting the daemon's socket, which gives the scan's container full control of the host.
+
+- **A scan that stops because the draugr-api publisher has its address and no token, or a token and no address, now says so.** The message names the missing variable and says no scanner ran. To go on, set the missing variable, or unset the one that is set to scan without publishing.
+
+- **A secret in a text file whose name looks like an archive's is now found.** Gitleaks skips a file whose name holds an archive extension, such as `notes.zip.txt`, unread. Draugr now searches such a file at its own path when it is text, with your Gitleaks allowlists and `.gitleaksignore` applied. A real archive is still listed unread.
+
+- **An imported SARIF file that states a commit and no repository is no longer held to the repository declared as `.`.** In a component with several repositories, it stops the run, naming the repositories the component declares, so you add `repositoryUri` to the file. With one repository it binds as before.
+
+- **`draugr diff` and `draugr scan --base` judge a flaw across scanners.** A flaw is new only when no scanner's copy was in the base, and fixed only when none reports it at the head. Turning a scanner on or off no longer reads as a new or fixed flaw, so a `failOnNew` gate passes on flaws main already had.
+
+- **`draugr doctor` now fails an imported file written for another commit.** It holds the file to the commit the scan reads, from the file or the import's `commit:`, and fails it with the scan's message, so you find it before `draugr scan` stops on it. A file with no commit passes and names the `unbound-imports` caveat the scan lists.
+
+- **`draugr init` and a zero-config scan no longer list a Dockerfile's own ignore file as a Dockerfile.** `Dockerfile.agent.dockerignore` stays out of the Dockerfile row under FOUND and out of the count before `+N`.
+
+- **`draugr init` and a zero-config scan no longer turn on retire.js for a test file whose name carries a version**, such as `release-2.2.test.js`. A `*.test.js` or `*.spec.js` file counts as copied JavaScript only under `vendor/`. A library copied into a test directory is still read.
+
+- **FOUND and TRY fit your terminal.** `draugr init` and a scan with no descriptor cut a long file list to the paths that fit and count the rest, and a TRY command too long for its column puts its description on the next line. Output to a file or a pipe is unchanged.
+
+- **KICS and Trivy now count a whole-Dockerfile check once.** With KICS on beside trivy-config, a Dockerfile with no `HEALTHCHECK` or no `USER` that does not start with its `FROM` was counted twice. Each such finding is now counted once and names the other tool's copy.
+
+- **A Go advisory id and its CVE now count as one flaw.** A finding named only by its GitHub advisory id, such as a govulncheck import's, and another scanner's copy named by its CVE now count as one flaw when the Go vulnerability database lists that CVE as the record's only one. The flaw keeps the higher band.
+
+- **The developer-tool label no longer says where the tool runs.** A finding in a developer tool's dependencies, such as a lockfile under `.config/mise/`, is labeled `developer tool`. The old label said the tool runs in CI, which Draugr cannot know.
+
+- **The first scan after `draugr init` no longer counts the new descriptor as uncommitted.** The descriptor a scan is given, its fragments and its configuration file, such as `draugr.config.yaml`, are left out of the `uncommitted-files` count, because Draugr reads them from disk whether or not they are committed.
+
+- **Turning KICS on no longer fails a run over an ordinary comment.** A manifest or Dockerfile with a plain `#` comment and no `kics-scan` comment was reported as having lines KICS ignored, which failed a descriptor with `failOnCaveats: [unread-files]`. A file holding a `kics-scan` comment is still named as not checked by KICS.
+
+- **Two components that import the same file each get their own account of it.** The import's row under the control named only one of them, whichever read the file first, on a fresh run and from the cache alike. Each now names its own component.
+
+- **With `sca` on `grype-fs`, dependency health now asks about every package it read.** A package on the OSSF Malicious Packages list that no advisory names is reported as a `malicious-package` finding, as it already was with `trivy-fs`.
+
+## [0.187.1] - 2026-11-23
+
+### Fixed
+
+- **Go findings are no longer ranked lower as unreachable when govulncheck could not load their module on the scanning machine.** A windows/amd64 or darwin/arm64 run that loaded it used to decide, and its findings were marked `↓ unreachable`. They now keep their priority, with no mark. A severity or priority gate may newly fail.
+
+## [0.187.0] - 2026-11-22
+
+### Added
+
+- **Run KICS beside Trivy on infrastructure code.** With `config.controls.iac.kics.enabled: true`, Checkmarx KICS runs as a second `iac` scanner, from its pinned image with no network and the checkout read-only, and a setting both tools flag on one resource counts once. `draugr doctor` names the `docker pull` command when the image is missing.
+
+- **Stop a leaked credential before it is committed.** Draugr's pre-commit hook fails a commit that adds a finding the last commit did not have, and passes one that only carries existing findings. It checks for credentials by default; `args` in `.pre-commit-config.yaml` replaces that with your own descriptor, controls or gate. [The pre-commit guide](https://github.com/draugr-dev/draugr/blob/v0.187.0/docs/guides/pre-commit.md) sets it up.
+
+- **The classify guide says how to pick exposure and criticality for a library**, by where it is used: a library inside public services stays public, and one only a build tool uses may declare internal on its owner's say-so. A lower declaration ranks its findings lower, so it is made in the descriptor, where review sees it.
+
+- **Turn on OSV-Scanner for `sca`** to add the PyPA, RustSec, Go and Erlang advisories Trivy and Grype do not carry. Set `config.controls.sca.osvScanner.enabled: true`, and its findings merge with Trivy's and Grype's. It never sends your package list to OSV: it downloads each ecosystem's database once per run and reads it locally. `draugr tools install osv-scanner` fetches it.
+
+### Changed
+
+- **`report.json` says how many infrastructure files `iac` checked.** Its `dependencyFiles` list now has an `iac` entry whose `read` counts the configuration files Trivy checked. Files it could not read in full are listed under `unread`, as before.
+
+### Fixed
+
+- **A cosign download cut short no longer fails the GitHub Action.** With `verify` on, the action tries the cosign install once more when the first attempt fails, with the same pinned installer and checks. When both attempts fail, the job says it could not install cosign, not that the scan failed.
+
+- **A first scan on a slow network no longer fails `images` or `licenses` on Trivy's cache lock.** A run's image scans now wait for each other at Trivy's image cache, so a slow pull delays the next image scan instead of failing it. `stats.toolWaitsMs` in `report.json` shows how long they waited.
+
+- **A Python finding named by its PyPA id (`PYSEC-…`) now merges with the same flaw under its CVE.** An imported pip-audit or OSV-Scanner file and Trivy no longer count one advisory twice.
+
+- **A version range and its lockfile no longer count one advisory twice.** With `trivyFs.detectionPriority: comprehensive`, an advisory reported both for a `requirements.txt` range such as `pillow>=10.4` and for the lockfile beside it is now counted once, at the lockfile's line and version. The range's copy stays in the report, counted under it.
+
+## [0.186.2] - 2026-11-22
+
+### Changed
+
+- **Go findings with no govulncheck call path are ranked lower again.** 0.186.0 stopped lowering them, and 0.186.1 never published. Their severity drops one level and the band is recomputed, usually by a step. The console marks them `↓ unreachable` and names the build, such as `govulncheck on linux/amd64`. A severity or priority gate may newly pass.
+
+### Security
+
+- **Draugr's own Go dependencies are updated for three advisories.** golang.org/x/net v0.62.0 fixes CVE-2026-78661 and CVE-2026-97045, and every earlier Draugr release ships an older x/net. golang.org/x/crypto v0.59.0 fixes GO-2026-5932 in v0.58.0, shipped since Draugr 0.174.0. govulncheck finds no call path from Draugr to any of them, so upgrading is all there is to do.
+
+## [0.186.1] - 2026-11-22
+
+### Changed
+
+- **Go findings with no govulncheck call path are lowered again.** Their ranked severity drops one level, high to medium, and the band is recomputed, so it usually drops a step. The console marks them `↓ unreachable` and credits the build, such as `govulncheck on linux/amd64, 2026-11-22`, which `report.json` records as `reachability.build`. A severity or priority gate may newly pass.
+
+## [0.186.0] - 2026-11-22
+
+### Added
+
+- **Import Veracode Pipeline Scan results.** An import with `format: veracode-pipeline-json` reads the `results.json` Pipeline Scan writes with `-jo true` into `sast`. Each flaw keeps its file, line, CWE and Veracode's severity, and a Java class named by its bare file name is placed at its file in the checkout.
+
+### Changed
+
+- **Go findings with no govulncheck call path are no longer lowered.** They keep their severity and priority and no longer show `↓ unreachable`; the verdict stays in report.json and the HTML report. Some findings now rank higher, so a gate on severity or priority can newly fail. Fix them, or add them to `config.exclude` with a reason.
+
+### Fixed
+
+- **A flaw two scanners found is now one code-scanning alert in every upload path.** The GitHub Action's `sarif` output, `code-scanning.sarif` and `draugr diff --format sarif` list it once, naming the second scanner in `correlation.alsoFoundBy`. Before, only the `github` publisher did, and an `upload-sarif` step opened one alert per scanner.
+
+- **A Go module the go command will not load is reported with its fix.** When gosec or govulncheck cannot load a module, the error or caveat now ends with the command the go command printed, such as `go mod tidy`. Before, the message stopped at `to update it:`.
+
+- **A vulnerability with no score yet now ranks as high, labeled `not scored yet`.** It used to rank low (Trivy, Grype) or medium (OSV-Scanner). A gate on severity or priority can newly fail on these. Fix the finding, or add it to `config.exclude` with a reason. The rank updates once its database publishes a score.
+
+- **Importing a govulncheck file now warns about the Go modules it did not analyze.** Each is listed under `unread-files` with the `govulncheck -C <dir>` command to run and import. Before, those modules' findings had no reachability verdict and nothing said so.
+
+## [0.185.0] - 2026-11-21
+
+### Added
+
+- **Install tools somewhere other than `~/.draugr`.** Set `DRAUGR_HOME` to an absolute path, such as a CI runner's shared tool cache. `draugr tools install` then writes there, every command looks there before `PATH`, and `draugr doctor` names the directory it used.
+
+### Changed
+
+- **`draugr validate` refuses a `references` entry missing `type` or `link`.** The schema already required both. Add the missing field, or remove the entry.
+
+- **Scans no longer limit each tool's threads by default.** Each tool sizes itself to the machine, which roughly halves a scan of a large Go repository. If a tool is killed for memory, rerun with `--limit-tool-threads`, or set `scan.limitToolThreads` to true in `draugr.config.yaml`. `--share-workers` turns the limit on too.
+
+### Fixed
+
+- **An assistant's scan now follows your `draugr.config.yaml`.** The MCP `scan` tool reads `scan.jobs`, `scan.limitToolThreads` and the new `scan.shareWorkers`, so a limit you set for `draugr scan` also applies when an assistant starts the scan.
+
+- **Your editor flags the import and publisher settings Draugr refuses.** The Saga schema now marks a `converter`, `severity`, `suppressions`, `tokenEnv` or `repository` on an import that cannot take it, a missing `converter` on `draugr-converter`, an empty exclusion or `select`, a VEX source naming two places, and an incomplete signer.
+
+## [0.184.0] - 2026-11-20
+
+### Added
+
+- **Import a tool Draugr has no reader for, through a converter you declare.** Set `format: draugr-converter` and `converter:` with its name, its contract version and the properties it may set (`package`, `cwe`, `labels`, `reachable`, `raise`). Draugr refuses a file from another converter, a property not granted, and a converter import in a fragment. `contrib/converters/npm-audit` is a worked example.
+
+- **Import OSV-Scanner's own JSON.** Set `format: osv-scanner-json` on an import of what `osv-scanner scan --format json` writes. Each finding keeps its package, package URL, fixed version and CVSS score, and carries the advisory's CVE, so KEV and EPSS apply and it merges with another scanner's finding of that CVE. A file holding container-image or git results is refused.
+
+### Fixed
+
+- **Code scanning no longer refuses an upload holding a container-image finding.** The `github` publisher, `draugr diff --format sarif` and the new `code-scanning` report (`code-scanning.sarif`, the Action's `sarif` output) leave out the image reference GitHub refused, so the upload goes through. The Action now annotates a failed publish as an error.
+
+- **Code scanning shows findings inside container images.** A vulnerable package in an image appears in the Security tab on the `image:` line of the descriptor or fragment that declares the image. `results.sarif` still keeps the image reference as the finding's location.
+
+- **The Azure Pipelines template no longer publishes from pull-request builds.** Its scans run with `--no-publish` there, so a pull request's unmerged code sends no run to a Draugr server and posts no second comment beside the diff's. Push builds publish as before, and the reports are still written.
+
+## [0.183.0] - 2026-11-20
+
+### Added
+
+- **Import a repository's GitHub code-scanning and Dependabot alerts.** With `source: github-code-scanning` or `github-dependabot` on an import, Draugr reads the alerts from GitHub with the token in `GITHUB_TOKEN` or the variable `tokenEnv` names, and ranks and gates them like your own findings. An alert a person dismissed is set aside, with who and why; a bot's or rule's dismissal still counts.
+
+- **Import Grype's own JSON.** Set `format: grype-json` on an import of what `grype dir:. -o json` writes. Its findings keep their package, fixed version and CVE, so KEV and EPSS reach them and they merge with another scanner's finding of that CVE. A scan of an image (`grype <image>`) is refused; scan the directory instead.
+
+### Fixed
+
+- **A flaw two scanners found is now one code-scanning alert.** The `github` publisher uploads one finding per flaw, the one the gate counts, and its `correlation.alsoFoundBy` names the other scanners, so the Security tab no longer shows one alert per scanner. GitLab's security and Code Quality reports also list it once. `results.sarif` still holds every scanner's result.
+
+- **An imported SARIF file keeps every package an advisory affects.** Trivy's SARIF puts every Go dependency at `go.mod:1`, so one advisory in two packages used to import as one finding. Each package is now its own finding with its own fix. A result repeated exactly in one file counts once and is marked `folded`; nothing is dropped.
+
+- **Diff mode compares a pull request against the commit it was merged onto.** If the event's base differs from the commit GitHub merged the pull request onto, the Action now diffs against that commit and prints a notice. Changes the base branch made on its own are no longer counted as the pull request's.
+
+- **`draugr explain` no longer points at a SARIF file the scan didn't write.** If you scan with `-o` and your `--report` list leaves out `sarif`, the `TRY` hint now shows a scan command that writes it, keeping your formats and directory, followed by the `draugr explain` command that reads it.
+
+## [0.182.0] - 2026-11-17
+
+### Added
+
+- **Import Trivy's and govulncheck's own JSON.** Set `format: trivy-json` or `format: govulncheck-json` on an import, and Draugr reads the file as its own run of that tool would, keeping each finding's package, fixed version and package URL. Bound with `commit:`, a govulncheck file's reachability verdicts apply; unbound, its unreachable verdicts lower nothing.
+
+- **Imported SARIF findings the tool itself suppressed now show in ACCEPTED, and `suppressions: count` counts them.** Each imported tool gets its own row, such as `imported bandit  2 findings the tool suppressed, not counted`. `--evidence` lists where each was recorded and why, or `no reason given`.
+
+### Fixed
+
+- **A `config.exclude` path copied with its line, such as `deploy/rbac.yaml:18`, is refused instead of matching nothing.** `draugr validate` and `draugr scan` name the file to write, and say it sets aside every finding of the entry's rules in that file, not only that line.
+
+- **A Dockerfile with no `USER` whose entrypoint script drops to another user now gets a `DS-0002` finding that names that line, instead of asking for `USER`.** This applies where every root start ends in `exec su-exec`, `gosu`, `setpriv`, `runuser -u`, `s6-setuidgid` or `chpst -u`. It is listed after the rest of its band; band and gate count are unchanged.
+
+- **The `config.exclude` entry under `TRY` now includes `paths` and `expires`, so copying it no longer excludes the rule everywhere.** Before, the entry carried only the rule, so a copy set aside every finding of that rule in every file, including ones added later.
+
+## [0.181.1] - 2026-11-17
+
+### Fixed
+
+- **A finding whose SARIF suppression was rejected or is under review now counts.** An imported file's suppression set its finding aside whatever its `status`; now a `rejected` or `underReview` entry leaves the finding counting and says so in its detail, and a finding is set aside only when every entry is `accepted` or has no status.
+
+## [0.181.0] - 2026-11-17
+
+### Added
+
+- **An import can set `commit: ${{ GITHUB_SHA }}`, so a file from a tool that records no commit is checked against the commit this run reads.** A file for another commit stops the run and names both commits. Where the variable is unset, as on a laptop, the file is read without the check and listed under Caveats.
+
+- **`draugr init` proposes importing the SARIF you already have.** A `.sarif` file in the repository, or a CI step that writes or uploads one (`upload-sarif`, or a tool run with a SARIF flag), gets a commented `imports:` entry with the control its findings go in, and a row under `FOUND`.
+
+- **KEV and EPSS now cover findings that have only a Go or GitHub advisory id.** With `--kev` or `--epss`, a `GO-…` or `GHSA-…` finding with no CVE is matched through the CVE its Go vulnerability database record lists. `draugr feeds update govulndb` fetches the database; without it, the run counts the findings it could not check.
+
+### Changed
+
+- **A Go module made only of test files is labeled `test`.** A dependency finding in the `go.mod` of a module whose every `.go` file ends in `_test.go`, such as an end-to-end suite, is listed after shipped code and still counts. Where a component sets `nonShippingPaths` under `sca`, these findings are now set aside too.
+
+- **An imported SARIF file now follows the component's `paths:` and `ignore:`.** A finding in an excluded path is no longer counted for that component, so counts may fall, and a file covering a whole monorepo divides its findings between components. Where a component has several repositories, the file must name its own in `versionControlProvenance` to be scoped.
+
+- **`__fixtures__/` and `test_fixtures/` count as test directories.** A finding under either is labeled `test` and listed after shipped code, still counted. Where a component sets `nonShippingPaths`, findings there are now set aside too, and `draugr init` proposes an `ignore:` line for each. `test_server/` is not included, since a test server may ship.
+
+- **Imported SARIF findings take their severity from the tool that wrote them.** gosec, CodeQL, Fortify Static Code Analyzer, OWASP dependency-check and Snyk Open Source files are read on each tool's own scale, so a file with no numeric score can yield critical findings, and imported gosec MEDIUM and LOW findings may rank differently. `imports[].severity` maps any other tool's rating.
+
+### Fixed
+
+- **A finding on a Go dependency your build doesn't compile is now marked `not built`.** Where govulncheck analyzed the module, a `go.mod` requirement missing from that build is marked, with the platforms and build tags analyzed. The finding keeps its priority, because the platforms analyzed may not be all that ship.
+
+- **An imported dependency finding now carries its package and fixed version.** SARIF from Trivy, Grype or OSV-Scanner groups into one upgrade per package naming the release to move to, a CVE the file lists beside a GitHub or Go advisory id reaches KEV and EPSS, and Signals counts imported findings that name no CVE.
+
+- **An imported SARIF finding is counted once with the same finding from the control's own scanner.** A dependency finding merges on advisory and package, a code finding on rule, file and line, keeping the higher rating and naming both scanners. In a component with several repositories, the file's `versionControlProvenance` must name the repository it scanned.
+
+- **`draugr diff` no longer says "Nothing changed" when findings moved between priority bands.** A finding in both scans at another band, as after declaring a component's exposure or criticality, is listed as reranked with both bands (`P1 → P3`) in the console, the pull-request comment and JSON. The unchanged count no longer includes these findings.
+
+- **Trivy findings now join their copies under other advisory ids.** A Trivy finding keyed on a CVE is counted once with another scanner's copy keyed on the same flaw's GitHub advisory id, and a govulncheck reachability result recorded under that id now applies to the Trivy finding and its priority.
+
+- **Within a priority band, a finding something reaches now comes first.** Bands are unchanged; within each, a finding govulncheck shows a call path to is listed before one no analysis answered for, and both before one marked `↓ unreachable`, in the findings list and the fix list. Before, an unreachable finding could lead its band.
+
+## [0.180.0] - 2026-11-16
+
+### Changed
+
+- **An unquoted text value in a Saga now warns.** An unquoted `dir: true` or `version: 1.0` still loads as written, and `draugr validate` and every scan warn with the field, its line and the quoted value to write. Editors using the published schema flag it too, and a later release will refuse it.
+
+### Fixed
+
+- **A grouped FIX FIRST row for mutable GitHub Actions tags now points at a third-party action.** When one row covers several `uses:` references, its location shows one from outside the `actions` and `github` organizations, such as `codecov/codecov-action@v5`, instead of `actions/checkout`. The band, count and row order are unchanged.
+
+- **A Go module that only pins developer tools no longer leads FIX FIRST.** This covers a module where every `.go` file needs the `tools` build tag, and a module with no `.go` file whose `go.mod` has `tool` directives. Its findings are labeled as developer-tool findings and listed after the application's. They still count at their priority.
+
+- **Another tool's SARIF file is read in full.** A numeric `security-severity` no longer makes it unreadable. Rules named by `ruleIndex`, locations by artifact index or `originalUriBaseIds` base, and absolute paths inside a local checkout are now read, and Draugr's own fields, such as `priority` and `aside`, are ignored. `draugr doctor` fails on a file the scan would refuse.
+
+- **Composite action steps that the lockfile pins are now marked pinned.** A mutable-tag finding on a step in a composite action under `.github/actions/` is held at P3 when `actions.lock` lists its reference for every workflow that calls the action. A `uses:` path to a local action (`./…` or `$/…`) is no longer reported as a mutable tag.
+
+## [0.179.0] - 2026-11-16
+
+### Added
+
+- **gosec and govulncheck read Go code built only for other platforms.** A file behind `//go:build windows` on Linux is analyzed in a run for windows/amd64, and its findings name that build. The run adds gosec time in proportion to the packages holding such code. Files no analyzed platform builds, and platform code govulncheck skipped, are reported as unread under CAVEATS.
+
+### Changed
+
+- **The markdown report you post on a pull request opens with Fix first.** Right under the priority counts it lists up to ten actions, each with the findings it clears and where, and `↑ KEV` when the fix removes a flaw known to be exploited. It replaces the table with a row per finding; the HTML report has the rest.
+
+- **A rule that fires many times takes one row in the console's FIX FIRST list.** Findings of one rule at one priority, in one component and repository, share a row such as `G115 · 194 findings in 17 files`, so other rules stay in view, and the list's heading counts findings rather than rows. `--top` caps rows; `--top 0` gives every finding its own row.
+
+- **More of what does not ship is listed after the code that does.** Findings in generated Go code, in developer tools' lockfiles under `.config/mise/`, on actions `actions.lock` pins, and credentials under `tests/`, `docs/` or `examples/` still count at their priority and show why beside their location: `generated` (the fix points at the generator), `developer tool`, `pinned by actions.lock` or `test`. A Go `_test.go` file is a test wherever it sits, and a credential there keeps the fix `rotate the credential if it is real`. report.json and SARIF carry the first three as `aside`.
+
+- **Fix lists follow the same order.** The markdown Fix first, the HTML report's What to do, `--view actions` and `fix_list` list an action that touches shipped code first, then one in generated code or tooling, then one whose findings are all under docs, examples or tests.
+
+- **An action that `.github/workflows/actions.lock` pins to a commit no longer fails the default gate.** Its mutable-tag finding is held at P3 and marked `↓ pinned`, still counted and listed, because GitHub runs the locked commit. A reference the lockfile does not pin keeps its band.
+
+- **A fix list split by `fixes.upgrade` says why the second step is there.** The step past the limit reads `major, past config.fixes.upgrade: minor`; where a component sets its own `fixes.upgrade`, the note names that key. It appears in every report format and in `fix_list`, as `policyFrom` in report.json.
+
+### Fixed
+
+- **A license deny or warn list naming `GPL-3.0-only` now applies to a file Trivy names `GPL-3.0`.** Trivy names license files and headers by the bare GNU id, and the policy matched only exact ids, so a denied license came out as a warning and the run could pass. A bare id now matches either its `-only` or `-or-later` entry.
+
+- **A detect-secrets baseline no longer fails the `secrets` control.** Gitleaks matched every `hashed_secret` line in a `.secrets.baseline`, so each recorded hash was reported as a credential to rotate. Those findings are now suppressed by default, with the reason "a hash in a detect-secrets baseline", and stay in the report. Set `config.controls.secrets.detectSecretsBaselines: report` to count them again.
+
+- **A markdown report row no longer prints its Upgrade text twice.** A package advisory with no title of its own filled both the Upgrade and the Finding cell with the same words, such as `dpkg 1.21.22, no fix available`; the Finding cell now shows a dash.
+
+- **A `//nolint:gosec` line is no longer a new finding.** gosec ignores the golangci-lint directive, so a line a project had reviewed came back as a finding. Draugr now keeps the result on that line, or on the statement directly below the directive, suppressed in source as it does for `#nosec`, with the text after the second `//` as the reason.
+
+- **A © sign or a field named Copyright is no longer reported as an unidentified license.** With `full: true`, Trivy names such a file `Copyright` though it grants no license, and Draugr asked you to read terms that do not exist. Those files are now left out. A license Trivy could not identify is still reported.
+
+- **An `iac` finding inside a downloaded Terraform module now points at the `module` block that calls it.** It pointed at the module's own path, a file your repository does not hold, and two blocks calling one module read as one finding. The console location line names the module and its version, and `report.json` and the SARIF carry it as `module`.
+
+- **An upgrade names each dependency file once.** When Trivy and Grype counted different advisories in one `go.mod`, the action listed the file once per scanner, as `go.mod:5 · go.mod:1`. It now names the file once, at the line that requires the dependency.
+
+- **Grype findings named by a `GHSA-…` or `GO-…` advisory are now raised by KEV and EPSS.** With Grype's `byCve: false` setting, such a finding whose related CVE is on KEV, or above the EPSS threshold, now moves up a band like any other, and its row names the CVE: `↑ KEV (CVE-2020-35669)`.
+
+- **The HTML report's Scanner filter tells `trivy-config` and `trivy-fs` apart.** Both run Trivy, and the filter listed them as `Trivy` and `trivy`, one tool apparently split by case. It now names each finding's scanner as `draugr controls` does; an imported finding keeps its tool's name. report.json and the SARIF add `scanner` beside `tool`.
+
+- **Terraform findings no longer depend on what other Trivy runs left on the machine.** Trivy reads registry modules from a cache under the shared temporary directory before fetching them, so a module another program downloaded was checked even offline, and the same commit could give different findings on two machines. Each `iac` scan now uses its own temporary directory.
+
+## [0.178.0] - 2026-11-14
+
+### Added
+
+- **See how much memory a scan needed with `--evidence`.** A `memory` row beside the run's timing names the scanner that used the most and its peak, Draugr's own peak and the memory the run could use, so you can size a CI runner without opening report.json.
+
+- **Trade scan speed for less memory and CPU with `draugr scan --share-workers`.** Semgrep and Trivy then size their worker pools to each job's share of Draugr's parallelism bound rather than to the whole machine. It is off by default, because a long Semgrep job that starts beside many short ones runs slower with it.
+
+### Changed
+
+- **A component's row no longer lists the files it could not read.** In the HTML and markdown reports, a component a failing caveat concerns reads ERROR and says nothing more; the Caveats section lists every caveat, however many files went unread.
+
+- **A Trivy configuration finding in the SARIF says what to change.** Its `message.text` is Trivy's sentence, such as `Container 'api' of Pod 'demo-api' should set 'securityContext.privileged' to false`, and the rule's title, `Privileged`, moves to `properties.title`. Rules are named by their title, not `Misconfiguration`. Fingerprints are unchanged, so `draugr diff` reports nothing new.
+
+- **Copy a config.exclude entry straight from the output.** TRY now prints the entry's two required lines, the full rule id and the reason, and the HTML report shows the same block on every run with findings, so you can set a rule aside without the docs. The HTML fix list prints rule ids whole, the form an exclusion matches.
+
+- **New findings lead the lists.** When a scan is judged on its change, the HTML and markdown reports list what the change introduced first, each marked `+ new`, so a long backlog no longer hides it, and the HTML Findings tab gains a Change menu that narrows to them.
+
+- **Reach FIX FIRST without scrolling past unread files.** CAVEATS folds the files skipped for one reason into a counted row, shows every group even when the gate fails on them, says what to do about a file over 1 MB or one named like an archive, and fits 80 columns; --top 0 still lists every file.
+
+- **report.json says how much memory Draugr itself took, and each job's tools.** stats.peakDraugrMemoryBytes records Draugr's own peak beside stats.peakToolMemoryBytes, and stats.jobMemory lists the largest tool process of each job that ran one, failed jobs included.
+
+- **See everything a change did, in its own tab.** When a scan is judged on its change, the HTML report gains a Change tab: the gate and its verdict, then counts of new, unaccepted, accepted, fixed, moved and unchanged findings as draugr diff counts them, each linking to its findings, and what to do next. Markdown leads with the same summary.
+
+- **See which fix list rows are checks, and how a check ends.** In `--view actions`, a Check row (one asking you to look before you change anything) is counted apart from the changes, so a heading no longer says it clears findings, and one line says a check ends in a change or in config.exclude with a reason.
+
+- **The install script's closing steps start with a scan that needs no descriptor.** `draugr tools install`, then `draugr scan .`, as the quickstart teaches, with `draugr init` last for when you want to choose what runs.
+
+### Fixed
+
+- **5.2.1 no longer fails when Draugr cannot read the ValidatingAdmissionPolicy bindings.** A refused read, or a cluster older than Kubernetes 1.30, failed it with "no ValidatingAdmissionPolicy is bound". A refused read now lists it under CAVEATS with the read to grant, and an older cluster leaves it for a person, unless a namespace enforces a Pod Security level above `privileged` or a Gatekeeper or Kyverno webhook passes it.
+
+- **A deprecated package keeps its publisher's whole reason in `report.json` and the SARIF.** The reason was cut at 120 bytes, often partway through the address it pointed to, and the cut could split a character and leave text that is not valid UTF-8.
+
+- **A flaw in a Cargo workspace member counts once when Trivy and Grype both report it.** Grype gives a workspace member no package URL and Trivy gives it one; the two findings are now matched on the package's type, name and version. With `ownPackages: report`, Grype's copy is listed beside Trivy's instead of counted again.
+
+- **A Kubernetes refusal says what to grant.** When the API server refuses a read, the errors block now gives the verb, resource, API group and scope, such as cannot list clusterrolebindings (rbac.authorization.k8s.io) at the cluster scope, instead of the scan identity cut off partway through the resource name. report.json keeps the full message.
+
+- **A pull request that fails the GitHub Action's gate still shows its new findings in code scanning.** The Action writes the new-findings report before it fails the step, so code scanning annotates the findings that tripped the gate instead of receiving the whole scan.
+
+- **A signature that does not verify no longer stops the `provenance` control.** An image signed with a key, or whose signature does not verify, is recorded as signed with its identity unread, and under a declared signer it is reported as `provenance-unexpected-identity`. The control goes on to the other images instead of stopping the run.
+
+- **Adding someone to a Kubernetes role is not a new finding.** In draugr diff and scan --base, an access check (5.1.8 to 5.1.13) now pairs on the role, so a holder joining or leaving leaves it unchanged; the finding still names who holds it. The draugr-k8s-policies page says which checks a namespace binding always leaves for a person.
+
+- **Adopt signers from images signed outside GitHub Actions.** Discovery and `draugr survey provenance` now read a bundle signature's issuer from the signature, so a signer surveyed from an image a Google service account signed names Google's issuer and verifies it. A mismatch reports the identity found, not an issuer.
+
+- **`draugr classify` changes only the two values it sets.** It rewrote the whole descriptor, collapsing aligned comments and moving a commented-out block such as `draugr init`'s `images:` stub under the key above it, where uncommenting it nested it in the wrong place. Every other line now stays as written.
+
+- **`draugr controls` describes the secrets control as it runs by default.** Its summary no longer says past commits are searched, since that needs the gitleaks `history` option, which is off unless you turn it on.
+
+- **Draugr needs half the memory to read a Grype scan.** It now reads Grype's SARIF and JSON reports once each instead of rewriting and re-reading the SARIF, so a run with 2,254 findings allocates 32 MB rather than 66 MB and is read in half the time. Findings are unchanged.
+
+- **Get headers results from a host whose certificate fails verification.** When tls checks the same host in the same component, headers reads the response without verifying the certificate, which tls already reports, instead of ending in ERROR. Redirects to other hosts are still verified, and a run without tls keeps the error.
+
+- **History scans in the secrets control need far less memory.** With history: true, Gitleaks writes its history report as CSV, which takes it a fraction of the memory SARIF did on a long history, and Draugr reads the same findings from it.
+
+- **One leaked key is one thing to do.** When the secrets scanner and a code scanner both flag the same line, the fix list shows a single action under credentials, at the more urgent of the two priorities, clearing both findings, instead of two actions for the one key.
+
+- **Read what failed when you explain a cloud check.** `draugr explain` on a Prowler check no longer prints the check's title, which describes a passing account, under its id; it prints the sentence its findings say. The remediation is headed FIX and wraps to the terminal.
+
+- **Require signer coverage and have it hold.** With `unmatched: warn` or `fail`, `provenance` now reports an image no signer covers even when it carries a signature, and names the identity that signed it. Until now an image signed by anybody passed.
+
+- **Scans hold less memory while reading what their tools report.** Draugr keeps only the lines it reads of Gitleaks' trace log and Trivy's debug log, decodes Semgrep's and Trivy's image reports once instead of several times, and asks Nuclei to leave each finding's raw request and response out of its output.
+
+- **See which objects joined or left a Kubernetes check in `draugr diff` and `scan --base`.** An OBJECTS block after CHANGED lists each object that joined a check, then each that left, one line per object under `--view compact`; the pull-request comment lists them too. A check that only lost objects now shows instead of "Nothing changed".
+
+- **See which permission to grant when a cloud or Kubernetes check could not be decided.** A refused read is listed under CAVEATS as unread with the read that was denied, instead of counted as left for a person. `--evidence` lists every undecided check by kind.
+
+- **See why an AWS member account's Organizations checks were not decided.** cloud now reads the Organizations denials Prowler logs as warnings. organizations_delegated_administrators and iam_root_credentials_management_enabled are listed as unread, with the advice to scan from the management account, instead of an unexplained gap in the coverage count. `LOG_LEVEL=ERROR` hiding them is now said on AWS too.
+
+- **An exclusion's approval is the review of the change that added it, not its git author.** The docs said the git author decided an exclusion was acceptable. The author wrote the line; the approval is the review of the change that added it, which exists only where the branch requires a review.
+
+- **The `provenance` scope field now counts a declared signer that matches none of your images.** A descriptor whose signer patterns matched no image read `scope: no signers declared`. It now reads, for example, `scope: 2 signers, 1 matching an image`; fix the patterns of the signer that matches nothing, or remove it.
+
+- **Trust draugr diff and scan --base on Kubernetes checks.** A kubernetes check that gains a pod is reported new and still trips the gate. One that keeps or loses pods stays unchanged, and a lost pod appears in the OBJECTS block, instead of the old check reading as fixed while every object it listed still fails it. Each such finding lists its objects in SARIF as objects.
+
+- **Use the signers `draugr survey provenance` writes on images declared with `digest:`.** A signer naming `<repository>@<digest>` now covers an image declared with a tag and a separate digest, so the image is checked, not only observed. The survey also names such a signer after the image.
+
+- **With `dependencyHealth` on, a malicious package is reported even when no scanner flagged it.** The lookup now asks deps.dev about every package `trivy-fs` lists, not only those carrying a finding, and a package on the OSSF Malicious Packages list becomes a critical `malicious-package` finding with the action `Remove <package> <version>, flagged as malicious`.
+
+- **You can grant draugr-k8s-policies what it needs.** Its page said a refused read never stops a scan, but five do: listing ClusterRoleBindings, ClusterRoles, Roles, ServiceAccounts and Pods. The page now separates required reads from optional ones for whole-cluster and namespace scans, says the built-in view role is not enough, and gives a ClusterRole to apply.
+
+## [0.177.0] - 2026-11-14
+
+### Changed
+
+- **The Kubernetes control decides nine more CIS checks, 29 of 34:** who holds the RBAC permissions CIS singles out, such as impersonate; namespaces with no NetworkPolicy; secrets passed as environment variables; and whether any policy mechanism is in place. A cluster may show new findings. A credential refused the new reads leaves those checks for a person.
+
+## [0.176.1] - 2026-11-14
+
+### Fixed
+
+- **CIS 5.2.7 (containers that can run as root) now checks containers with no `securityContext` of their own.** Such a container runs as root unless its pod sets `runAsNonRoot: true` or a non-zero `runAsUser`, so the check now reports it. A cluster that passed 5.2.7 before may now show findings.
+
+## [0.176.0] - 2026-11-13
+
+### Changed
+
+- **The JUnit report matches the exit code on a pull request.** With `--base` and a gate on new findings, only the new findings that met the gate fail, each marked `new since <revision>`. A control with no new failing finding reports one passing test.
+
+- **A failed JUnit test names the upgrade to make.** When several failing findings sit on one package, each test names the single release that clears all of them, not the release its own advisory named.
+
+- **Kubernetes checks the CIS benchmark leaves to a person no longer count as findings.** They get no priority and cannot fail the gate. `--evidence` lists them, the coverage line counts them, and `report.json` and SARIF carry them as `unsettledChecks`. A `--base` report from an earlier release shows them as fixed on the first comparison.
+
+- **`--view compact` and `--view actions` print rule ids in full**, so an id copied from a row matches its finding in `config.exclude`. After a run that lists findings, the `TRY` hints point to `config.exclude`, where a rule that does not apply is set aside with a reason.
+
+### Fixed
+
+- **CIS 5.6.3 (pods and containers with no security context) now reports on a live cluster.** A security context that sets nothing, such as the empty `securityContext: {}` the API server adds to every pod, counts as none, so workloads that set none fail the check. A cluster that passed 5.6.3 before may now show findings.
+
+## [0.175.0] - 2026-11-13
+
+### Added
+
+- **The `tls` control reports weak cipher suites a server accepts beside current ones.** RC4, 3DES, RSA key exchange and CBC are each tested on every endpoint and reported as their own rule, so one kept for an old client can be excluded on its own.
+
+### Changed
+
+- **A scan sizes itself to the CPUs and memory it may use.** By default a scan runs one job per CPU or per 2 GiB of memory, whichever is fewer, and counts its container's limits rather than the host's cores. Jobs running together split each scanner's thread limit instead of each taking all of it.
+
+- **An image's findings matched only by CPE now count by default.** A CPE match is made from the package's name and version alone. On an Alpine image these are flaws the NVD lists and Alpine's own data does not, most of them real and unpatched, so an image can show more findings after upgrading. `config.controls.images.cpeMatches: suppress` sets them aside as before. `sca` still suppresses its CPE-only matches by default.
+
+- **An image you do not build is its own list, and FIX FIRST says to update it.** For an image declared `builtBy: upstream`, `--view actions` opens with Update an image you do not build, which `--top` never cuts, and FIX FIRST gives `update <image>` rather than upgrading a package inside it. The MCP `fix_list` tool returns it as kind `image`.
+
+- **`draugr explain` reads the directory a scan wrote, and says which report it read.** `-r out/` reads `out/results.sarif`, so the directory given to `-o` works as typed. The answer ends with the report's path and when it was written, so one left over from an older run is not mistaken for the latest.
+
+- **Every view points to the HTML report when there are more findings than it lists, and a run names the reports it wrote.** `--view compact` and `--top 0` now suggest it too. The suggested command, `--report json,sarif,html -o .draugr/out`, also writes the files `draugr explain` and `--base` read, in the folder `explain` looks in. Written reports are listed under REPORTS as paths.
+
+- **The first line of a scan is the verdict, the project and the time, and what qualifies the verdict moves to the line under the band counts.** A scope, a partial result and the base a change was measured against print there, and the time spent refreshing scanner data is named only under `--evidence`.
+
+- **The `tls` control tests every protocol on a host whose certificate fails, and reads the certificate itself.** A failing chain no longer stops the TLS 1.0, 1.1 and 1.3 checks. SHA-1 or MD5 intermediates, a missing SAN, a chain out of order and a key too weak to use are each reported as what they are.
+
+### Fixed
+
+- **A finding's row lists only the copies that count.** When a package is a runtime dependency in one lockfile and a suppressed development dependency in another, the development copy no longer appears as another location of the runtime finding or in its "also found by". It stays under ACCEPTED, which now counts it as a suppressed finding.
+
+- **A Grype or Syft failure to read an image says why.** The control's row now gives the cause, such as `oci-registry: dial tcp 127.0.0.1:32769: connect: connection refused`, where it used to cut the tool's message before it. When the sources Grype tried failed for different reasons, it names each one.
+
+- **A scan holds less disk while it runs.** Each repository checkout is removed as soon as the last job reading it ends, the SBOM reads the scanners' checkout instead of cloning again, and a run removes the read-only checkouts a killed run left in the temporary directory. Under `--working-tree` the SBOM now lists the working tree the scan judged.
+
+- **A scan keeps Go dependency lookups on your machine when your local Go vulnerability database is stale.** A copy fetched with `draugr feeds update govulndb` and older than 24 hours, or `config.exploitability.maxAge`, is fetched again before the scan, as Trivy's and Grype's databases are. govulncheck queries vuln.go.dev only when that fetch fails, and the warning says why.
+
+- **A scan says when it did not read KEV or EPSS, the lists of flaws known to be exploited and likely to be.** `SIGNALS` lists each one the run did not read and the flag that reads it, in every view, `--view compact` included, so a run that checked nothing for exploitation no longer reads as one that found nothing exploited.
+
+- **A scan says when it left uncommitted files out.** A local checkout with uncommitted changes is listed under `CAVEATS` as `uncommitted-files` in every view, with `--working-tree` to read them, and `config.gate.failOnCaveats` can fail a run on it. Draugr's own reports folder is not counted.
+
+- **A secrets scan with `history: true` holds far less memory once Gitleaks finishes.** Draugr reads the history report one finding at a time instead of decoding the whole file. On a history of two million findings, its own peak fell from 23.5 GB to 8.4 GB. What Gitleaks itself takes while it walks the history is unchanged.
+
+- **`draugr doctor` lists only the cloud hosts your scan contacts.** Its NETWORK list gave every cloud's hosts to any descriptor enabling the `cloud` control, so an Azure-only allowlist was told to open AWS hosts, and the reverse. It now lists the hosts of the clouds your components' accounts are in.
+
+- **report.json counts each dependency file once.** A file read in part, such as a lockfile that records no licenses, was counted in `dependencyFiles[].read` and also listed under `unread`. It is now listed under `unread` only, marked `partly: true`, so `read` plus the files in `unread` is the number of files.
+
+- **report.json names the Trivy vulnerability database a scan used.** When a scan refreshed the database, `scanners[].version` for the Trivy scanners kept the date of the copy it replaced. It now agrees with `scannerData`, and cached results are keyed on the new database.
+
+- **Running kube-bench beside the default no longer counts a Kubernetes check twice.** A section 5 check both kube-bench and the default Kubernetes scanner report is now one finding, marked `also found by kube-bench`. A kube-bench `WARN` on a check with an audit command now counts as a failure, and one on a manual check is marked `undecided`.
+
+- **The `tls` control names the certificate when that is what failed.** A server that refused the TLS 1.2+ handshake for another reason, and whose certificate failed on the TLS 1.0-1.1 retry, was reported as `tls-no-shared-cipher`, sending the reader to the cipher suites. The retry's certificate failure is now the finding.
+
+## [0.174.0] - 2026-11-12
+
+### Added
+
+- **Check an Azure subscription with the `cloud` control.** Declare an account with `provider: azure` and a subscription, and the scan runs CIS 6.0 for Azure through Prowler with `Reader` on the subscription. Checks the credentials cannot read are listed as unread, not passed. The Entra checks, which read the whole tenant's directory, are listed as not run.
+
+- **`draugr doctor` says when the `prowler` on `PATH` is not the Prowler release Draugr knows each check's reads from.** A mismatched Prowler can drop a check's result though it ran, or keep one though a read it needs was denied. The line gives the matching `pip install prowler==<release>`.
+
+- **report.json says which actions `--view actions` lists on one row.** Each action for a single line that shares a row with others carries `row`, the `id` of the row's first action, so a script can list one rule across hundreds of lines as one thing to do.
+
+### Changed
+
+- **A `dast` host with `spec` is refused until `config.allowEffects` lists `mutate`.** The scan sends injection payloads into every parameter of the document's operations, a `GET` that changes state included. Add `allowEffects: [mutate]` to `config`, or pass `--allow-effects mutate`. Once it is allowed, the host also runs the default templates at its URL, which a spec scan skipped.
+
+- **A finding in `draugr scan` names its rule id whole**, beside its band, with the message on the line beneath, so the id can be copied into `config.exclude` as printed. An id too wide for the line takes a line of its own.
+
+- **The `kubernetes` control rates privileged pods, host namespaces, hostPath volumes, host ports and bindings to `cluster-admin` high instead of medium**, so a gate that fails on high now fails on them. Objects your distribution installed are listed after yours, and a check only they fail is low.
+
+- **`kube-bench-job` needs `list` on `nodes`, and reads the right node for each check.** Control-plane checks run on a control-plane node and worker checks on a worker, so every run reads the same nodes. A check that read nothing is an `unread-checks` caveat instead of a failure. k3s and RKE2 nodes mount `/var/lib/rancher`.
+
+- **`licenses` marks a dependency file unread when any package in it has no license.** A `package-lock.json` where npm left the `license` field out of some entries counted as read, so a copyleft package among them passed unchecked. The caveat gives a reason such as `records no license for 1 package`. Under `failOnCaveats: [unread-files]` it now fails the run.
+
+### Fixed
+
+- **A `dast` scan that Nuclei stopped partway is reported as an error.** When Nuclei drops the endpoint after too many errors, the control is marked ERROR, keeps the findings made before the drop, and quotes Nuclei's cause.
+
+- **A `dast` scan with `spec` no longer misses injections in operations that declare a JSON response.** Its fuzzing requests now send `Accept: application/json, text/plain, */*`, so an application that chooses its response by `Accept` returns the error message the injection templates match.
+
+- **A failed cloud check names the change to make.** A Prowler row is titled with the instruction, such as `Turn on EBS encryption by default in the region`, over Prowler's sentence about the failed resource, with the check ID on its own line. It was `Fix ec2_ebs_default_encryption` over "EBS default encryption is enabled", which read as a pass.
+
+- **A reachable finding's call path names each call by its package and receiver**, as in `gzhttp.GzipResponseWriter.FlushError → http.Header.Get`, so two methods of one name no longer print as `Close → Close`. Between paths of equal length the report picks the same one on every run.
+
+- **A secrets scan whose history pass is killed keeps what it found.** With `history: true`, a Gitleaks killed during the history pass leaves the checkout's findings reported and the `secrets` control in error, naming the repository and saying findings only in its history were not read. Any tool ended by SIGKILL is reported as killed by SIGKILL.
+
+- **A secrets scan with `history: true` no longer holds a Gitleaks report in memory while Gitleaks writes the next one.** Over a long history Draugr held several reports at once beside Gitleaks, and the scan could be killed for memory with no verdict. It now keeps a short key per finding until the last Gitleaks run ends.
+
+- **A scan cache directory no longer grows with every commit scanned.** The first entry a run writes removes the entries older than `--cache-ttl`. A run with `--cache-read-only` removes nothing.
+
+- **A refused effect's remedy is shown whole in the console.** The refusal names `config.allowEffects` and `--allow-effects <kind>` before what each effect does, so a long description no longer cuts the flag off the end.
+
+- **`draugr diff --view actions` prints one row for the lines of code that take the same instruction**, as `draugr scan --view actions` does, in the console and the pull-request comment. A change that triggers one rule on 361 lines now shows one row naming the files and lines, where it showed 361.
+
+- **`draugr-k8s-policies` no longer reports `kube-bench-job`'s own pod.** The Job's privileged pod ran while the policy checks read the cluster's pods, so a run could list it under privileged containers and host paths. Pods of Jobs the same run created are left out.
+
+- **`draugr explain` shows a rule's description without its Markdown.** Prowler's recommendations printed `**bold**` and backticks as they are stored; the terminal now shows bold text, plain code and a link as its text and address.
+
+- **gosec analyzes every module of a Go workspace that commits `go.work` without a complete `go.work.sum`.** It skipped each package needing a missing checksum, and `sast` passed. A module the go command cannot load now puts `sast` in error with the go command's message.
+
+- **gosec analyzes every package whose path contains `vendor`.** A package in a directory such as `vendorhash/` was skipped without a word, and a module in a directory such as `vendor-api/` read as holding no Go packages. gosec now gets the packages the go command lists, so it no longer reads `testdata/` or directories starting with `.` or `_`.
+
+- **Header findings say which HTTP response they describe.** When an endpoint returns a non-2xx status, a caveat names the status, and the findings for that response are kept.
+
+- **Findings on CISA's Known Exploited Vulnerabilities (KEV) catalog rank first in their band.** One the catalog raised is marked `↑ KEV`, and one that was critical already is now marked `KEV listed`. EPSS-raised findings follow, so at the default `--top` the catalog's findings are no longer cut.
+
+- **`kubeBench` audits a k3s, RKE2, EKS, GKE, AKS or ACK cluster against its provider benchmark when the local kubectl is more than one minor version from the server.** The scan used to stop because kube-bench fell back to `cis-1.6`.
+
+- **Two findings of one rule at lines that read alike in one file no longer share a content fingerprint.** In line order the second carries `:2` after it and the third `:3`, so a tool that identifies findings by that fingerprint keeps each one. The first keeps the value it had.
+
+- **MEASURED AGAINST fits a narrow terminal.** What each control was measured against now wraps within the terminal's width, counting the control names in front of it, and keeps every word. It used to run to 96 columns, and a long row was cut short with an ellipsis.
+
+- **`--view actions` titles image signature findings with what to do, not with the rule name.** An image signed by an unexpected signer reads "Find out what signed the image before running it", and an image no declared signer covers reads "Declare a signer for the image, or accept it unsigned". Both are listed under Decide instead of Change the code.
+
+- **A finding for an image signed by an unexpected identity shows the identity on a line of its own, under the keys a GitHub signer takes: `repository … · workflow … · ref …`.** The title line ends with the signer expected, such as `not our-ci`. The row cut the identity a few characters in, and never showed the signer.
+
+- **A Prowler finding about a region's setting is located at the account and region, such as `aws/123456789012/us-east-1`.** Security Hub, EBS encryption by default, a Config recorder and a multi-region trail named an ARN template, such as `…:hub/unknown`, that matches no resource. Such findings read as new once.
+
+- **`report.json` lists every `not-checked` and `unbound-imports` caveat on every run.** They are in `notChecked[]` and `unboundImports[]` whether or not `gate.failOnCaveats` names them; before, they appeared only in `failedCaveats[]` when the gate failed. The SARIF note for a kind cut at 200 notifications now points to `report.json` for every kind.
+
+- **Several Semgrep runs in one scan no longer lose findings to each other.** Each run going at the same time takes a share of the CPUs instead of all of them, so none cuts its analysis short because the others are running. A run alone keeps Semgrep's default.
+
+- **The Action posts its pull-request comment on a pull request between two branches of a forked repository.** It treated every pull request inside a fork as coming from another repository, so it left the comment off, though the token could post it, and read the cache without writing it.
+
+- **`tls` reports a server that accepts only older cipher suites as a finding, naming the suite it chose and the problem with it.** It printed `ERROR did not run`. A server that refuses those too is reported as accepting no suite Draugr can offer, likely DHE, NULL or export suites.
+
+- **Canceling a scan ends the processes its tools started, not only the tools.** Semgrep's workers, the `go` processes under gosec and govulncheck and the `kubectl` calls under kube-bench used to keep running, and a canceled scan could wait on them. It now returns within seconds.
+
+- **The TRY row offering `draugr explain <rule>` says it needs a run with `-o <dir>` when the scan wrote no report.** `explain` reads the run's report, so the command it suggested failed with "no scan report here".
+
+### Security
+
+- **Release binaries are built with Go 1.27.4**, which fixes [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859), a crash in an HTTP/1 server that limits request bodies with `MaxBytesReader`. Releases up to 0.173.0 used an earlier Go, but Draugr runs no such server, so they were not exposed. A binary from `go install` uses your own toolchain: build it with Go 1.26.11, 1.27.4 or later.
+
+## [0.173.0] - 2026-11-09
+
+### Changed
+
+- **A finding on one line of code says what to do.** `Fix “Errors unhandled”` now reads `Handle the returned error`, for the rules behind most of these rows. Lines taking one instruction share a row in the console and the report: `5 lines · 5 findings · release.yaml:16,21,27,32,35`. `report.json` keeps one action per line, and fingerprints do not change.
+
+- **More rows say what to change.** A row for a rule such as `missing-user` or `csp-missing` now reads `Set a non-root USER in the Dockerfile` or `Add a Content-Security-Policy header`, with the scanner's sentence beneath as the reason and the rule on its own line.
+
+### Fixed
+
+- **A cut row keeps the long value it is about.** A message like `Signed by <workflow>@<ref>, not our-ci` was cut to `Signed by…`, dropping the workflow at every ordinary terminal width. A row now keeps as much of the value as fits.
+
+- **A Trivy configuration finding says what is wrong.** The sentence Trivy wrote now prints beneath the title: `KSV-0017 · Privileged`, then `Container 'api' of Pod 'demo-api' should set 'securityContext.privileged' to false`. The HTML report shows it and its search finds it. Fingerprints do not change, so no existing finding reads as new.
+
+- **An action for one line of code quotes that line's finding.** A title could quote what the scanner said about another line, so `Fix “integer overflow conversion uint64 -> int64”` appeared on a line converting `int64` to `uint32`. A Semgrep message quoting several lines of code is no longer cut inside the code. Fingerprints do not change.
+
+- **`dast` runs the cookie checks again.** `cookies-without-secure`, `cookies-without-httponly` and three CVE templates were skipped because they hold a JavaScript block beside an HTTP request. Those blocks only compute on the HTTP response. A template whose JavaScript requires a module, checks a port or takes one as an argument stays skipped.
+
+- **`draugr explain` finds a rule by the name a row prints.** `draugr explain missing-user` was refused, though the row prints that name.
+
+- **The HTML and markdown reports say when priorities rank severity alone.** With no exposure or criticality declared, the terminal said so and a report did not, and the HTML report claimed context had moved each priority. Both now say every component is read as public and critical, and that `draugr classify` makes the priorities describe the application.
+
+- **The `kubeBench` error on k3s says what to set.** It named a key that no longer exists and pointed at `kube-bench --help`. It now names `benchmark` on the cluster's entry under `clusters:`, and lists the k3s configs kube-bench holds.
+
+## [0.172.0] - 2026-11-09
+
+### Changed
+
+- **`images` sets aside what Grype matched only by CPE, as `sca` does.** On an Alpine image these are matches in the NVD for flaws Alpine's own data does not list, each either a wrong match or a flaw Alpine has not assessed. They stay under ACCEPTED, out of the counts and the gate. Set `config.controls.images.cpeMatches: report` to count them.
+
+### Fixed
+
+- **An `iac` finding's fix reads `change the infrastructure`, matching its action.** The findings view said `change the code` for a finding the actions view filed under Change the infrastructure.
+
+- **`dast` no longer sends the target's name to third parties it does not declare.** Public DNS resolvers, `www.rdap.net` and `login.microsoftonline.com` no longer receive it, and a credential found on the target no longer goes to its issuer. Names are looked up with the machine's own resolvers, so `--offline` contacts nothing past the target and those resolvers.
+
+- **`dast` tests only the URL a host declares.** A scan no longer connects to other ports on the host, including default logins for SSH, MySQL and Redis, and a service on another port no longer counts against the component. The measured-against line states what was left out.
+
+- **`dast` no longer stops testing a target when the scanner cannot resolve an outside host.** A failed lookup of `login.microsoftonline.com` or `www.rdap.net` made Nuclei drop the target with nothing said. Those requests are gone, so such a scan runs to the end, about 18 minutes at the default `rateLimit`.
+
+- **The `dast` docs state how far a scan goes.** It tests the paths Nuclei's templates name beneath the URL. It follows no links, so a page reached only through a link or a script is not tested unless a template names it, and a `PASS` does not cover that page.
+
+## [0.171.0] - 2026-11-08
+
+### Added
+
+- **A declined exclusion request says where to read the decision.** Where an approver declined a descriptor's exclusion, the POLICY block and `draugr doctor` print the request's address in the console under the row, or its id where the server knows no address. `report.json` carries both as `request` and `requestUrl`. The approver's comment stays in the console.
+
+### Fixed
+
+- **A Dart package taken from a folder is marked as the project's own.** A `pubspec.lock` entry with `source: path` is set aside under `config.controls.sca.ownPackages`, like a `Cargo.lock` package with no source, where a scanner had matched it to a published package of the same name.
+
+- **A finding in several files says so, and names each other scanner once.** A row named one lockfile and listed the rest as `also found by trivy, trivy`, repeating a scanner per file and naming its own. It now reads `admin/package-lock.json:14 · and 1 more · also found by grype`.
+
+- **A scan of a local repository no longer fails when something writes to that repository during the clone.** Draugr now clones a local path as it clones a URL, shallow where the scan allows it. A commit no branch or tag reaches can still be scanned.
+
+- **An image named by digest counts as pinned in `provenance`.** An `image:` of the form `<repository>@<digest>` was verified at that digest while the measured-against line said `pinning: none, all by tag`. It now counts as pinned, as one with a separate `digest:` does.
+
+- **`cloud` reports a disabled Google API by name.** Google answers an API the project has not enabled with a 403, which was reported as a missing permission. The line now reads `essentialcontacts.googleapis.com disabled`, and the CIS check that depends on it is listed under Caveats.
+
+- **`draugr doctor` lists the cloud metadata address for an image in a Google registry.** Trivy asks Google's credential helper for a registry token for an image in `gcr.io` or `*-docker.pkg.dev`, and the helper tries `169.254.169.254`. A runner with an egress allowlist can now see that before a scan.
+
+- **`results.sarif` records what a run did not cover.** Each caveat and scan error is a notification under `runs[].invocations[]`, with its kind, level, message and file or image, and `executionSuccessful` is false when any is at level `error`. Findings, `draugr diff` and `--base` are unchanged. GitHub code scanning may not show these notifications.
+
+- **The fix list shows one upgrade for a package Trivy and Grype spell differently.** PyPI names are compared as PEP 503 normalizes them and Maven packages by group and artifact, so `Flask` and `flask` are one action. The `id` of a PyPI or Maven action can change once, so an `id` saved from an earlier run may not match.
+
+- **Two repositories using one remote Terraform module both report its findings.** On a machine that had not cached the module, one repository could report nothing from it, sometimes with no caveat, so it read as clean. `trivy-config` jobs now run one at a time, which slows a scan of many repositories.
+
+## [0.170.0] - 2026-11-08
+
+### Added
+
+- **Check a live AWS account with the `cloud` control.** Declare it under `accounts:` with `provider: aws` and its 12-digit ID, quoted, in `account:`. The scan and `draugr doctor` confirm the credentials belong to that account. Prowler's default Control Tower mutelist is not applied, so findings it would mute are reported.
+
+- **See which AWS reads were denied.** Under Caveats, the `cloud` control lists each AWS service whose reads were denied, with the action or call that was refused, as `unread-checks`. A check with no result is unread; one with results keeps its findings and is marked partly read. `failOnCaveats: [unread-checks]` fails on both.
+
+### Fixed
+
+- **A `.gitleaksignore` entry recorded with `gitleaks dir .` now applies.** Gitleaks runs from inside the checkout, so its fingerprints match. A secret an entry covers is listed suppressed with `origin: scanner` and leaves the counts and the gate. Check old entries: one that never matched may now hide a secret still to be fixed.
+
+- **A scanner that cannot start is reported as one.** A tool that exits 127 or 126, such as a wrapper script whose Python environment is gone, is no longer reported as a missing repository. The control says the scanner could not start, shows the shell's message, and names `draugr tools install` or `draugr doctor`.
+
+- **A local image is no longer told to `docker login`.** Where Grype alone scanned an image its registry refused and the local Docker daemon holds it, the errors block says the image is only in the daemon, and names the ways to read it: enable `trivy`, or push it to a registry first.
+
+- **An operating system flaw found by both Trivy and Grype counts once.** This covers Debian, Ubuntu, Red Hat and Alpine packages, which the two identify differently, so counts on images scanned by both fall: a Debian 12 image goes from 399 findings to 215. Both stay in the report, the second listed as `also found by`.
+
+- **An image whose operating system Trivy does not support is no longer reported clean.** Trivy checks none of its packages, CentOS Stream among them. The image is listed under Caveats as `unread-files`, with the distribution and `OS packages not checked`, and `failOnCaveats: [unread-files]` now fails on it. Its libraries are still scanned.
+
+## [0.169.0] - 2026-11-07
+
+### Added
+
+- **Findings under docs, examples and tests are marked and listed last.** `sast`, `iac` and `sca` label each such finding `docs`, `example` or `test`, list it after the shipped code's findings and count it with the bands. `nonShippingPaths: suppress` sets them aside; `secrets` never does. `draugr init` proposes an `ignore` line for each such directory, commented out.
+
+### Changed
+
+- **The console's caveats sit under a heading per kind, controls and component**, as `unread-files · licenses · api`, so each row says only what and why and a block fits a terminal. When the console cuts a block short, `TRY` offers `--report html` for every row, and `--evidence` for a row that stands for several files.
+
+### Fixed
+
+- **A finding with no location says the scanner gave none.** Where a scanner reports a finding without a location, as gosec does inside cgo-generated code, the console, markdown and HTML reports show `no location from the scanner`, and `report.json` sets `noLocation: true`.
+
+- **A gosec failure names its cause.** gosec logs its rule settings before the reason it stopped, so the error read `[gosec] … Including rules: default` and the cause never reached the report. Draugr now quotes the line that ended the run, such as `No rules/analyzers are configured`.
+
+- **A Grype finding on a Maven dependency names every `pom.xml` that declares it.** Syft lists a package several poms declare at one version once, so `grype-fs` named one of them. Each pom declaring that version, directly, through a property or through its own `dependencyManagement`, now carries the finding and counts the package as read.
+
+- **A library found inside a binary counts once per repository.** Grype reports such a package with no purl, so one flaw counted once for every DLL or executable holding it: two builds of 7-Zip 26.00 read as 20 findings for 10 flaws. It is now counted once, as in a lockfile.
+
+- **A pull request from a fork no longer fails its Draugr check because the comment cannot be posted.** GitHub gives a fork's workflow a read-only token, so the Action now leaves the comment off, states why in a notice, and writes the diff to the job summary and the log. The step passes or fails on `fail-on-new` alone.
+
+- **Findings about the project's own package are set aside by default.** A `package-lock.json` root, a Cargo workspace member, a Dart `publish_to: none` package and a local `:path:` pod no longer take the advisories of a published package with the same name. A fork kept under its upstream name is set aside too, even where the advisory applies. Each stays in the report marked `own`; `config.controls.sca.ownPackages: report` counts them.
+
+- **`licenses` reads a lockfile of development dependencies, and sets their licenses aside by default.** Such a lockfile was listed as having no packages read, with no cause given. `trivy-license` now reads development dependencies, and `config.controls.licenses.devDependencies` decides whether their license findings count: `suppress`, the default, keeps them in the report under the reason `development dependency`; `report` counts them, marked `dev`.
+
+- **`licenses` reads Go licenses after every repository's Go downloads.** The repositories in a run share one Go module cache, so a module another repository downloaded could reach one scan's licenses and not the next. `trivy-license` now waits for `govulncheck` and `gosec` on every repository, not only its own.
+
+- **The ACCEPTED rows count findings as the bands and `report.json` do.** A finding held by two lockfiles was counted once per file, so `4 findings suppressed` stood beside a `suppressed.total` of 2. Each row now counts findings and adds the locations where they differ: `2 findings suppressed at 4 locations`.
+
+- **The HTML report draws a band with no findings as a dimmed chip.** The class that marked an empty band was also the one that hides an inactive tab, so `0 P2` was never drawn on the Controls, Components and Accepted tabs, and a reader could not tell an empty band from a missing one.
+
+## [0.168.0] - 2026-11-07
+
+### Added
+
+- **Each count in the HTML report's Signals section opens the findings it counts.** Clicking `3 findings raised` beside EPSS lists those three findings, with a control that clears the filter. The same holds for KEV, deprecated, malicious, the control floor and each reachability verdict.
+
+- **The scan suggests each control that is off beside one that is on.** A host with `headers` on and `tls` off, or a repository with `sca` on and `secrets` off, gets a `TRY` row with the key that turns the control on and what it finds.
+
+### Changed
+
+- **A host with `headers` and `tls` off is listed as not checked when `dast` is on.** `dast` leaves response headers and TLS to those two controls, so turning it on no longer hides the gap. Every `not-checked` caveat now reads `controls off: …`.
+
+- **`dast` skips Nuclei's intrusive templates by default, and declares its callback traffic.** Intrusive templates can write to the endpoint; `intrusive: true`, with `mutate` in `allowEffects`, runs them. Out-of-band templates contact ProjectDiscovery's public servers, now declared as a `disclosure` and skipped under `--offline` or with `interactsh: false`. The `nuclei` block also takes `rateLimit`, `concurrency`, `timeout`, `retries`, `tags`, `excludeTags` and `templates`.
+
+- **Grype findings matched only by CPE are suppressed by default.** For package types Grype has no matcher for, such as Dart and CocoaPods, Grype builds a CPE from the package name, so a package named like a product takes that product's advisories. `config.controls.sca.cpeMatches: report` counts them again.
+
+- **The HTML report's Accepted tab shows each exclusion whole.** Clicking an exclusion opens every field its `config.exclude` entry sets, git's record of its line and the findings it covers. A search box and menus for Priority, Recorded in and Ends narrow the list, and `report.json` carries each entry's `rules`, `paths`, `expires` and `vex`.
+
+### Fixed
+
+- **A malformed package no longer stops `iac`.** When a repository's dependency files gave Trivy a package it could not convert, such as a Swift `Package.resolved` pin whose location ends in `/`, `iac` failed and every misconfiguration was lost. Draugr now removes packages from the report before converting it.
+
+- **`dast` reports an endpoint it could not reach as an error.** A host with no DNS record, a closed port or no connection within 15 seconds passed with `no findings`, because Nuclei exits 0 with no output when it cannot connect. Draugr now probes the endpoint first, and an endpoint that does not answer ends `dast` in an error naming the cause.
+
+## [0.167.0] - 2026-11-06
+
+### Changed
+
+- **Findings on a `pom.xml` dependency in `provided` or `system` scope are suppressed by default**, with the reason `provided by the runtime`, and stay in the report. The server the application runs on supplies these libraries, so upgrading the pom changes nothing that runs. Set `config.controls.sca.providedDependencies: report` to count them again. A `test`-scoped dependency is a development dependency under `devDependencies`.
+
+### Fixed
+
+- **A leaked secret's severity is the one its scanner gave.** A Gitleaks finding now reads `severity: medium`, the scanner's own rating, in `results.sarif` and the MCP tools, and `draugr/rating` keeps the scanner's level. The minimum severity still ranks it at `high`. Its `error` level, priority and gate result are unchanged.
+
+- **gosec's findings survive a Go module with no Go code.** A module holding only a `go.mod`, such as a Hugo docs site, is an `unread-files` caveat with the reason `no Go packages`, and `sast` keeps gosec's findings from the other modules. A module gosec fails on for another reason still fails `sast`, names its `go.mod`, and keeps findings from other modules.
+
+## [0.166.3] - 2026-11-06
+
+### Fixed
+
+- **A gosec run now stays within Draugr's tool parallelism bound.** gosec loaded as many packages at once as the bound allowed, each building with the whole bound. It now loads two at a time, each with half the bound. A `-p` you set in `GOFLAGS` is kept.
+
+- **A severity gate now judges the ranked severity, the severity the report prints for a finding.** `--fail-on critical|high|medium|low`, `config.gate.failOn`, per-control thresholds and `--fail-on-new` read it after the control's minimum severity, KEV, EPSS and reachability apply. Verdicts change both ways: a high on KEV now fails `--fail-on critical`, and an unreachable critical now passes it.
+
+- **An assistant can explain a severity gate from the finding that tripped it.** Every finding from `scan`, `summarize_report` and `diff_reports` carries `rankedSeverity`, the ranked severity, and `severity`, the scanner's rating, plus `severityFloor` where the control raised it. Their severity `counts` and ordering now follow the ranked severity, as the report does.
+
+- **Every mark matches its finding's ranked severity.** A severity the control's minimum severity raised is marked `↑ minimum`, and a finding a signal raised and an unreachable verdict lowered is marked `↓ unreachable`. The HTML report's Movement menu files each finding under the same marks and offers `raised to a minimum severity`.
+
+- **GitLab security reports and `draugr diff` JSON now carry the ranked severity.** A GitLab report's `severity`, which approval policies read, and the diff's `newBySeverity` and `fixedBySeverity` counts match it, so a policy or a script reading them sees the same moves the gate does.
+
+- **The console's SIGNALS legend and the glossary say a signal moves severity one level.** They said EPSS, a deprecated package and an unreachable verdict move a finding "one band", while band names the P1 to P4 priority, which may or may not move as a result. The rules are unchanged.
+
+## [0.166.2] - 2026-11-05
+
+### Fixed
+
+- **A scan of a large Go module no longer starts one compile process per CPU.** Every tool Draugr runs gets `GOMAXPROCS` and a `GOFLAGS` `-p` of half the CPUs or one per 4 GiB of memory, whichever is fewer, within container and cgroup limits. Setting either variable yourself overrides it. `stats.peakToolMemoryBytes` in `report.json` records the largest tool process's memory.
+
+- **Scanning several Go repositories at once no longer starts a Go package load per repository.** `govulncheck` and `gosec` now take turns, one load at a time across the run, each at the full per-tool parallelism bound. A run with several loads can take longer; `stats.orderWaitsMs` in `report.json` records each wait.
+
+- **Scanning the same Go repository twice gives the same `licenses` result.** `trivy-license` starts after `govulncheck` and `gosec` finish on that repository, so the Go module cache is in the same state every time. A scan can take longer by that wait; `stats.orderWaitsMs` in `report.json` records it.
+
+## [0.166.1] - 2026-11-03
+
+### Fixed
+
+- **A run with no findings and a caveat no longer ends `No findings. ✓`.** It ends `No findings. The run did not check what its caveats name.`
+
+- **`licenses` reports a lockfile that records no licenses.** A `Cargo.lock`, `Gemfile.lock` or NuGet lockfile whose packages Trivy read without a license is now an `unread-files` caveat, as `Cargo.lock ×3 · records no licenses for 8 packages` or `licenses of 3 packages not read, run dotnet restore`, and each control's row counts the files it did not read. This caveat, like the Helm chart and `pom.xml` caveats in this release, can fail a gate on `unread-files` (`config.gate.failOnCaveats`) where the run passed.
+
+- **A Helm chart Trivy skips is an `unread-files` caveat.** A chart with a dependency missing from `charts/`, an unset value or an invalid `Chart.yaml` is listed on its `Chart.yaml` with what to do.
+
+- **`sca` reports a `pom.xml` whose transitive dependencies went unread when `grype-fs` runs beside `trivy-fs`.** The caveat had been dropped because Grype counted the pom as read in full; the row now shows Trivy's reason and the command that clears it. With `grype-fs` alone it reads `transitive dependencies not read by Grype`.
+
+- **A retire.js advisory without a CVE counts once per repository.** An advisory retire.js reports under its own ID, such as `retirejs:jquery:11974`, is one finding per repository, however many vendored copies it holds, and it now appears in the VEX document.
+
+- **Trivy and Syft make no update-check or telemetry request.** Every Trivy run passes `--skip-version-check` and `--disable-telemetry` (Trivy 0.63.0 and later; an older Trivy makes no such request), and Syft runs with `SYFT_CHECK_FOR_APP_UPDATE=false`.
+
+## [0.166.0] - 2026-11-03
+
+### Changed
+
+- **Findings in development dependencies are suppressed by default.** Trivy now reads development dependencies in every lockfile format and marks them, and a Grype finding about the same package takes the mark. These findings leave the counts and the gate, and appear under ACCEPTED as `config.controls.sca.devDependencies: suppress  N findings suppressed · development dependency`. Set `config.controls.sca.devDependencies: report` to count them, each row marked `dev dependency`; Trivy used to leave them out, and Grype counted them only from pnpm, Yarn, uv and Poetry lockfiles.
+
+- **Trivy no longer looks up a `pom.xml`'s dependencies in Maven Central.** Every Trivy run passes `--offline-scan` by default and reads only dependencies already in the local Maven repository. A pom with others is listed under `unread-files` as `N dependency versions not resolved, run mvn dependency:resolve` or `transitive dependencies not resolved, run mvn dependency:resolve`, and those dependencies get no findings until it is run. To resolve them as before for `sca`, set `config.controls.sca.trivyFs.resolveMaven: true`; trivy-fs then contacts Maven Central and declares the `disclosure` effect.
+
+### Deprecated
+
+- **`config.controls.sca.trivyFs.includeDevDeps` is deprecated and stops being read in the next release.** Replace it with `config.controls.sca.devDependencies`. Until then `true` is read as `report` and `false` as `suppress`, and `draugr validate` and `draugr scan` warn with the line to write.
+
+### Fixed
+
+- **A dependency file one `sca` scanner missed while another read it is recorded with that scanner.** `--evidence` and `report.json` (`dependencyFiles[].missed`) name the scanner and its reason. A file Trivy failed to parse gives the parser's error, as `not parsed: <cause>`, in place of `no packages read`.
+
+- **A failed Trivy misconfiguration scan names its cause.** The `iac` error read `Fatal error`; it now carries Trivy's own cause, such as `--skip-db-update cannot be specified on the first run`.
+
+- **A Go flaw reported by both govulncheck and Grype is one finding.** Where govulncheck names it by its GitHub advisory ID and Grype by its Go ID, the report counts it once and ranks it by govulncheck's reachability verdict, so a flaw with no call path no longer fails the gate through Grype's copy. Grype findings also match other scanners' findings through the identifiers Grype lists as related to each match.
+
+## [0.165.6] - 2026-11-02
+
+### Fixed
+
+- **A Go module govulncheck cannot load names the fix.** Its `unread-files` caveat starts `govulncheck:` and names the system package that provides a missing C header or pkg-config library and the Go package needing it, the `GOFLAGS=-tags=` value where a file behind a build tag declares a missing identifier, or the identifier to generate or declare and where it is used.
+
+- **A Go module that fails to load no longer hides the verdicts of the modules that loaded.** Those modules keep their reachability. The failed module's `go.mod` is reported as an `unread-files` caveat, and `gate.failOnCaveats: [unread-files]` fails the run on it. A module that holds only build-tagged files, such as a tools module, is skipped and raises no caveat.
+
+- **Standard-library advisories follow each Go module's own Go version.** With govulncheck in `config.reachability.analyzers`, govulncheck runs in each module's directory, so the Go version its `go.mod` or `go.work` declares decides which standard-library advisories apply, rather than the checkout root's.
+
+## [0.165.5] - 2026-11-02
+
+### Fixed
+
+- **A requirements file that mixes `==` pins with range requirements is reported under `unread-files`.** Trivy and Grype check only `==` pins. The file is listed with the requirements left unchecked, as `1 requirement not pinned: urllib3`, and a file with no pins still reports `no pinned versions`. A run that gates on `unread-files` through `config.gate.failOnCaveats` can now fail on such a file.
+
+- **`licenses` checks the requirements files matched by `trivyFs.filePatterns`.** A file such as `requirements_all.txt`, matched by the patterns `draugr init` writes, is checked by both `sca` and `licenses`, and `licenses` no longer lists it as unread. One setting covers both controls.
+
+## [0.165.4] - 2026-11-02
+
+### Fixed
+
+- **A control with a failed scanner no longer passes.** In `report.json` its `verdict` is `fail` even where another scanner found nothing, and `controls[].reported` lists the scanners that returned a report. In JUnit its suite holds a test in error carrying the scanner's message. A run with no findings ends on `A control marked ERROR checked less than it was asked to`.
+
+- **A vendored JavaScript library and the same version in a lockfile are one finding.** retire.js now reports the npm package name (`dompurify`, not `DOMPurify`), and matches an advisory Trivy or Grype report under its CVE or its GitHub advisory ID. The fix list proposes one upgrade naming both files.
+
+- **An `NSWG-ECO` advisory in several lockfiles of a repository is one finding.** Trivy's advisory for an npm package is counted once, with the other lockfiles' copies recorded under it, as a CVE already is. A VEX statement for one of these advisories, or for a Debian `TEMP` or `DLA` advisory in an image, now applies to the finding, and the VEX document lists it.
+
+- **`scanners` in `report.json` includes a scanner that reports no version.** Its entry has no `version` field.
+
+## [0.165.3] - 2026-11-02
+
+### Fixed
+
+- **A fix for a finding on KEV comes first in its priority band, including where the scanner already rated the finding critical.** It came first only when KEV raised the finding's severity. `report.json` marks each finding KEV lists as `exploited`, and the `KEV` line under `SIGNALS` reads `N findings listed`, followed by `· M raised` when KEV raised any.
+
+- **A fix list over many findings is built faster.** On 64,000 findings it takes about a third of the time and half the memory.
+
+- **A fixed version that names no release no longer stops the fix list.** A finding whose fixed version is only separators or a bound, such as `,` or `>=`, made the fix list fail. It now takes no part in choosing the release, as a finding with no fixed version does.
+
+- **`draugr init <dir>` writes `draugr.saga.yaml` into `<dir>`.** It wrote the file into the working directory, so the suggested scan read the working directory. The `Next:` commands now `cd <dir>` first, and a `<dir>` that does not exist is refused.
+
+- **govulncheck analyzes Go workspaces that commit no `go.work.sum`.** A repository committing `go.work` without `go.work.sum` no longer fails with `permission denied`, and nothing is written into the checkout. A module not listed in `go.work` is analyzed as a standalone module.
+
+- **`report.json` lists every scanner a scan ran, including one whose jobs failed.** Each entry in `scanners` carries the scanner's version, and a `failed` list names the control, component and target of each failure, with the scanner's error.
+
+## [0.165.2] - 2026-11-02
+
+### Fixed
+
+- **A flaw in two Go modules takes the band of the module that reaches it.** When `go.mod` calls the vulnerable function and `tools/go.mod` only requires it, the bands, fix list and gate now use the `go.mod` finding, whatever order the scanner listed them in. The reachability summary counts the flaw once, as reachable.
+
+- **A package Trivy and Grype both report is one upgrade in the fix list.** The two scanners spell some ecosystems differently, `gomod` and `go-module` for Go, `pip` and `python` for PyPI, and the fix list produced one action per spelling. It now produces one action, listing every file.
+
+- **govulncheck loads modules that declare Go 1.27.** `draugr tools install` builds it with the newer of your Go and Go 1.27.3 and replaces a build from an older Go. `draugr doctor` flags such a build. A scan names a module govulncheck cannot load, with the command that rebuilds it.
+
+- **Grype findings carry their own package version.** Where one advisory matches a package at several versions, each Grype finding names its own version, fixed version and package URL. The fix list targets the right upgrade, VEX statements match the right copy, and each finding is counted once with Trivy's copy of the same version.
+
+## [0.165.1] - 2026-11-01
+
+### Fixed
+
+- **A Go flaw in a module with a capital letter in its path is counted once.** Trivy writes such a module's package URL in lowercase and Grype keeps its case, so their two copies of one flaw were each counted. They now match as one, as they do for every other module.
+
+- **The fix list names every file an upgrade has to reach.** A vulnerability required by two Go modules, `go.mod` and `tools/go.mod`, or found in a vendored script beside a lockfile, is listed with both files instead of one. It is still counted once.
+
+## [0.165.0] - 2026-11-01
+
+### Changed
+
+- **`draugr scan --base` with a gate on new findings fails only on what the change introduced.** The verdict and the exit code come from `--fail-on-new` or `config.gate.failOnNew`, and the console prints the change as `draugr diff` does. The whole run's outcome against `failOn` no longer fails the run; `report.json` records it as `gate.wholeRun`.
+
+### Fixed
+
+- **`draugr diff` and `draugr scan --base` refuse a report narrowed to a band they would misread.** A base written with `--artifact-min-priority P2` no longer reports every P3 and P4 finding at the head as new, and a narrowed head no longer reports the base's lower findings as fixed. `draugr diff --min-priority` at or above the base's band still compares.
+
+- **A Go flaw with no CVE is counted once, and ranked by govulncheck's verdict.** govulncheck now reports it under its GitHub advisory id, as Trivy and Grype do, so its reachability verdict reaches their copies. Before, it appeared twice. If an exclusion names the Go id (`GO-…`), change it to the GitHub id (`GHSA-…`).
+
+## [0.164.1] - 2026-11-01
+
+### Fixed
+
+- **The gate on new findings keeps running while the base's descriptor sets a removed key.** In diff mode, the GitHub Action and the GitLab and Azure Pipelines templates scan the base with the pull request's descriptor when the release refuses the base's own, and print a warning quoting the refusal. Before, every pull request failed, including the one deleting `config.exclude[].acceptedBy`.
+
+## [0.164.0] - 2026-11-01
+
+### Added
+
+- **Gate a scan on the findings it introduces.** With `config.gate.failOnNew` set to a band or a severity, `draugr scan --base <results.sarif>` fails on a new finding at or above it, and `report.json` records the setting, the base commit, the new findings by band and the verdict. `draugr diff` reads the same setting, and `--fail-on-new` overrides it for one run.
+
+- **Group a stored run by team or data class without the descriptor.** `report.json` gains `componentLabels`, which maps every declared component to its `labels`, `{}` where it declares none, including components with no findings and those a narrowed run skipped.
+
+- **The GitHub Action and the GitLab and Azure Pipelines templates apply `config.gate.failOnNew`.** Each hands `draugr diff` the descriptor it scanned, so the descriptor's setting gates a pull request when the template's own input is empty. The GitLab and Azure inputs default to P1; set them empty to apply the descriptor's setting. A release whose `draugr diff` lacks `--saga` ignores the setting.
+
+### Removed
+
+- **A descriptor that sets `config.exclude[].acceptedBy` is refused.** `draugr validate` and `draugr scan` name the key and say to delete the line. `git blame` on an exclusion's line shows who wrote it, and `report.json` carries the same record in `descriptor.exclusions[].gitHistory`. `report.json`, `results.sarif` and the MCP `accepted` list stop carrying `unverifiedAcceptedBy`, and `draugr diff` still reads baselines that have it.
+
+### Fixed
+
+- **A Go finding Trivy and Grype both report keeps govulncheck's verdict.** Grype's copy carries it as well as Trivy's, so a flaw govulncheck finds unreachable is ranked down whichever copy the report counts. The reachability counts in `report.json` and the console count each flaw once.
+
+- **A repository's own `.gitleaks.toml` now applies to the secrets scan.** Its rules and allowlist are used, with Draugr's rule added. A file that does not set `[extend] useDefault = true` is now scanned without Gitleaks' built-in rules; add the setting to keep them. A `config` in the descriptor replaces the file.
+
+- **A placeholder ingest token is no longer reported.** The secrets rule for Draugr's ingest token now requires 3.5 bits of entropy per character, so `drgr_ci_` followed by one repeated character no longer matches. A real token is unaffected.
+
+- **A govulncheck error names the package it could not load, and why.** The scan error carries govulncheck's diagnostic, such as `undefined: generatedVersion` when a build step has not generated the file, so missing generated code reads differently from a module that failed to download.
+
+## [0.163.0] - 2026-11-01
+
+### Added
+
+- **The GitHub Action's `diff` mode works in a merge queue.** On a `merge_group` event it compares the queued change with the commit the queue built it on, gates on `fail-on-new` and posts no comment. `auto` still picks `scan` there, and `docs/guides/github-action.md` shows the `mode:` line that picks `diff` for `merge_group`.
+
+### Changed
+
+- **Delete `config.exclude[].acceptedBy` from your descriptor before 0.164.0.** The removal moved from 0.163.0 to 0.164.0. `draugr validate` and `draugr scan` still warn on each one, and the warning names 0.164.0.
+
+- **A scan with no descriptor runs what `draugr init` would declare for the tree.** A `go.mod` adds gosec and govulncheck, and JavaScript libraries copied into the repository add retire.js. A FOUND section lists what was read. A scanner the tree calls for that cannot run here is listed in FOUND and reported as a `not-checked` caveat, not an error.
+
+### Security
+
+- **Scanning a repository no longer changes the permissions of what its symbolic links point at.** From 0.65.0 through 0.162.2, a link to a file outside the checkout, such as a private key owned by the scanning user, had its target made world-readable. A link to a directory inside the checkout left that directory unreadable to the scanners. If you scanned a repository holding symbolic links with one of those versions, check the modes of the files they point at. https://github.com/draugr-dev/draugr/security/advisories/GHSA-p26r-3m94-f4wq
+
+## [0.162.2] - 2026-10-31
+
+### Fixed
+
+- **`sast` errors when gosec runs without Go on PATH.** gosec analyzes nothing without the Go toolchain, so a `sast` pass from a machine without Go had not checked the Go code. The control now fails with ``gosec needs Go, and no `go` is on PATH``, and govulncheck names the missing Go the same way. Put Go on PATH to scan Go modules.
+
+## [0.162.1] - 2026-10-31
+
+### Fixed
+
+- **A Notary Project signature from a root outside the signer's `x509.trustStore` is a finding.** The provenance control reports `provenance-unexpected-identity` on the image and names the trust store to check, where it reported that the control could not run.
+
+- **`draugr doctor` marks a tool whose version it cannot read.** A build that prints `dev`, or a version check that fails, shows `? version unknown` in the tools table instead of `✓ found`, as `draugr tools list` already does.
+
+- **`draugr validate` and `draugr config validate` refuse an `enabled` that is not `true` or `false`.** `enabled: yes` or `enabled: "true"` under a control or scanner passed validation, and then turned the control off or left a scanner at its default. Each is reported with its key and value.
+
+- **The HTML report's labels are readable in the light theme, the one a printed report uses.** P2 and P3 were drawn in their band's fill color, under 2:1 on white. Every priority and severity label now clears 4.5:1 in both themes, and P1 stays apart from P2 for a reader with red-green color blindness.
+
+- **The HTML report's rows use the full width of a phone.** On a narrow screen a finding, a fix-list row or a caveat opens with its priority and severity chips and wraps its text beneath them, where the chips had a column of their own taking about 40% of the row. A long rule id wraps inside its row, and the `more` mark that opens the row stays in view.
+
+- **Reports list dependency health under `SIGNALS`.** With `config.dependencyHealth` on, the console, HTML and markdown reports list `malicious` and `deprecated` with the findings each raised, or `nothing raised`, and `report.json` names dependency health in `consulted`, the datasets the run read.
+
+## [0.162.0] - 2026-10-31
+
+### Added
+
+- **`draugr config edit` opens the config file in your editor.** A save that would add a problem is not written, and the editor reopens with the problems listed as comments at the top. The next save removes them. Saving the file unchanged, or empty, cancels. With no file yet, it opens the starter `draugr config init` writes.
+
+- **`draugr config keys` lists every key `draugr.config.yaml` takes, with what each accepts and its default.** Each control is one line naming its scanners' keys. `draugr config keys controls.sca` lists one control's keys, and `--all` lists every key on a line of its own. A mistyped key in `config get`, `set` or `unset` names the nearest real one.
+
+- **`--evidence` names the config file behind each control default a run applied.** The `DESCRIPTOR` section lists each such file with its digest and the settings it supplied, and the `descriptor` row says the merged digest includes those defaults. `report.json` adds each file to `descriptor.sources`, with `config` saying which file it was (`machine`, `project`, `--config` or `DRAUGR_CONFIG`), and names it beside each setting in `descriptor.contributed`.
+
+- **Your editor can complete and check `draugr.config.yaml`.** A JSON Schema for the file checks control, scanner and tool names and every scanner option, as `draugr config validate` does. `draugr config init` writes the comment line that points an editor at the schema, and `draugr schema --config-file` prints the schema your installed version enforces.
+
+- **Narrow the HTML report's findings by what moved their band.** A Movement menu offers `raised by a signal`, `floored by a control`, `lowered as unreachable` and `ranked from severity alone`, each with its count. A finding can match more than one.
+
+- **The HTML and markdown reports say how each signal moves a finding.** Their Signals table gains a column: KEV raises severity to critical, EPSS raises it one band at or above the threshold the run used, the context floor raises a leaked credential's priority to P1, and reachability lowers severity one band.
+
+### Changed
+
+- **A control block in `draugr.config.yaml` no longer turns its control on.** Its settings apply only to a control the descriptor turns on, whether at the top level or on a component. To run a control on every scan that reads the file, set `enabled: true` in its block.
+
+- **`draugr.config.yaml` refuses a key written with no value**, such as `tools:` on a line of its own or `enabled: null`, as a Saga already does. Such a key was read as absent, so a setting somebody started was silently not in force. The error names the key and its line.
+
+- **`draugr config keys` and your editor show the default of a scanner option that has one.** The Saga and config schemas declare it.
+
+### Fixed
+
+- **`draugr scan --allow-effects` refuses a value that is not an effect.** It accepts `disclosure`, `mutate`, `network` and `privilege`, as `config.allowEffects` does, and names the value before anything runs, so `report.json` never lists a misspelled effect as allowed.
+
+- **`draugr survey azure repos` documents the Azure DevOps Server address it takes.** Set `AZURE_DEVOPS_URL` to the server without its collection, such as `https://tfs.example.com` or `https://tfs.example.com/tfs`, and pass the collection as `--org`. If `AZURE_DEVOPS_URL` names a collection instead, pass a project as `--org`.
+
+- **The Components table shows the exposure and criticality each component was ranked with.** The HTML and markdown reports show them as two columns, `Exposure` and `Criticality`, in place of `Declared`, and a level the descriptor left out appears as the one the ranking used, `public` or `critical`, marked `assumed`. The HTML table also fits a phone screen.
+
+- **A shared HTML or markdown report says what the scan did not cover.** Every row of the console's `CAVEATS` block appears under its component, in a Caveats tab in HTML and a Caveats section in markdown. A kind listed in `config.gate.failOnCaveats` is marked `✗`. The markdown report's separate not-measured and unread lists are now part of that section.
+
+- **`ERRORS` names the registry that refused an image, and the command that fixes it.** `ERRORS` groups those images under the registry with its answer, such as `401 unauthorized, no credential`, and prints `docker login <host>` once, as the HTML report does. Both `ERRORS` and `draugr doctor` shorten digests and fit a narrow terminal.
+
+- **Every component sharing a target no scanner could read is marked `ERROR`.** When two components declare one unreadable image, both are marked on every run, and `ERRORS` lists the image once with both components.
+
+- **`SIGNALS` lists the context floor when it raised nothing.** A run in which the `secrets` control ran has a `floor` row saying `nothing raised`, in the console, HTML and markdown reports, so a floor that raised nothing can be told from one that did not run.
+
+- **`draugr tools list` marks a copy of a tool that Draugr did not install.** The `Source` column is now `Install with`, with `-` for a tool Draugr does not install. A copy outside `~/.draugr/bin` is marked `not installed by Draugr`, and a version the tool does not report shows `? version unknown`, with no `✓`.
+
+## [0.161.0] - 2026-10-30
+
+### Added
+
+- **Set parallelism, logging, tips and offline mode in `draugr.config.yaml`.** `scan.jobs`, `log.level`, `log.format`, `output.tips` and `offline` set the defaults for `--jobs`, `--log-level`, `--log-format`, `--no-tips` and `--offline`. A flag or environment variable overrides the file, and where files layer, `offline: true` in any one of them holds.
+
+- **Deny or warn on licenses the scanner cannot identify.** `deny` and `warn` in the licenses control accept `unknown`, which matches every license the scanner could not identify. The finding's message quotes the license text the scanner found.
+
+- **`report.json` gives each exclusion's file, line and git history.** `descriptor.exclusions[]` lists every `config.exclude` entry with the file and line it is written at, and the last commit to change that line, with its author's name and date. In a shallow clone, or for a line not yet committed, `gitHistory.unavailable` says why no commit is given.
+
+- **`report.json` records the SBOMs a run wrote and the effects it allowed.** `sboms` lists each document with its file and digest, and each target whose inventory failed, with the reason. `effects` records `declared` (the descriptor's `config.allowEffects`), `allowed` (those and `--allow-effects` together) and `used` (the effects of each scanner that ran).
+
+- **See which VEX claim excused a finding.** A finding a supplier's VEX document set aside records the statement's id and the document's sha256 in `report.json` and `results.sarif`. `report.json` also records each suppression's origin, author, date and source, as `results.sarif` already did.
+
+### Deprecated
+
+- **`config.exclude[].acceptedBy` is deprecated, and 0.163.0 removes it.** Each exclusion's git history records who wrote it. `draugr validate` and `draugr scan` warn with the file and line, `--evidence` and the reports show the history, and `report.json` and `results.sarif` keep the name as `unverifiedAcceptedBy`. Delete the key from your descriptor.
+
+### Fixed
+
+- **`draugr config --help` names the files it reads and where every key is listed.** It lists `~/.draugr/config.yaml` and `./draugr.config.yaml`, the second overriding the first, says `--config` or `DRAUGR_CONFIG` names one file read alone, and points at `draugr config show` and the reference page of keys.
+
+- **`draugr diff --view actions` groups code findings the way `draugr scan --view actions` does.** Each flagged line of code is one action, titled as the scan titles it, with every rule that flags it listed by scanner. When a diff spans several components or repositories, each row names its component and repository.
+
+- **`draugr diff` reads `output.view` and `output.top` from `draugr.config.yaml`.** They set the `--view` and `--top` defaults as they do for `draugr scan`, and a flag on the command line still wins. `output.evidence` has no effect on a diff, which has no evidence section.
+
+- **`draugr doctor` checks a pinned tool against its pin.** A tool pinned with `tools.<name>.version` in `draugr.config.yaml` is compared with that version. Its row names the file that sets the pin, and the pinned version when the tool differs from it. The advice names the build `draugr tools install --force` installs.
+
+## [0.160.0] - 2026-10-30
+
+### Changed
+
+- **`draugr.config.yaml` takes `controls:`, the name a descriptor uses.** `draugr config set controls.sast…` works, `config init` writes `controls:`, and `show` and every error name the section `controls`. `controllers:` still loads and is folded into `controls`, merged key by key where a file has both.
+
+- **A run logs one `publishers skipped` record per reason.** It lists each kind it skipped with a count, such as `kinds.github=1 kinds.github-issue=3`, and `--log-format json` carries `kinds` as an object of kind to count.
+
+### Fixed
+
+- **`draugr config set` writes lists and mappings.** A value starting with `[` or `{` is written as YAML, so `'[library]'` sets a list option instead of being refused as a string. The first key set into an empty `{}`, as in the file `config init` writes, is written as a block mapping.
+
+- **`draugr config show` lists the discovered files that `--config` or `DRAUGR_CONFIG` leaves unread.** It names each file relative to the working directory or under `~`, and prints a duration as written in the file, such as `12h`.
+
+- **`draugr config unset` refuses a key the file does not set.** It names the file and writes nothing, so no empty `draugr.config.yaml` is left behind for `config init` to refuse. A misspelled key is reported as a setting Draugr does not have.
+
+- **`draugr feeds status --saga` and `feeds update --saga` apply the descriptor's `config.exploitability.maxAge`**, so a copy is stale and refetched at the age a scan of that descriptor uses with `auto`. Both commands end with the limit they applied and where it came from.
+
+- **Grype scans of several repositories or images no longer fail with `bad db checksum`, or report too few vulnerabilities, over a database an older Grype downloaded.** Draugr now reads the database once before the first scan, offline included, so Grype migrates it before concurrent scans open it.
+
+- **`draugr explain --help` lists every report `-r` falls back to**, `.draugr-out/results.sarif` included.
+
+- **`draugr validate --help` describes how a descriptor's fragments are merged before it is checked**, and how a fragment file is checked on its own.
+
+- **The HTML report reads on a phone.** At phone widths, the labels under each finding and action, the priority and severity chips, the column headings and the page-size buttons are at least 12px. Rule links, row disclosures and finding counts are at least 24px tall to tap. The desktop layout is unchanged.
+
+- **`draugr diff --min-priority` refuses a band outside P1 to P4**, as `--fail-on` refuses one, and accepts a lowercase band. `draugr scan --artifact-min-priority` refuses one too.
+
+- **The `POLICY` block says what a refusing setting did to your run.** For a run that breaks the setting only in its findings, which are read after publishing, the block says `fails the gate`, where it said `refuses`.
+
+- **A scan on a terminal keeps the command you typed on screen.** When the scan finishes, the progress display clears only the lines it drew, so the report starts below your command.
+
+- **The run row shows the age of a cache entry under 30 seconds old**, such as `oldest 12s` or `oldest 412ms`.
+
+## [0.159.0] - 2026-10-29
+
+### Changed
+
+- **`draugr tools install` fetches Grype 0.121.0**, which was pinned at 0.118.0.
+
+### Fixed
+
+- **A failed Grype scan says why.** The error quotes the reason Grype logged after the exit status, for example `exit status 1: failed to load vulnerability db: bad db checksum …`, in place of the bare `exit status 1`.
+
+- **Grype scans no longer contact `toolbox-data.anchore.io`.** They skip Grype's check for a newer Grype release.
+
+- **The MCP `scan` tool reads `draugr.config.yaml`.** It reads the file `draugr scan` reads in the same working directory, or the one `--config` or `DRAUGR_CONFIG` names, so the enabled controls, the gate and the publishers match a scan run in a terminal. A malformed file fails with the error `draugr scan` gives.
+
+- **The MCP `check_tools` tool no longer reports tools a scan does not run as missing.** Given a descriptor, it lists what `draugr doctor` lists: the scanner each enabled control selects, `git` for a repository, and `syft` only when `config.sbom` is on. `check_tools` and `draugr doctor` both read `draugr.config.yaml` first, so a scanner selected there counts.
+
+- **The MCP `list_controls` tool names the current key for turning on an opt-in scanner.** It suggests `config.controls.<control>.<scanner>.enabled` in place of the deprecated `controllers.<control>.<scanner>.enabled`.
+
+- **The `kube-bench-job` scanner runs kube-bench 0.16.0, up from 0.15.6.** It is the release `draugr tools install` pins for the `kube-bench` scanner, so both audit a cluster against the same benchmark definitions.
+
+- **`draugr diff` matches findings between a zero-config scan and the first scan after `draugr init`.** The zero-config scan now names the project, component and repository as `init` does (`My.Service` becomes `my-service`), so the two runs read as the same project.
+
+## [0.158.1] - 2026-10-29
+
+### Fixed
+
+- **A cached scan result is never served to a different Draugr version.** The `--cache-dir` key includes the Draugr version, or the commit for a development build, so the first run after an upgrade scans again.
+
+- **A scan now refuses an invalid `draugr.config.yaml`.** `scan`, `config set` and `config validate` fail on an unknown control, scanner, option or tool (`trivy-fs` for `trivyFs`) or a bad `output.view`, `output.top` or `cache.ttl`, naming the file, the key and the nearest valid name. These were ignored before. `draugr config validate` lists every problem.
+
+- **`cache.ttl: 0s` now means no expiry, and a project file can turn a setting off.** A project's `false` or `0s` overrides the home file's `true` or duration. `0s` matches `--cache-ttl 0`; leave `ttl` out for the 24h default. `cache.readOnly` and `cache.requireDigest` still only turn on across files, and `config show` and `config set` report an overridden `false`.
+
+- **`draugr config show` says when no project file was read.** Run from a directory with no `draugr.config.yaml`, it names that directory, so a command run from a parent directory no longer reads as a project that sets nothing.
+
+- **`draugr doctor --offline` makes no network call.** The release check, the policy check and remote fragments stay offline. Doctor also suggests the nearest control name for a misspelled one, `--strict` applies without a descriptor when a tool is missing, and the `--json` `missing` count includes tools with no data.
+
+- **A fragment now fills in the `exposure`, `criticality`, `builtBy` or labels a root descriptor leaves unset** for a component both name. Before, the fragment's values were ignored. A value the root sets still wins. `draugr validate --resolved` marks each value with the file that supplied it.
+
+- **A fragment's `imports:` now apply to a component the root descriptor also names.** A SARIF file declared in both is read once, and the same control and file named in both count as one import.
+
+- **`draugr tools install` shows how each install was verified.** Each line gives the plan's `Verify` result, so a `--version` install with nothing published reads `unverified`. A tool on PATH at the pinned version that Draugr did not install is now planned for install. `semgrep`, `retire` and `govulncheck` are skipped when current, and `tools outdated` suggests `--version <latest>`.
+
+## [0.158.0] - 2026-10-28
+
+### Added
+
+- **Check a descriptor against the organization's policy without a token in your shell.** `draugr login <server>` prints a code and an address to approve it at, then keeps a short-lived, check-only token in the OS keychain; `draugr doctor --policy` and the scan's policy check use it where `$DRAUGR_API_TOKEN` is not set. It never publishes a run. `draugr logout` revokes it.
+
+- **`draugr classify` offers to write a missing descriptor.** With no `*.saga.yaml` in the directory, on a terminal, it asks to run `draugr init` and then asks its questions. Declining, or a run with no terminal, prints the command to run.
+
+- **A rule over findings in the organization's policy now fails the scan that produced them.** `draugr scan` publishes to `draugr-api` servers first, waits up to `--policy-wait` (default `5m`) for their verdict on the run, then prints the report and runs the other publishers. The `POLICY` line names a verdict not received, and `--policy` makes it an error.
+
+### Fixed
+
+- **A `bun.lock` that no scanner read packages from is reported as an `unread-files` caveat**, including one holding a dependency on a git repository, which `trivy-fs` reads nothing from. A lockfile of any format whose content Draugr cannot recognize is reported the same way when nothing is read from it, and no longer counts its manifest as locked.
+
+- **A file Gitleaks skips by its name is reported instead of passing.** Gitleaks does not read a file whose name contains an archive extension, such as `notes.zip.txt`. The `secrets` control gives each such file an `unread-files` caveat, `name has an archive extension`, and a repository it read nothing from gets `no files read`. Rename the file, or fail on `unread-files`.
+
+- **A file Semgrep skipped or did not finish is a caveat instead of a pass.** Semgrep exits 0 after leaving out a file over 1 MB or abandoning a rule that timed out on one. Each such file is now an `unread-files` caveat. Exclude generated files with `ignore:`, or fail the run on `unread-files`.
+
+- **A lockfile that holds only the project and its workspace members is no longer reported as unread.** That covers a `package-lock.json`, Yarn Berry `yarn.lock`, `Cargo.lock` or `uv.lock` for a workspace whose members depend on nothing outside it, and the `yarn.lock` Yarn Berry writes for a project with no dependencies.
+
+- **A Terraform root module with module calls Trivy skipped is reported.** Trivy evaluates a limited number of module calls per module and exits 0 without checking the rest. The `iac` control gives the root module an `unread-files` caveat, as in `32 of 33 module calls checked; "zbad" skipped`. Split the root module, or fail the run on `unread-files`.
+
+- **An `unread-files` caveat names its repository whenever the component scans more than one.** A component with two repositories, only one of which had an unread file, showed a bare path such as `bun.lock`, which could be in either; it now reads `acme/remote:bun.lock`.
+
+- **Counts in messages agree with their noun.** `tools install`, `validate`, `doctor`, TLS certificate expiry and the HTML report say `1 tool` and `1 day`, not `tool(s)` and `day(s)`.
+
+- **`draugr init --per-directory` puts each commented image entry on the component that builds it.** A Dockerfile in a sub-app gives that sub-app's component its own `images:` entry, named after it.
+
+- **`draugr tools install` names only tools that are missing.** A tool Draugr cannot provision, such as `git`, is mentioned only when it is not on `PATH`.
+
+- **A descriptor referencing an unset environment variable names the fix.** The error names each `${{ NAME }}` reference and says to set the variable or remove the reference.
+
+- **A person's API token in `$DRAUGR_API_TOKEN` checks the organization's policy.** The check now goes through the descriptor's `project:` instead of the route that accepts only a pipeline's ingest token, and a project the token cannot reach is named in the error.
+
+## [0.157.0] - 2026-10-27
+
+### Changed
+
+- **`draugr tools install` fetches gosec 2.30.0.** A G702 finding now names the call it reaches, as in `Command injection via taint analysis: os/exec.Command`.
+
+- **`fix_list` returns every action in each list unless `limit` is set, and `next` says why its action leads.** The default was three per list, which could drop actions tied with the third. When the action `next` quotes, from `summarize_report` and `scan`, clears a finding on KEV or with a raised EPSS score, `next` names that finding's rule and the signal.
+
+## [0.156.0] - 2026-10-27
+
+### Changed
+
+- **`fix_list` returns one list per kind of work, as `--view actions` prints them.** `lists` holds `bump`, `code`, `infrastructure`, `credential`, `wait` and `decide`, leaving out any kind with no action. Each list runs most urgent first, shows three actions by default and counts the rest. A command injection now heads the code list instead of ranking below every exploited dependency.
+
+### Fixed
+
+- **`fix_list` and `report.json` say why each action ranks where it does.** Each action carries `exploitation` (the KEV or EPSS signal and its CVE), `severity`, and `severityFrom` where KEV, EPSS or reachability analysis changed the scanners' rating. Within a priority band, an upgrade that clears one finding on KEV ranks above one that clears more findings, none of them on KEV.
+
+- **Advisory and rule links in the HTML report open in a new tab.** Following one used to replace the report, losing the filters, folded sections and scroll position you had. The advisory site also no longer receives the report's address.
+
+- **`summarize_report` and `scan` name the same first step as `fix_list`.** Their `next` instruction quotes the highest-priority action heading a `fix_list` list, such as `Upgrade jquery 1.8.3 → 3.5.0`, with where it applies and how many findings it clears.
+
+## [0.155.1] - 2026-10-26
+
+### Fixed
+
+- **An image or repository somebody else publishes is in Bump a dependency when moving it can clear a finding.** 0.155.0 put every such action under Wait for a release. It is now a wait only when none of its findings has a fix published. Its row no longer shows a package's fixed version as if it were the image's target.
+
+### Security
+
+- **These changes fix [GHSA-23g8-j5jp-q8fw](https://github.com/draugr-dev/draugr/security/advisories/GHSA-23g8-j5jp-q8fw).** Pipelines that run untrusted changes to a descriptor with secrets in the environment should upgrade, and rotate any secret such a change could have reached.
+
+- **The `draugr-api` publisher sends its token to `DRAUGR_API_URL` or machine-config `publish.apiUrl`.** A descriptor `url:` on another origin fails the scan, as does a `url:` with a token and no `DRAUGR_API_URL`. Set `DRAUGR_API_URL`, or list the origin in `DRAUGR_API_ORIGINS`. Tokens go only over https or loopback, cross-origin redirects are refused, and `doctor` asks the policy server only with `--policy`.
+
+- **A descriptor's `tokenEnv` must now be the integration's own variable or one listed in `DRAUGR_TOKEN_ENVS`.** Any other name fails the scan before anything is sent. Set `DRAUGR_TOKEN_ENVS=NAME1,NAME2` in the pipeline's environment. Every dast `auth.tokenEnv` must be listed, since dast has no variable of its own.
+
+- **`${{ VAR }}` substitutes only built-in CI metadata and the variables the pipeline lists in `DRAUGR_SAGA_ENVS`.** A descriptor or fragment, remote ones included, that names any other variable fails to load, naming it. Add the name to `DRAUGR_SAGA_ENVS` (comma-separated). The built-in names are listed in the Saga reference under Substitution.
+
+- **An Azure publisher's `org` now sends the token only to Azure DevOps Services or the collection the pipeline names.** Any other origin is refused before anything is sent. For Azure DevOps Server outside Azure Pipelines, set `SYSTEM_TEAMFOUNDATIONCOLLECTIONURI` to the collection's URL.
+
+## [0.155.0] - 2026-10-26
+
+### Changed
+
+- **The fix list is one list per kind of work.** `--view actions` now shows Bump a dependency, Change the code, Change the infrastructure, Rotate a credential, Wait for a release and Decide as separate lists, each in priority order and showing three actions by default. `--top N` limits each list, not the whole. The MCP `fix_list` tool takes `kind` to return one list.
+
+- **The fix list gives one action per line of code.** Where it gave one per rule, an action now clears every rule that flags the line. A shell command flagged by Bandit and three Semgrep rules is one `sast` action clearing four findings, listing each rule. `results.sarif` still holds one record per finding.
+
+- **Exploited flaws come first within each band.** `--view actions` and the MCP `fix_list` tool rank an action clearing a flaw on CISA's Known Exploited Vulnerabilities catalog first, then one clearing a flaw whose EPSS score is above the configured threshold, then by worst severity, then by findings cleared.
+
+- **SAST findings take their severity from Semgrep's and Bandit's own ratings, so some change band on your first scan.** Semgrep uses each rule's impact and likelihood instead of reading `error` as high. Semgrep `audit` or low confidence, and Bandit low confidence, lower the severity one step. The console shows the scanner's rating under each finding, and `report.json` carries it.
+
+- **`draugr tools install` fetches newer versions of six tools:** cosign 3.1.4, govulncheck 1.9.0, retire 6.1.0, semgrep 1.182.1, syft 1.55.0 and trivy 0.76.1. Run it again to update.
+
+### Fixed
+
+- **A Notary Project signature with an unexpected certificate subject is reported as `provenance-unexpected-identity`.** The provenance control previously reported that it could not run.
+
+## [0.154.2] - 2026-10-25
+
+### Fixed
+
+- **`draugr version` reports the release a `go install` build came from.** A binary installed with `go install github.com/draugr-dev/draugr/cmd/draugr@v0.154.2` prints `draugr 0.154.2`, where earlier releases installed this way printed `draugr dev`. A `go build` inside a checkout still prints `dev`, now with the commit and its date filled in.
+
+### Security
+
+- **Release binaries are built with Go 1.26.10**, which fixes [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809). With it, `crypto/x509` no longer trusts a certificate that chains to a compromised intermediate, and Draugr relies on that check for tool downloads, vulnerability feeds and scanned HTTPS endpoints. A binary from `go install` is built with your own toolchain, so build it with Go 1.26.10 or later.
+
+## [0.154.1] - 2026-10-18
+
+### Fixed
+
+- **The MCP `fix_list` tool returns the actions `draugr scan --view actions` prints.** It now gives one action per upstream image, a separate action to review that image's licenses, and a committed credential as one to remove and rotate. It had merged these into one action per component and called the credential a code fix. `clears` counts the distinct findings the returned actions clear, as the console heading does.
+
+## [0.154.0] - 2026-10-18
+
+### Added
+
+- **A scan on a terminal offers to install the scanners it is missing.** It names them and the controls they would leave unrun, then asks `Install them now with draugr tools install <tools>? [Y/n/never]`. `never` writes `output.offerInstall: false` to `~/.draugr/config.yaml`, or to the file `--config` names. The prompt appears only when stdin, stdout and stderr are all terminals, and never with `--offline`.
+
+### Changed
+
+- **A scan names each missing scanner and prints one command that installs them all.** Each control it blocks reads `trivy not installed`, with the `draugr tools install` command under the last control. The Go exec error and the warm-up warnings no longer print on the console. `--log-level debug`, `report.json`, the markdown report and the PR comment keep the full error.
+
+### Fixed
+
+- **`draugr config set`, `unset` and `init` write the file a scan reads.** With `--config` or `DRAUGR_CONFIG` set they edit that file, and `--global` beside either is refused. `config get` no longer reports boolean, number and duration keys such as `output.top` as unknown.
+
+- **The GitHub Action and the Azure DevOps template detect `diff` support correctly.** On a current release they could report it missing. That failed the pull request that adds a first descriptor, and made `diff-view` fall back to the findings list with a warning about an older release.
+
+## [0.153.0] - 2026-10-17
+
+### Added
+
+- **Remove the tools Draugr installed.** `draugr tools uninstall` takes the tools you name, or `--all`, and removes each binary from `~/.draugr/bin` with its Python or Node environment and its data, after showing a plan with the space each takes. A copy installed any other way stays. `--caches` also removes the tools' own caches, such as Trivy's and Grype's databases.
+
+## [0.152.1] - 2026-10-17
+
+### Fixed
+
+- **retire.js runs on a machine where Draugr has written no data yet.** The `sca` control could fail there with `run retirejs: exit status 1`, because retire.js does not create the parents of its cache directory. Draugr creates the directory first, and a retire.js failure now names its cause, such as `ENOENT mkdir <path>`.
+
+- **The pull request that adds a repository's first descriptor is gated like any other.** `draugr diff` accepts the head report alone and treats every finding in it as new. When the base commit has no descriptor, the GitHub Action and the GitLab and Azure DevOps templates pass only the head report, where the diff used to fail for lack of a base report. With a pinned Draugr older than this release, they warn instead.
+
+## [0.152.0] - 2026-10-17
+
+### Added
+
+- **See how much of a run went to refreshing scanner data.** When refreshing takes five seconds or more and at least a quarter of the run, the header reads `15.988s · 6.2s refreshing scanner data`. `--evidence` lists each refresh of a second or more, the progress line names a refresh once it has run a second, and `report.json` records every refresh under `stats.dataRefresh`.
+
+- **See how current each scanner's data is.** `draugr scan --evidence` and `draugr doctor` list when each Trivy, Grype, Nuclei and retire.js data source was downloaded and, where the tool records it, published. A copy the tool will not use is marked `refused as too old`. `report.json` carries the same under `scannerData`.
+
+## [0.151.0] - 2026-10-11
+
+### Added
+
+- **Each action in `report.json` carries a `kind`**, the kind of work it is: `bump`, `code`, `infrastructure`, `credential`, `wait` or `decide`. A pipeline or a dashboard can split the fix list into the lists people work from.
+
+- **A component can import a SARIF file another tool wrote**, with `components[].imports` naming the control and the file. Its findings are ranked by the component's exposure and criticality and judged by the same gate. A file written for another commit stops the run, and one that states no commit is listed as an `unbound-imports` caveat.
+
+### Changed
+
+- **The Caveats block names each caveat by the kind `config.gate.failOnCaveats` takes**, such as `unread-files` or `not-checked`, and its heading names that setting, so a kind copied from a row into it makes that caveat fail the run.
+
+- **Fix First names the lowest release that fixes a finding** when the advisory lists one fix per release line. `flask 2.0.1 → 2.3.2 +1`, where `+1` counted a second fixed release, now reads `flask 2.0.1 → 2.2.5`, and the compact view and the HTML report name the same release.
+
+- **Fix First names the package on every dependency finding.** A row that read `fix upgrade to 3.0.18-1~deb12u2` now reads `libssl3 3.0.14-1~deb12u2 → 3.0.18-1~deb12u2`, and one with no release reads `openssl 3.0.14 · fix no upgrade published`. `--view compact` reads `libssl3 → 3.0.18-1~deb12u2`, and the same CVE in two packages of an image prints as two rows that name different packages.
+
+- **Breaking: `draugr validate` refuses a publisher field its kind does not read.** It refuses `dir` on `github`, a report format the kind does not deliver, such as `html` on `github`, and a `file` publisher with no `dir`. Remove the field or add the `dir`; the descriptor reference lists the fields each kind reads under **Publisher fields**.
+
+### Fixed
+
+- **The `github` publisher dismisses the code scanning alert of every finding accepted in Draugr.** It dismisses the alert as won't fix, with the reason and who accepted it in the comment, because code scanning ignores SARIF suppressions and these alerts stayed open. An alert Draugr dismissed reopens when its finding is no longer accepted, and one a person dismissed is left alone.
+
+- **`draugr scan --help` and the CLI reference list `unbound-imports`** among the kinds of caveat `--fail-on-caveats` takes.
+
+- **An editor using the Saga schema accepts the publisher values `draugr validate` accepts**: a numeric GitLab project id in `repo`, and numbers in `commit`, `project` and a host's `auth.header`. It flags a field on a kind that does not read it, the same field `draugr validate` refuses.
+
+- **A run narrowed with `--controls` or `--components` no longer lists an exclusion or a VEX statement as unmatched when its findings were in the part that did not run.** A narrowed run checks no exclusion rule, and checks a VEX statement only when everything it could match was scanned. Run without those flags to check all of them.
+
+- **A statement from `config.vexSources` that matched a finding in one component is no longer listed as unmatched under the other components.**
+
+## [0.150.0] - 2026-10-07
+
+### Added
+
+- **A descriptor can make chosen kinds of caveat fail the run**, by listing them in `config.gate.failOnCaveats`. A listed caveat is marked `✗` under **Caveats** and its component reads `ERROR`, as for a target no scanner reached, so `--allow-scan-errors` accepts it. `--fail-on-caveats` sets the list for one run, and `draugr doctor` fails on `not-checked` when the list names it.
+
+### Fixed
+
+- **A flag typed on `draugr scan` now overrides `draugr.config.yaml`.** `--view`, `--top` and `--evidence` lost to a value set under `output:`, so `view: compact` there won over `--view actions` on the command line.
+
+## [0.149.1] - 2026-10-06
+
+### Fixed
+
+- **When several components share one Go module, each gets govulncheck's verdict for its own code.** A vulnerable function that only a restricted component calls now reads `unreachable` on a public one, instead of `reachable` or `unknown`, which ranked the public component by a call it never makes.
+
+## [0.149.0] - 2026-10-06
+
+### Added
+
+- **`draugr scan` and `draugr doctor` check a descriptor against the organization's policy** on the `draugr-api` server it publishes to, before any scanner starts. A broken rule in force refuses the run or fails its gate. `doctor` lists every rule that applies, and `--policy` makes a check that could not run an error.
+
+### Fixed
+
+- **The `summarize_report` MCP tool no longer says `report.json` holds no findings**; it describes the file as the verdict and the fix list, with each finding named by its fingerprint.
+
+## [0.148.0] - 2026-10-05
+
+### Added
+
+- **`report.json` actions say how far past the policy a step goes**, as `beyond`, and which ecosystem's rules order the package's versions, as `versioning`.
+
+## [0.147.0] - 2026-10-05
+
+### Added
+
+- **`report.json` carries the fix list as `actions[]`**, each with a stable `id`, its control, priority, count and component, every location marked `manifest`, `lockfile`, `vendored`, `image` or `file`, and the fingerprints of the findings it clears. Each result in `results.sarif` carries the same `fingerprint`. A dependency action adds its ecosystem, package, installed version and target.
+
+- **MCP `fix_list` returns each action with its dependency, versions and locations**, the fields `report.json` carries, without the fingerprints of its findings.
+
+- **`config.fixes.upgrade` caps the version step an upgrade action proposes** at `patch`, `minor` or `major`, per project or per component. Findings that only a larger step clears get a second action, labeled `major · beyond policy minor` and listed beside the first. The gate still counts every finding.
+
+### Changed
+
+- **Each dependency gets one fix-list row per component and installed version.** A row names its component when the list spans several, marks a library copied into the tree as `vendored`, and names each location's repository when there are several. With `children: actions`, the first run on this release replaces each dependency's child issue with one per component and version.
+
+- **The `draugr-api` publisher sends `report.json` as compact JSON**, a fifth smaller than the indented file a run writes to disk.
+
+### Fixed
+
+- **A coverage note under Measured against names the component it is about** when a run has more than one, such as `coverage: web: no go.mod found`, and `report.json` carries it as the provenance entry's `component`.
+
+- **A secret found in history no longer carries the commit's author name, email, date or message** into `results.sarif` or a cache entry. The finding keeps the commit it was found at.
+
+- **A failed retire.js run is reported by retire.js's own error**, such as a failed advisory download with its URL and cause, at scan time and at prewarm, where the message had been `exit status 1` alone.
+
+## [0.146.0] - 2026-10-05
+
+### Changed
+
+- **With no descriptor in the directory, `draugr tools install` installs the zero-config scanners `draugr scan` runs there**, where it had refused. With several descriptors it names them and the `--saga` that picks one.
+
+### Fixed
+
+- **`draugr scan` and `draugr classify` given a path that does not exist say so.**
+
+- **A control with no findings shows `no findings`** in the console's CONTROLS block, where it could read `no priorities set`.
+
+- **A repository `url` naming a directory inside a checkout is scanned** as the checkout, scoped to that directory, which covers `draugr scan services/payments`, `url: services/payments` and the `url: .` that `draugr init` writes in a subdirectory.
+
+- **`draugr scan --help` shows `--no-gate` as a switch**, where it had printed `--no-gate draugr diff` as though the flag took a value.
+
+- **A Go scanner that crashes is reported by its reason and signal**, such as `crashed: fatal error: fault (SIGBUS: bus error)`, rather than by a memory address.
+
+- **A kube-bench run that reports no controls fails the kubernetes control with an error**, where it had passed with nothing checked.
+
+- **The error for a missing semgrep, retire or govulncheck suggests `draugr tools install`, which fetches all three**, where it had said the command does not fetch them.
+
+- **When a run has no findings and a control failed, the report points at that control's ERROR row** in the console, Markdown and HTML, instead of at errors "above".
+
+- **A local directory that no git repository holds is reported as `not a git repository`**, with `git init` and a commit as the fix, where the errors block had shown `fatal`.
+
+- **The HTML and Markdown reports mark a component ERROR when one of its targets was not read**, as the console does, where a component that passed on the rest had read PASS.
+
+- **When Prowler's log names no permission for a denial, the Caveats reason reads `denied a permission Prowler's log does not name`**, where it had been a broken sentence.
+
+- **A scanner answer with nothing readable in it is an error, not a clean result.** That covers a Nuclei line that is not a finding, gosec or govulncheck printing nothing over Go modules, a Prowler run with no result for any check, and a VirusTotal response with no analysis.
+
+- **The `--top 0` hint under a cut list says how many were listed**, `not the first three` after `--top 3`, where it always said ten.
+
+## [0.145.0] - 2026-10-04
+
+### Added
+
+- **The `cloud` control checks a live Google Cloud project against the CIS benchmark**, through Prowler, which you install. Declare the account once under `accounts:`, with `provider: gcp` and its `project`, and name it from a component's `cloud:` entry, optionally narrowed to `regions`. A service the credentials cannot read is listed under Caveats with the denied permission, never as a pass.
+
+- **`draugr doctor` checks that the credentials in the environment can read each declared cloud account.**
+
+- **`report.json` lists every check a scan could not evaluate** under `unreadChecks[]`, by component and service, with the reason.
+
+### Fixed
+
+- **A scan answered from `--cache-dir` ranks each finding by its score**, as a fresh scan does. A cached finding had fallen back to its SARIF level, so a critical scored 9.5 read as high and could drop a priority band.
+
+- **`draugr doctor` reports the version of the `prowler` it found**, where its tools table had shown `-`.
+
+- **A scanner written in Python that crashes is reported by the exception that ended it**, such as `PermissionError: [Errno 13] Permission denied`, rather than by the first line of its traceback.
+
+- **A repository that two components share and Draugr cannot read is named once under Errors**, and its control no longer repeats it with a count of the jobs that tried.
+
+- **A missing tool's error and the closing line of `draugr doctor`'s inventory say whether `draugr tools install` fetches the tool**, where the error had called it one Draugr does not distribute and the inventory promised to fetch every missing tool.
+
+## [0.144.0] - 2026-10-03
+
+### Added
+
+- **`report.json` lists each target the run planned**, under `targets[]`: its kind, the address `draugr doctor` uses, whether it was reached, failed or skipped, the scanner's message, and the components that declare it. A pipeline can name the repository, image, host or cluster that stopped a scan without parsing scanner text.
+
+- **`draugr doctor` checks that each Kubernetes cluster under `clusters:` answers**, through the kubeconfig context the cluster names, or the current context when it names none.
+
+### Changed
+
+- **Each Kubernetes cluster is declared once, under a top-level `clusters:`, and components refer to it by name** with `kubernetes: [{cluster: <name>}]`. A `kubernetes:` entry written for 0.143 is refused, with a message naming where each field moved. An entry's `ref` becomes `cluster:`, and `operatedBy`, `context`, `benchmark` and `version` belong to the cluster. Only a whole-cluster component runs the cluster-wide checks.
+
+- **What makes a run cover less without failing it is one Caveats block**, shown in every view. It lists a declared surface no enabled control checks, a scanner that cannot honor a component's scope, and a dependency file no scanner read, and it replaces the Not checked, Not measured and Unread sections.
+
+- **A target no scanner could read is named once, under Errors**, with the components it leaves unscanned and the scanner's reason in a few words, rather than as the scanner's message under each control that tried. Every such component reads `ERROR`. Under `--allow-scan-errors` the verdict line carries `partial` and the number of targets not reached.
+
+- **An upgrade names one version to move to, even where its advisories disagree.** It is the lowest release that clears every finding the upgrade counts, ordered by the package's own ecosystem, such as Debian's revisions or PEP 440, so jquery 1.8.3, whose advisories name nine releases, gets one. JSON output and MCP carry it as `target`.
+
+## [0.143.1] - 2026-10-02
+
+### Fixed
+
+- **The JSON report names the Draugr version and commit wherever it goes**: on stdout with `--format json` and through every publisher, including `draugr-api`, as well as in the file `-o` writes. A platform that requires them accepts the run.
+
+## [0.143.0] - 2026-10-02
+
+### Changed
+
+- **The `infrastructure` control is now `kubernetes`, and a component lists its clusters under `kubernetes:`**, the same entries without `kind`. `infrastructure:` on a component, `config.controls.infrastructure` and `--controls infrastructure` are refused, each with an error naming the new spelling.
+
+## [0.142.2] - 2026-10-01
+
+### Fixed
+
+- **`draugr diff` reports a finding that changed component as moved**, rather than as fixed under the old component and new under the next. Splitting or renaming a component no longer fails a gate on new findings, and the diff lists each old and new component pair with the moved findings whose priority changed in the move.
+
+- **A fragment that sets a component's `controls` is refused**, naming the file and the component. A component's `controls` are set in the descriptor, where `validate --resolved` and the scan both read them.
+
+- **`draugr scan --format json` and `--format sarif` print one parseable document when a component cannot reach the gate's band.** The notice naming that component goes to stderr with the other notices.
+
+- **gosec and govulncheck analyze a component whose `paths` hold part of a Go module.** Components in one module share a whole-module analysis, and each finding goes to the component whose `paths` hold its file. A finding in code that no component's `paths` hold goes to every component whose `paths` include the module's `go.mod`.
+
+## [0.142.1] - 2026-10-01
+
+### Fixed
+
+- **Each finding in an issue names the version that fixes it, whichever scanner reported it,** as `jinja2 2.10 → 2.10.1`. A sub-issue's first line names a fixed version only when its action has one, rather than listing every package version an image update fixes.
+
+## [0.142.0] - 2026-10-01
+
+### Added
+
+- **A GitLab issue that stays open while the gate fails.** The `gitlab-issue` publisher takes the same `select`, `split`, `minPriority`, `label` and `labelBy` as `github-issue`, and creates each issue confidential, visible to project members only, unless `item.confidential: false` is set. `item.type` sets `issue`, `incident` or `task`. The token needs the Planner role, or Reporter for an incident; `CI_JOB_TOKEN` cannot write issues.
+
+- **An Azure Boards work item that stays open while the gate fails.** The `azure-work-item` publisher takes the same `select`, `split`, `minPriority`, `label` and `labelBy` as `github-issue`. `item` sets tags, the assignee, the area and iteration paths, the priority, the type and other fields by reference name. A work item closes to its type's Completed state.
+
+- **An issue per fix under the issue the gate opens.** With `children: actions`, the `github-issue`, `gitlab-issue` and `azure-work-item` publishers open a child item for each action, titled with its priority, and `children: controls` opens one per control. `maxChildren` caps how many stay open; the parent lists the rest. A child closes when its action leaves the report.
+
+## [0.141.0] - 2026-09-29
+
+### Added
+
+- **A `github-issue` publisher labels each issue with the highest priority among its findings**, such as `draugr:priority:P1`. The entry's `labelBy` adds labels for the control, the exposure, the criticality and an incomplete scan. Every run adds the labels that apply and removes the ones that no longer do.
+
+### Changed
+
+- **A new GitHub issue is titled by what tells it apart, then the project**, such as `sca fails the Draugr gate · team=payments · shop`. Issues already open keep their titles.
+
+### Fixed
+
+- **The Action's diff mode works on a self-hosted runner that keeps its checkout between jobs.** It clears a stale worktree record left by a canceled job instead of failing with `is a missing but already registered worktree`.
+
+## [0.140.0] - 2026-09-29
+
+### Added
+
+- **A GitHub issue that stays open while the gate fails.** The `github-issue` publisher opens an issue on a failing default-branch run, rewrites it when the findings change, and closes it with a comment when the gate passes. `select` and `split` give each team its own issues, and `minPriority` keeps lower bands out of them. The workflow needs `issues: write`.
+
+### Changed
+
+- **Each row in `--view actions` and the HTML report starts with a verb.** A row that stands for a rule reads `Fix missing-user`, `Remove and rotate private-key`, or `Review ssl-issuer` when the finding reports information, with the scanner's description beneath. Licenses in an image somebody else builds become one review of that image, separate from the update.
+
+### Fixed
+
+- **The GitHub Action runs on a self-hosted runner without the `gh` CLI.** It downloads the Draugr release with `curl` and still verifies the signed checksums. It had used `gh`, which only GitHub's own runner images carry, and stopped at `gh: command not found` without it.
+
+- **The MCP server's fix list counts a flaw two scanners report once**, as the console does. Actions for a library found by both Trivy and Retire.js no longer clear more findings than the scan contains.
+
+## [0.139.0] - 2026-09-28
+
+### Changed
+
+- **`draugr diff` counts every finding in `head` by band, one strip per state.** Accepted and unaccepted findings each get a strip beside new and unchanged, and findings suppressed in both `base` and `head` get one labeled **still accepted**, so the risk a branch carries under exclusions stays visible on a passing diff.
+
+### Fixed
+
+- **`draugr diff` counts every finding of a rule in a file**, not one per rule, file and message. A change that adds a second instance of a finding the file already has now reports it as new, and `--fail-on-new` fails on it. Removing one of the two reports it as fixed.
+
+- **gosec findings now match gosec's own severity ratings.** MEDIUM rules, among them G204, G304 and G306, are medium instead of high and rank one band lower, so a gate at `P1` no longer blocks on them. ([#1320](https://github.com/draugr-dev/draugr/issues/1320))
+
+## [0.138.0] - 2026-09-28
+
+### Changed
+
+- **The HTML report opens in tabs, starting on Findings**, with the verdict and the tab row pinned while a long list scrolls. Each list shows 25, 50 or 100 rows at a time and narrows by priority, fix, severity, component, control and scanner, with a count of what matches. Clicking an action's finding count lists the findings it clears.
+
+## [0.137.0] - 2026-09-28
+
+### Added
+
+- **A real HTML report to read before installing.** Every release attaches its scan of the [demo sandbox](https://github.com/draugr-dev/draugr-demo) as `draugr-demo-report.html`, and [draugr.dev/demo/cli/report](https://draugr.dev/demo/cli/report/) serves the newest.
+
+### Fixed
+
+- `draugr doctor` shows the commit an annotated tag points to for a remote repository, instead of the hash of the tag object. A scan of that tag now shares cached results with a scan naming the same commit by branch or by hash.
+
+## [0.136.0] - 2026-09-27
+
+### Added
+
+- `draugr doctor saga.yaml` checks each target the scan would read from this machine: each repository revision resolves, each `paths:` entry is committed at it, each image is in the local Docker daemon or readable from its registry, and each host accepts a connection. A failed check exits non-zero. `--offline` skips the checks that need the network.
+
+### Changed
+
+- `draugr doctor` lists network use per control under `draugr scan`: each host a scanner fetches reference data from, and each third party a scanner tells about a target, such as `threats  urlhaus-api.abuse.ch  learns each host's name`. Given a descriptor, it lists only the scanners that scan runs. The `HOSTS` section is folded into this list.
+
+- A component label's value written unquoted, such as `tier: 1` or `pci: true`, is accepted and kept as its literal text, where `draugr validate` refused it before. The published schema now accepts a boolean in any free-form field, and an integer or a boolean as the `project`, as `draugr validate` does.
+
+## [0.135.1] - 2026-09-26
+
+### Fixed
+
+- A license finding names the setting that listed its license, such as `components["api"].controls.licenses.deny`, rather than always naming `config.controls.licenses.deny`. A license listed by several settings names each of them.
+
+- A relative `semgrep.config` path now resolves against the directory Draugr runs in, as `gitleaks.config` does and the reference states. Semgrep had been resolving it inside each checkout, so a component scoped by `paths` failed with `exit status 7`.
+
+- A scan through `draugr mcp` now applies `config.exploitability` and `config.dependencyHealth`, as `draugr scan` does, and reports the feeds it consulted. KEV and EPSS come from the feed cache only, and a missing feed fails the call with the `draugr feeds update` command that fetches it. Dependency health asks for approval under `--scan=effects`, because it sends package URLs to api.deps.dev.
+
+- `draugr init` quotes a project name, component name or path that YAML would read as a number, a boolean or null, such as a directory named `2024`, so the descriptor it writes passes the published schema as well as `draugr validate`. This covers `--per-directory` and `--fragment`.
+
+- An editor using the published schema no longer flags an unquoted number in a free-form field, such as `version: 1.10` or a component named `2024`. `draugr validate` already accepted these and keeps the value as written.
+
+- The `summarize_report` MCP tool's description no longer offers `report.json`, a file the tool refuses because it holds the verdict and no findings.
+
+- `iac` lists a Terraform file under **Unread** when Trivy could not load a module it calls, with the module names as the reason. Such a module's resources were never checked, and the scan still passed. `--offline` now stops Trivy downloading modules from a registry or git host.
+
+## [0.135.0] - 2026-09-25
+
+### Added
+
+- **Draugr installs in Claude Code as a plugin.** `/plugin marketplace add draugr-dev/draugr` then `/plugin install draugr@draugr` registers the Draugr MCP server. When `draugr` is not on `PATH`, the session opens with the command that installs it.
+
+- **An assistant can check the feed cache over MCP.** The `feeds_status` tool reports whether each feed is cached, when it was fetched, its size, digest and staleness, and returns the `draugr feeds update` command for any missing or stale feed without fetching anything itself.
+
+- **An AI assistant can propose a descriptor for a project that has none.** The MCP tool `propose_saga` returns the `draugr.saga.yaml` that `draugr init` would write, one component per directory with `perDirectory`, and writes nothing. When the directory already holds a descriptor, the output names it.
+
+- **An assistant can say why a finding ranks where it does, and who accepted the ones it does not rank.** MCP findings carry their exploitability escalation, reachability verdict and the other scanners that found them. Accepted findings come back in their own list, with who decided, why and until when. Each result names a next step, and stale KEV or EPSS copies are marked, in `results.sarif` too.
+
+- **A finding a scanner excluded on its own now stays in the report, suppressed.** A `gitleaks:allow` comment, a Grype `ignore:` rule and a `.trivyignore` line covering a license or an IaC check are counted under `scanner exclusions`, with `origin: tool` or `origin: scanner`, the file, and the reason where one was given.
+
+### Changed
+
+- **A file at the repository root is scanned only by a component whose `paths` names it.** Components sharing a repository no longer each report the findings in a root lockfile, `Dockerfile` or committed secret. A component built from the root module names its files, as in `paths: [services/web, go.mod, go.sum]`. Scanner configuration such as `.trivyignore` stays in every scoped checkout.
+
+- **Band counts read count first, as `13 P1`, in `draugr scan`, `draugr diff` and the HTML report**, the order the pull-request comment uses. `draugr diff` states its gate above the list of changes, in the terminal and in the pull-request comment, so a long list cannot push it out of view.
+
+- **`draugr diff` counts the unchanged findings by band**, so a passing diff still shows the P1s the change inherited. The terminal and the pull-request comment both draw an `unchanged` strip under the `new` one, leaving out findings suppressed in both scans.
+
+- **A key with no value is refused.** `config:` on its own line, `release: null`, `release: ~` and a bare `-` in a list fail validation with the line named, as they already did in your editor. Delete the key or give it a value.
+
+- **`draugr mcp` offers the `scan` tool by default, and asks first only when a scan does more than read.** The new default, `--scan=effects`, asks when a scanner probes a live host, sends data to a third party, changes something or needs elevated access, or when a publisher delivers off this machine. `--scan=off` restores the previous default.
+
+### Fixed
+
+- **A gitleaks history scan stays inside each component's `paths` and `ignore`.** Components sharing a repository no longer report the secrets committed under each other's directories; a history finding belongs to the component whose paths held the file when the secret was committed.
+
+- **An MCP scan of `tls` or `headers` asks for approval** before it contacts a host, as a `dast` scan already did. Both scanners now declare the `network` effect, so `draugr controls` and the report record the traffic they send to the endpoint.
+
+- **Components scoped to different `paths` of one repository each get their own Mend project.** Their uploads shared one project and replaced each other's inventory, so both reported whichever finished last. A scoped component's project name now ends in its paths and an 8-character hash, which starts a new project in Mend; an unscoped repository keeps its project.
+
+- **`draugr controls` gives the right way to enable each opt-in scanner.** The footer now writes the `config.controls.` prefix, and marks `govulncheck` as a reachability analyzer enabled through `config.reachability.analyzers`, which is the only key the descriptor accepts for it.
+
+- **The dast MEASURED AGAINST line states each fact once.** `endpoint` shows the URL alone, and the spec, the methods and the authentication appear only in their own fields, in the console, the reports and `results.sarif`.
+
+- **`draugr diff`, `draugr explain` and the MCP report tools refuse a file that is not SARIF.** Given `report.json`, they used to read it as a scan with no findings, so a diff printed "Nothing changed" and a summary listed nothing to fix. They now stop and name `results.sarif`, which holds the findings.
+
+- **`draugr init --per-directory` keeps a JavaScript workspace member with its workspace root.** A directory named by the root `package.json` `workspaces` field or by `pnpm-workspace.yaml` is resolved by the root lockfile and gets no component of its own.
+
+- **`draugr init` proposes gosec and govulncheck for a Go module that requires nothing.** A `go.mod` with no `require` block is enough, and `--per-directory` writes a component for such a module.
+
+- **`draugr init` reaches `requirements-dev.txt` and every other requirements file Trivy does not open by name.** It writes `sca.trivyFs.filePatterns` for them, naming the files behind the patterns.
+
+- **Each component and each Go module gets its own reachability verdict.** Two components sharing a repository no longer receive each other's verdict and call path for the same dependency. A module whose packages sit below its root, under `cmd/` for example, keeps its verdict on its own `go.mod` instead of the root one.
+
+- **`gosec` `include` and `exclude` leave the other rules out of the report.** A rule outside the selection was listed as a finding the scanner had suppressed, with the justification "Globally suppressed.". It is no longer reported, because the descriptor said the rule does not apply to that code.
+
+- **Grype image findings name the package.** Each finding carries its package, version, fixing version and purl, so an image scanned by both Trivy and Grype reports one finding with the other scanner listed under it. The same flaw in two images of one component stays two findings.
+
+- **`summarize_report` and `scan` count a flaw two scanners reported once**, as the gate does, and name the second scanner on it.
+
+- **Messages name `config.controls`.** The license policy reasons, the "no controls ran" error and the MCP hints give the current key rather than the deprecated `config.controllers`.
+
+- **Components scoped to a nested path are cached.** A component whose `paths:` name a directory below the repository root, such as `services/api`, was re-scanned on every run because its cache entry was never written. A cache write that fails now logs a warning naming the control and the cause.
+
+- **`--offline` stops Semgrep fetching a rule pack.** With `config.controls.sast.semgrep.config` unset or naming a registry ruleset or URL, the `sast` control reports that it cannot run offline and names the setting, instead of reaching `semgrep.dev`. A rules file or directory on disk runs as before.
+
+- **A vulnerability both govulncheck and the manifest scanner find is reported once, whichever job finishes first.** When govulncheck finished first, both findings were kept, so one vulnerability appeared twice under two identifiers.
+
+- **`results.sarif` and `report.json` mark a finding from the commit history.** A gitleaks finding from `history: true` carries `historical: true`, so a consumer of either file can tell a secret in an old commit, at a path the checkout may no longer have, from a secret in the tree.
+
+- **A license a scanner block denies stays denied when the `licenses` control sets its own list.** A `deny` or `warn` under `trivyLicense` or `mendLicenses` was replaced by the control-level list instead of adding to it.
+
+- **Components scoped to different `paths` of one repository each get their own SBOM**, and a `paths` entry the repository does not hold is refused with the entry named. An edit to `.trivyignore` or another root file a scoped checkout holds now invalidates that component's cached result.
+
+- **The same scan writes the same SARIF file, whichever job finishes first.** A license rule now describes only the license, and each result's message states whether its component's policy denied or flagged it.
+
+- **`trivyConfig.checks` runs without `namespaces`.** Draugr derives the namespaces from each check's `package` line, so a custom Rego check fires with `checks` alone. `draugr validate` prints the derived list and refuses a check with no `package` line or a path holding no `.rego` file.
+
+- **License findings from `trivyLicense.full: true` name the file.** A license found in a file such as `LICENSE` opens with the file's path instead of a blank package name, and a package's license finding in `package-lock.json` points at that package's `node_modules/` entry.
+
+- **With gitleaks `history: true`, a secret still in the tree is reported and counted once.** The history copy of a secret with the same rule, path and value as a tree finding is dropped, and the tree finding is kept. A secret at another path, or an older value replaced in place, is still reported from history.
+
 ## [0.134.0] - 2026-09-25
 
 ### Added
@@ -5969,7 +8059,127 @@ First public preview of Draugr.
 - **Early preview** — the CLI and the Saga schema may change before 1.0.
 - Requires **Trivy** on your `PATH` (and `git` for repository scans).
 
-[Unreleased]: https://github.com/draugr-dev/draugr/compare/v0.134.0...HEAD
+[Unreleased]: https://github.com/draugr-dev/draugr/compare/v0.207.0...HEAD
+[0.207.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.207.0
+[0.206.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.206.0
+[0.205.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.205.1
+[0.205.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.205.0
+[0.204.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.204.0
+[0.203.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.203.0
+[0.202.4]: https://github.com/draugr-dev/draugr/releases/tag/v0.202.4
+[0.202.3]: https://github.com/draugr-dev/draugr/releases/tag/v0.202.3
+[0.202.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.202.2
+[0.202.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.202.1
+[0.202.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.202.0
+[0.201.7]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.7
+[0.201.6]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.6
+[0.201.5]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.5
+[0.201.4]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.4
+[0.201.3]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.3
+[0.201.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.2
+[0.201.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.1
+[0.201.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.201.0
+[0.200.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.200.0
+[0.199.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.199.0
+[0.198.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.198.0
+[0.197.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.197.0
+[0.196.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.196.1
+[0.196.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.196.0
+[0.195.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.195.0
+[0.194.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.194.0
+[0.193.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.193.0
+[0.192.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.192.0
+[0.191.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.191.0
+[0.190.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.190.1
+[0.190.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.190.0
+[0.189.5]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.5
+[0.189.4]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.4
+[0.189.3]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.3
+[0.189.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.2
+[0.189.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.1
+[0.189.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.189.0
+[0.188.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.188.1
+[0.188.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.188.0
+[0.187.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.187.1
+[0.187.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.187.0
+[0.186.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.186.2
+[0.186.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.186.1
+[0.186.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.186.0
+[0.185.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.185.0
+[0.184.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.184.0
+[0.183.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.183.0
+[0.182.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.182.0
+[0.181.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.181.1
+[0.181.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.181.0
+[0.180.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.180.0
+[0.179.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.179.0
+[0.178.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.178.0
+[0.177.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.177.0
+[0.176.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.176.1
+[0.176.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.176.0
+[0.175.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.175.0
+[0.174.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.174.0
+[0.173.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.173.0
+[0.172.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.172.0
+[0.171.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.171.0
+[0.170.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.170.0
+[0.169.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.169.0
+[0.168.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.168.0
+[0.167.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.167.0
+[0.166.3]: https://github.com/draugr-dev/draugr/releases/tag/v0.166.3
+[0.166.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.166.2
+[0.166.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.166.1
+[0.166.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.166.0
+[0.165.6]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.6
+[0.165.5]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.5
+[0.165.4]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.4
+[0.165.3]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.3
+[0.165.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.2
+[0.165.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.1
+[0.165.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.165.0
+[0.164.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.164.1
+[0.164.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.164.0
+[0.163.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.163.0
+[0.162.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.162.2
+[0.162.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.162.1
+[0.162.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.162.0
+[0.161.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.161.0
+[0.160.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.160.0
+[0.159.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.159.0
+[0.158.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.158.1
+[0.158.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.158.0
+[0.157.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.157.0
+[0.156.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.156.0
+[0.155.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.155.1
+[0.155.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.155.0
+[0.154.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.154.2
+[0.154.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.154.1
+[0.154.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.154.0
+[0.153.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.153.0
+[0.152.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.152.1
+[0.152.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.152.0
+[0.151.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.151.0
+[0.150.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.150.0
+[0.149.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.149.1
+[0.149.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.149.0
+[0.148.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.148.0
+[0.147.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.147.0
+[0.146.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.146.0
+[0.145.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.145.0
+[0.144.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.144.0
+[0.143.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.143.1
+[0.143.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.143.0
+[0.142.2]: https://github.com/draugr-dev/draugr/releases/tag/v0.142.2
+[0.142.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.142.1
+[0.142.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.142.0
+[0.141.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.141.0
+[0.140.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.140.0
+[0.139.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.139.0
+[0.138.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.138.0
+[0.137.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.137.0
+[0.136.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.136.0
+[0.135.1]: https://github.com/draugr-dev/draugr/releases/tag/v0.135.1
+[0.135.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.135.0
 [0.134.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.134.0
 [0.133.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.133.0
 [0.132.0]: https://github.com/draugr-dev/draugr/releases/tag/v0.132.0

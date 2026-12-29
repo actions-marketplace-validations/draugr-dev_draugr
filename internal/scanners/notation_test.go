@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,6 +64,11 @@ func TestNotationVerifiedProducesNoFinding(t *testing.T) {
 	if got := strings.Join(*argv, " "); !strings.Contains(got, "acme.azurecr.io/payments@sha256:abc") {
 		t.Errorf("argv = %v, want the digest", *argv)
 	}
+	// The reason a signature failed is printed only in notation's log, and the classification
+	// reads it from there.
+	if !slices.Contains(*argv, "--verbose") {
+		t.Errorf("argv = %v, want --verbose", *argv)
+	}
 	if len(*env) != 1 || !strings.HasPrefix((*env)[0], "NOTATION_CONFIG=") {
 		t.Errorf("env = %v, want the generated config directory", *env)
 	}
@@ -80,8 +86,17 @@ func TestNotationClassifiesWhatItWasTold(t *testing.T) {
 		{"unsigned",
 			`Error: signature verification failed: no signature is associated with "acme.azurecr.io/payments@sha256:abc", make sure the artifact was signed successfully`,
 			"provenance-unsigned", ""},
+		// The reason is in the log --verbose turns on; the error line alone does not say it.
 		{"a certificate we do not trust",
-			"Error: signature verification failed: signing certificate from the digital signature does not match the X.509 trusted identities [map[CN:Acme]] defined in the trust policy",
+			`level=warning msg=Signature sha256:b1c55ca46a2ed2721b753e1599337fe5dda61df5607e459402e30f85bdeeedff failed verification with error: signing certificate from the digital signature does not match the X.509 trusted identities [map["C":"US" "CN":"Acme" "O":"Acme" "ST":"WA"]] defined in the trust policy "acme-pki"` + "\n" +
+				"Error: signature verification failed for all the signatures associated with acme.azurecr.io/payments@sha256:abc",
+			"provenance-unexpected-identity", ""},
+		// A certificate from a root the trust store does not hold. notation checks the chain before
+		// the subject, so this is also what a signature wrong on both counts says.
+		{"a root we do not trust",
+			`level=error msg=authenticity validation failed. Failure reason: the signature's certificate chain does not contain any trusted certificate` + "\n" +
+				`level=warning msg=Signature sha256:0a2a2c795059b9b5729d77a9795d281ef2967529aab6aeef2e3d0006cecca50e failed verification with error: the signature's certificate chain does not contain any trusted certificate` + "\n" +
+				"Error: signature verification failed for all the signatures associated with acme.azurecr.io/payments@sha256:abc",
 			"provenance-unexpected-identity", ""},
 		// Draugr writes the policy itself, scoped to the image in front of it, so this says the
 		// scope did not match the reference it was built from. That is a fault here, not a
@@ -111,6 +126,24 @@ func TestNotationClassifiesWhatItWasTold(t *testing.T) {
 				t.Fatalf("results = %v, want one %s", rep.Results, c.wantRule)
 			}
 		})
+	}
+}
+
+// A wrong subject and an untrusted root share a rule, and the message says which one it was, since
+// the fix for each is a different line of the descriptor.
+func TestNotationSaysWhichPartOfTheCertificateWasRefused(t *testing.T) {
+	for said, want := range map[string]string{
+		"failed verification with error: signing certificate from the digital signature does not match the X.509 trusted identities": "is not the x509.subject of signer acme-pki",
+		"failed verification with error: the signature's certificate chain does not contain any trusted certificate":                 "x509.trustStore of signer acme-pki",
+	} {
+		s, _, _ := stubNotation(t, said, errors.New("exit status 1"))
+		rep, err := notationScan(t, s, notationCfg(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Results) != 1 || !strings.Contains(rep.Results[0].Message, want) {
+			t.Errorf("notation said %q; results = %v, want a message saying %q", said, rep.Results, want)
+		}
 	}
 }
 
@@ -238,5 +271,41 @@ func TestNotationInfoDeclaresWhatItSendsAndReads(t *testing.T) {
 	}
 	if !discloses {
 		t.Error("digests reach the registry, which is a disclosure")
+	}
+}
+
+// Each verifier hands back the names of the signers the control wrote into the job, whether they
+// arrive as a Go slice from the plan or a JSON array from a stored config. The control counts the
+// signers that match nothing from them.
+func TestEachVerifierReportsTheDeclaredSignerCount(t *testing.T) {
+	declared := func(rep sarif.Report) string {
+		for _, f := range rep.Provenance[0].Fields {
+			if f.Key == "declared" {
+				return f.Value
+			}
+		}
+		return "absent"
+	}
+	cfg := notationCfg(t)
+	cfg["declared"] = []string{"acme-pki", "with\ta tab"}
+	s, _, _ := stubNotation(t, "Successfully verified signature", nil)
+	rep, err := notationScan(t, s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := declared(rep), `["acme-pki","with\ta tab"]`; got != want {
+		t.Errorf("notation: declared = %s, want %s", got, want)
+	}
+
+	c, _ := stubCosign(t, ok(signedJSON))
+	ccfg := expecting()
+	ccfg["declared"] = []any{"our-ci", "old-ci"}
+	if got, want := declared(scan(t, c, ccfg)), `["our-ci","old-ci"]`; got != want {
+		t.Errorf("cosign: declared = %s, want %s", got, want)
+	}
+	// A job with no names says so, rather than leaving the field out.
+	c, _ = stubCosign(t, ok(signedJSON))
+	if got := declared(scan(t, c, expecting())); got != "[]" {
+		t.Errorf("cosign with no names: declared = %s, want []", got)
 	}
 }

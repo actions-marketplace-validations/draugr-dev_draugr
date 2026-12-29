@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/cache"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
@@ -113,7 +114,7 @@ func TestWithPrioritizationStampsFindings(t *testing.T) {
 		if control == "images" && e == saga.ExposurePublic && c == saga.CriticalityCritical {
 			return Priority{Band: "P1", Escalation: &sarif.Escalation{
 				From: sarif.SeverityHigh, Signal: "kev", Detail: "on KEV", AsOf: "2026-08-01",
-			}}
+			}, Exploited: &sarif.Match{Signal: "kev", Detail: "on KEV", AsOf: "2026-08-01"}}
 		}
 		return Priority{Band: "P4"}
 	}
@@ -130,6 +131,32 @@ func TestWithPrioritizationStampsFindings(t *testing.T) {
 	esc := report.Results[0].Escalation
 	if esc == nil || esc.Signal != "kev" || esc.From != sarif.SeverityHigh || esc.AsOf != "2026-08-01" {
 		t.Errorf("escalation did not reach the result: %+v", esc)
+	}
+	// The listing travels apart from the escalation, because the fix list ranks by it.
+	if ex := report.Results[0].Exploited; ex == nil || ex.Signal != "kev" || ex.AsOf != "2026-08-01" {
+		t.Errorf("the KEV listing did not reach the result: %+v", ex)
+	}
+}
+
+// The floors a run ranks with reach its result whether or not they raised anything, because a
+// report can only say a floor raised nothing if the run says one was there.
+func TestWithContextFloorsReachesTheResult(t *testing.T) {
+	reg := NewRegistry()
+	reg.RegisterController(fakeController{name: "images", scope: plugin.ScopeComponent, scanner: "s"})
+	reg.RegisterScanner(&fakeScanner{name: "s"})
+	res, err := New(reg, WithContextFloors([]string{"secrets"})).Run(context.Background(), model())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.ContextFloors, []string{"secrets"}) {
+		t.Errorf("ContextFloors = %v, want [secrets]", res.ContextFloors)
+	}
+	none, err := New(reg).Run(context.Background(), model())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if none.ContextFloors != nil {
+		t.Errorf("ContextFloors = %v with none declared, want nil", none.ContextFloors)
 	}
 }
 
@@ -339,6 +366,36 @@ func TestWithConcurrencySerialStillCompletes(t *testing.T) {
 	}
 	if sc.calls() != 2 {
 		t.Errorf("all jobs should run even serially, got %d calls", sc.calls())
+	}
+}
+
+// The run records the largest tool process the operating system reports once its jobs are done,
+// and records nothing where it reports none.
+func TestRunRecordsThePeakToolMemory(t *testing.T) {
+	orig := peakToolMemory
+	t.Cleanup(func() { peakToolMemory = orig })
+	for _, tc := range []struct {
+		name string
+		peak uint64
+		ok   bool
+		want uint64
+	}{
+		{"reported", 6 << 30, true, 6 << 30},
+		{"not reported", 0, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peakToolMemory = func() (uint64, bool) { return tc.peak, tc.ok }
+			reg := NewRegistry()
+			reg.RegisterController(fakeController{name: "images", scope: plugin.ScopeComponent, scanner: "s"})
+			reg.RegisterScanner(&fakeScanner{name: "s"})
+			res, err := New(reg).Run(context.Background(), model())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Stats.PeakToolMemory != tc.want {
+				t.Errorf("PeakToolMemory = %d, want %d", res.Stats.PeakToolMemory, tc.want)
+			}
+		})
 	}
 }
 
@@ -580,6 +637,23 @@ func TestWithoutPrewarmSkipsWarmingButStillScans(t *testing.T) {
 	}
 	if online.warms != 1 {
 		t.Errorf("prewarmed %d times without the option, want 1", online.warms)
+	}
+}
+
+// Offline, the engine skips the warm-up itself, so a caller that forgets WithoutPrewarm, such as
+// the MCP server's scan, still fetches nothing.
+func TestOfflineSkipsWarmingWithoutTheOption(t *testing.T) {
+	netpolicy.SetOffline(true)
+	t.Cleanup(func() { netpolicy.SetOffline(false) })
+	reg := NewRegistry()
+	reg.RegisterController(fakeController{name: "images", scope: plugin.ScopeComponent, scanner: "s"})
+	sc := &warmingScanner{fakeScanner: fakeScanner{name: "s"}}
+	reg.RegisterScanner(sc)
+	if _, err := New(reg).Run(context.Background(), model()); err != nil {
+		t.Fatal(err)
+	}
+	if sc.warms != 0 || sc.calls() == 0 {
+		t.Errorf("offline: prewarmed %d times and scanned %d times, want no warm-up and a scan", sc.warms, sc.calls())
 	}
 }
 

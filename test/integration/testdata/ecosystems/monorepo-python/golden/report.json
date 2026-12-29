@@ -1,4 +1,102 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "poetry",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "a2dcc0014f5349c3",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 16,
+          "path": "services/api/poetry.lock",
+          "repository": "./monorepo-python"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "services/api/poetry.lock:16"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "legacy",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "b3f938242f29835d",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 7,
+          "path": "services/legacy/app.py",
+          "repository": "./monorepo-python"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "draugr-fixture-os-popen"
+      ],
+      "severity": "high",
+      "title": "Fix “os.popen runs its argument through a shell”",
+      "where": [
+        "services/legacy/app.py:7"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "tools",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "864446b67d5b8d1f",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 2,
+          "path": "services/tools/requirements.txt",
+          "repository": "./monorepo-python"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "services/tools/requirements.txt:2"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "legacy": {},
+    "tools": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -68,10 +166,16 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
+    "distinct": 2,
     "p1": 3,
     "p2": 0,
     "p3": 0,
@@ -85,6 +189,15 @@
     {
       "revision": "<cleared>",
       "url": "./monorepo-python"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -108,7 +221,20 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 6,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 6
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "legacy",
+        "tools"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-python"
+    }
+  ],
   "verdict": "fail"
 }

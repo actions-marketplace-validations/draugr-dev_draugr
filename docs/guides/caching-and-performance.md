@@ -25,8 +25,12 @@ draugr scan draugr.saga.yaml --cache-dir .draugr/cache --cache-ttl 12h
 | `--cache-dir` |, | Enable content-hash caching in this directory |
 | `--cache-ttl` | `24h` | Cache entry lifetime (`0` = no expiry) |
 
-**Every scanner folds its own version into the key**. And, where the answer depends on data the tool
-downloads rather than on the tool itself, that data's version:
+The first entry a run writes also removes the entries older than `--cache-ttl`, so a directory kept
+across runs holds what can still be read rather than an entry for every commit ever scanned. A run
+with `--cache-read-only` removes nothing.
+
+**Every scanner folds its own version into the key**, and where the answer depends on data the tool
+downloads rather than on the tool itself, that data's version too:
 
 | Scanner | What the key follows |
 |---|---|
@@ -34,25 +38,26 @@ downloads rather than on the tool itself, that data's version:
 | `nuclei` | the **template set** version. Republished daily, so this is the one that moves |
 | `semgrep`, `gitleaks`, `gosec`, `kube-bench` | the tool's version |
 | `kube-bench-job` | the pinned image digest |
-| `draugr-headers`, `draugr-tls`, `draugr-k8s-policies` | Draugr's own version, their rules ship in the binary |
 
 So the thing that would change the answer changes the key, and a cached result is invalidated by
 the update that made it wrong rather than by waiting out the clock. [The cache
 architecture](../contributing/cache.md) explains how the key is built and why identity has to mean
-content. A new Nuclei template set, a
-Trivy database refresh, a Semgrep upgrade, or a Draugr release that adds a check will each
-re-scan what they affect.
+content. A new Nuclei template set, a Trivy database refresh or a Semgrep upgrade re-scans what it
+affects.
 
-**Entries are compressed.** A cached entry is a whole SARIF report, which is repetitive by
-construction, a measured one went from 375 KB to 60 KB. That matters most where the cache is
-persisted between CI runs, because an uncompressed cache spends on restore what it saves on
-scanning. A cache written by an older Draugr is read as-is, so upgrading does not throw one away.
+Every key also carries the Draugr version (the commit for a development build), so the first run
+after an upgrade re-scans everything.
 
 Entries still expire on a TTL, as a backstop for what a version cannot express, most notably a
 Semgrep ruleset fetched from the registry, whose contents can change without the tool's version
 moving. For **container images**, pin a `digest:` in the Saga so caching is content-addressed, a
 rebuilt image re-scans immediately instead of serving the old result under a mutable tag. See
 [caching in depth](../concepts/controls-and-scanners.md#content-hash-caching).
+
+**Entries are compressed.** A cached entry is a whole SARIF report, which is repetitive by
+construction, a measured one went from 375 KB to 60 KB. That matters most where the cache is
+persisted between CI runs, because an uncompressed cache spends on restore what it saves on
+scanning.
 
 > **Images without a pinned digest.** If a component's `images:` entry gives only a mutable tag
 > (e.g. `python:3.8-slim`) with no `digest:`, the cache keys on that **tag**. An image rebuilt
@@ -77,9 +82,10 @@ cache:
   requireDigest: true     # do not cache an image named only by a tag
 ```
 
-A flag you type always wins. `readOnly` and `requireDigest` only ever turn *on* from the config. A
-project file that does not discuss caching should not undo a machine that declared its results
-untrustworthy, but typing `--cache-read-only=false` still overrides it, because you typed it.
+A flag you type always wins. `readOnly` and `requireDigest` only turn on across files, so a project
+file's `false` does not undo a machine that declared its results untrustworthy, and
+`draugr config show` lists that `false` as overridden. Typing `--cache-read-only=false` still
+overrides it, because you typed it. `ttl: 0s` in the file means no expiry, as `--cache-ttl 0` does.
 
 ## Persisting the cache between CI runs
 
@@ -218,9 +224,9 @@ code can reach it.
 
 ### What a hit does and does not promise
 
-The key covers the scanner, its data version, the target's identity and the effective config, so
-a Trivy database refresh or a Nuclei template update invalidates what it affects. Two things it
-cannot cover:
+The key covers the scanner, its data version, the target's identity, the effective config and the
+Draugr version, so a Trivy database refresh or a Nuclei template update invalidates what it
+affects. Two things it cannot cover:
 
 - **A container image named only by a tag.** Rebuild and re-push `acme/api:latest` and the key is
   unchanged, so the previous image's findings are served. Pin a `digest:`, a discovery surveyor
@@ -246,9 +252,12 @@ cannot cover:
 
 ## Tuning parallelism
 
-By default Draugr runs up to one scan job per CPU. But scanners like Trivy and Semgrep are
-themselves multi-threaded, so on a busy or small machine that default can oversubscribe the box and
-*slow the run down*, dial it down with `-j`. On a big CI runner you can dial it up.
+By default Draugr runs one scan job per CPU or one per 2 GiB of memory, whichever is fewer. The CPUs
+and the memory are the ones Draugr may use, so a container's CPU and memory limits lower the default
+rather than the host's size deciding it. Each tool sizes its own threads to the machine, which is
+the fastest a scan runs. On a busy machine, lower the job count with `-j`. On a big CI runner you can
+raise it. On a machine with many cores and little memory per core, `--limit-tool-threads` holds the
+tools of the jobs running at once to a share of the machine, for less memory and a slower run.
 
 ```bash
 draugr scan draugr.saga.yaml -j 4      # cap parallelism
@@ -257,7 +266,16 @@ draugr scan draugr.saga.yaml -j 1      # serial: deterministic output, handy for
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-j, --jobs` | `0` (auto) | Max scan jobs to run in parallel (`0` = one per CPU) |
+| `-j, --jobs` | `0` (auto) | Max scan jobs to run in parallel (`0` = one per CPU or per 2 GiB of memory, whichever is fewer) |
+| `--limit-tool-threads` | `false` | Hold each tool's threads and Go build processes to its job's share of the machine |
+| `--tool-memory` | none | Stop a tool past this much resident memory, such as `8GiB`, and fail its control (Linux) |
+
+`scan.jobs`, `scan.limitToolThreads` and `scan.toolMemory` in [`draugr.config.yaml`](configuration.md#scan)
+set the same for every scan on a machine, and a typed flag wins over them. The [CLI
+reference](../reference/cli.md) describes the limit under *Each tool's own parallelism*, and the
+memory bound under *When a tool runs out of memory*. A scan run inside a memory limit, such as a
+systemd scope's `MemoryMax`, keeps its other controls' results when one tool passes it only if the
+limit's owner lets the rest run on, or if `--tool-memory` stops the tool first.
 
 The run's JSON `stats` reports the effective `concurrency` alongside `jobs` (total jobs),
 `scans`, `cacheHits`, and `deduped`, so you can see the effect and tune from evidence. See the
@@ -307,14 +325,26 @@ Read it in this order:
    `-j` will not recover it. The key is absent in this run because Draugr warms shared scanner
    state once before the fan-out; if you see it, the warm-up did not cover that tool, and the
    fix is a warm cache rather than more parallelism.
-4. **`cache.enabled` is what tells you which kind of zero you are looking at.** A run given no
+4. **`orderWaitsMs` is time a job waited before starting, for another scanner's job on its
+   repository or for its turn at a Go package load.** On a Go repository,
+   `trivy-license` starts after `govulncheck` and `gosec` finish, because it reads licenses from
+   the Go module cache they fill. A `licenses` control that runs longer than its own scan is
+   usually this wait, and raising `-j` does not recover it. The key also counts a `govulncheck` or
+   `gosec` job waiting for another job's Go package load, because only one load runs at a time.
+5. **`cache.enabled` is what tells you which kind of zero you are looking at.** A run given no
    `--cache-dir` and a run whose every entry had expired both report `cacheHits: 0`, and they are
    not the same run. With a cache in use and no hits, the cache was there and nothing matched:
    entries are keyed on content, and for a repository that includes the revision, so a run on a
    new commit is *expected* to miss for whatever that commit changed.
-5. **`cache.oldestHit` is how stale the oldest reused answer is.** Twelve results reused is a
+6. **`cache.oldestHit` is how stale the oldest reused answer is.** Twelve results reused is a
    different statement an hour old and a day old. An instant rather than an age, because a report
    is read later than it is written; the console prints the age, because it is read now.
+7. **`dataRefresh` is the time each scanner spent refreshing its data, such as a vulnerability
+   database or a checks bundle, before the jobs started**, in milliseconds. It is included in
+   `durationMs`. A cold run of draugr-demo spent 10,450 ms of 22,436 on Trivy's vulnerability
+   database, and the next run spent 32 ms on it. A refresh that is long on every run means the
+   tool's cache is not kept between runs; see
+   [cache the scanner's data first](#cache-the-scanners-data-first).
 
 The timings are absent rather than zero when a run recorded none, so a consumer charting them
 can tell "not measured" from "took no time".

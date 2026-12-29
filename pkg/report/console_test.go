@@ -2,11 +2,13 @@ package report
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/draugr-dev/draugr/pkg/engine"
+	"github.com/draugr-dev/draugr/pkg/norn"
 	"github.com/draugr-dev/draugr/pkg/saga"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 	"github.com/draugr-dev/draugr/pkg/skald"
@@ -122,6 +124,21 @@ func TestWrapMessageKeepsURLsWhole(t *testing.T) {
 	for _, line := range got {
 		if strings.HasSuffix(line, "namesp") || strings.HasPrefix(line, "aces/") {
 			t.Errorf("split mid-token: %q", line)
+		}
+	}
+}
+
+// A message ending in a token longer than the line, an image reference, ends with that token: an
+// empty line after it would print as a blank one under the control's row.
+func TestWrapMessageEndsWithoutABlankLine(t *testing.T) {
+	ref := "localhost:32769/repro-alpine:1@sha256:281ac37b78fbfb4bc6fb951b44b306c8873bf16f54d889b231010193b13fcf3c"
+	got := wrapMessage("run grype: could not resolve "+ref, 40)
+	if len(got) == 0 || got[len(got)-1] != ref {
+		t.Errorf("wrapMessage = %q, want the reference as the last line", got)
+	}
+	for _, line := range got {
+		if line == "" {
+			t.Errorf("an empty line in %q", got)
 		}
 	}
 }
@@ -299,6 +316,10 @@ func TestTimingLineSaysHowOldTheOldestReusedEntryWas(t *testing.T) {
 	}{
 		{"hours are rounded to hours", 19*time.Hour + 3*time.Minute + 12*time.Second, "oldest 19h0m0s"},
 		{"under an hour, to minutes", 42*time.Minute + 30*time.Second, "oldest 43m0s"},
+		{"under a minute, to seconds", 12*time.Second + 400*time.Millisecond, "oldest 12s"},
+		{"under thirty seconds, not zero", 29*time.Second + 600*time.Millisecond, "oldest 30s"},
+		{"under a second, to milliseconds", 412*time.Millisecond + 300*time.Microsecond, "oldest 412ms"},
+		{"under a millisecond, as it is", 300 * time.Microsecond, "oldest 300µs"},
 		{"no age recorded, nothing claimed", 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,9 +383,27 @@ func TestTheDescriptorSectionSaysWhereEachFileCameFrom(t *testing.T) {
 			},
 			want: []string{"github.com/acme/platform@d6a7fb0a3f4b9c"},
 		},
+		{
+			name: "a configuration file, with the settings it supplied",
+			src:  skald.DescriptorSource{Path: "./draugr.config.yaml", Config: "project", Digest: "sha256:5053be34ab493cdd"},
+			want: []string{"config · digest 5053be34ab49 · secrets.gitleaks.history, secrets.gitleaks.redact"},
+			// Where it was found is in report.json; the row says what it is.
+			not: []string{"project", "root", "provenance.signers"},
+		},
+		{
+			name: "a configuration file read with no digest",
+			src:  skald.DescriptorSource{Path: "/etc/draugr/ci.yaml", Config: "DRAUGR_CONFIG"},
+			want: []string{"config · sast.semgrep.config"},
+			not:  []string{"digest"},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := descriptorSourceNote(c.src)
+			got := descriptorSourceNote(c.src, map[string][]string{
+				"secrets.gitleaks.redact":  {"./draugr.config.yaml"},
+				"secrets.gitleaks.history": {"./draugr.config.yaml"},
+				"sast.semgrep.config":      {"/etc/draugr/ci.yaml"},
+				"provenance.signers":       {"security/x.saga-fragment.yaml"},
+			})
 			for _, w := range c.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("note = %q, want it to carry %q", got, w)
@@ -443,5 +482,64 @@ func TestACheckoutWithNoRemoteSaysSo(t *testing.T) {
 	}
 	if rows[1][0] != "github.com/acme/api" {
 		t.Errorf("row = %q, want the forge kept and the suffix dropped", rows[1][0])
+	}
+}
+
+// A control with no findings in a run that ranked others says so. Empty bands read "no priorities
+// set", as though something had been left undone, on the row a newcomer reads first.
+func TestAControlWithNoFindingsSaysSo(t *testing.T) {
+	d := goldenFullData()
+	d.Verdict.Controls = append(d.Verdict.Controls, norn.ControlOutcome{Control: "tls", Verdict: norn.Pass})
+	out := renderWith(t, consoleReporter{}, d)
+	if !regexp.MustCompile(`tls +pass +no findings`).MatchString(out) {
+		t.Errorf("the clean control does not say it has no findings:\n%s", out)
+	}
+	if strings.Contains(out, "no priorities set") {
+		t.Errorf("a control row described empty bands:\n%s", out)
+	}
+}
+
+// A coverage note names the component whose tree it describes, once a run has more than one. The
+// note that web's paths hold no Go module is not the control's, and unnamed it contradicts the
+// findings the same control lists for the other components.
+func TestACoverageNoteNamesItsComponent(t *testing.T) {
+	d := goldenFullData()
+	if len(d.Components) < 2 {
+		t.Fatalf("the fixture has %d components, want several", len(d.Components))
+	}
+	sast := d.Run.Controls["sast"]
+	sast.Report.Provenance = append(sast.Report.Provenance, sarif.Provenance{Tool: "gosec", Version: "2.29.0",
+		Component: "web", Fields: []sarif.Field{{Key: "coverage", Value: "no go.mod found, so gosec analyzed nothing here"}}})
+	d.Run.Controls["sast"] = sast
+
+	out := renderWith(t, consoleReporter{}, d)
+	if !strings.Contains(out, "coverage: web: no go.mod found") {
+		t.Errorf("the coverage note does not name its component:\n%s", out)
+	}
+
+	// With one component there is nothing to tell apart, and the note reads as it always did.
+	d.Components = d.Components[:1]
+	out = renderWith(t, consoleReporter{}, d)
+	if !strings.Contains(out, "coverage: no go.mod found") {
+		t.Errorf("a one-component run named the component anyway:\n%s", out)
+	}
+}
+
+// The HTML evidence counts SBOM documents with a noun that agrees with the number.
+func TestHTMLCountsSBOMDocuments(t *testing.T) {
+	out := renderWith(t, htmlReporter{}, goldenFullData())
+	if !strings.Contains(out, "2 documents (spdx-json)") {
+		t.Errorf("want the SBOM count with its noun in the evidence:\n%s", out)
+	}
+}
+
+// The caveat on an unclassified run names `draugr classify`, with or without a descriptor: with
+// none, classify offers to write one first.
+func TestUnclassifiedCaveatNamesClassify(t *testing.T) {
+	d := goldenFullData()
+	d.Unclassified = true
+	out := renderWith(t, consoleReporter{}, d)
+	if !strings.Contains(out, unclassifiedClassify) {
+		t.Errorf("the caveat has to name the command that classifies:\n%s", out)
 	}
 }

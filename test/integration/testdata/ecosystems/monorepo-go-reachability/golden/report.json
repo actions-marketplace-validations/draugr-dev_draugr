@@ -1,4 +1,77 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v1.6.6"
+      ],
+      "from": "v1.6.5",
+      "id": "01c84d0b58250645",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "services/api/go.mod",
+          "repository": "./monorepo-go-reachability"
+        }
+      ],
+      "package": "github.com/tidwall/gjson",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2020-36067"
+      ],
+      "severity": "high",
+      "target": "v1.6.6",
+      "title": "Upgrade github.com/tidwall/gjson v1.6.5",
+      "versioning": "go",
+      "where": [
+        "services/api/go.mod:5"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "worker",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v1.6.6"
+      ],
+      "from": "v1.6.5",
+      "id": "f640645902f4c3e5",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "services/worker/go.mod",
+          "repository": "./monorepo-go-reachability"
+        }
+      ],
+      "package": "github.com/tidwall/gjson",
+      "priority": "P2",
+      "ruleIds": [
+        "CVE-2020-36067"
+      ],
+      "severity": "medium",
+      "severityFrom": "high",
+      "target": "v1.6.6",
+      "title": "Upgrade github.com/tidwall/gjson v1.6.5",
+      "versioning": "go",
+      "where": [
+        "services/worker/go.mod:5"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "worker": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -42,10 +115,16 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
+    "distinct": 1,
     "p1": 1,
     "p2": 1,
     "p3": 0,
@@ -74,6 +153,15 @@
       "url": "./monorepo-go-reachability"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "govulncheck",
@@ -95,7 +183,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 4,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 4
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "worker"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-go-reachability"
+    }
+  ],
   "verdict": "fail"
 }

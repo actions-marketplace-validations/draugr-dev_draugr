@@ -5,6 +5,42 @@
       "automationDetails": {
         "id": "options-trivy-fs/"
       },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": [
+            {
+              "descriptor": {
+                "id": "unread-files"
+              },
+              "level": "warning",
+              "locations": [
+                {
+                  "physicalLocation": {
+                    "artifactLocation": {
+                      "uri": "os-only/requirements.txt",
+                      "uriBaseId": "%SRCROOT%"
+                    }
+                  },
+                  "properties": {
+                    "repository": "./options-trivy-fs"
+                  }
+                }
+              ],
+              "message": {
+                "text": "os-only/requirements.txt: no packages read"
+              },
+              "properties": {
+                "component": "os-only",
+                "controls": [
+                  "sca"
+                ],
+                "kind": "unread-files"
+              }
+            }
+          ]
+        }
+      ],
       "originalUriBaseIds": {
         "%SRCROOT%": {
           "description": {
@@ -14,6 +50,36 @@
       },
       "properties": {
         "draugr/provenance": [
+          {
+            "component": "default",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-fs\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-fs\",\"paths\":[\"default\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "os-only",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-trivy-fs\"]",
+              "repositoryScopes": "[{\"url\":\"./options-trivy-fs\",\"paths\":[\"os-only\"]}]",
+              "settings": "{\"sca\":{\"trivyFs\":\"0a96b177f20a5a6d\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
           {
             "fields": {
               "repository": "./options-trivy-fs",
@@ -49,8 +115,10 @@
           "properties": {
             "component": "default",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -58,6 +126,7 @@
             },
             "priority": "P1",
             "repository": "./options-trivy-fs",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"

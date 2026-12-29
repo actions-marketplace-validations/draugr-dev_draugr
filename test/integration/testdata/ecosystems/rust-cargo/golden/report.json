@@ -1,8 +1,46 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "rust-cargo",
+      "control": "sca",
+      "ecosystem": "crates.io",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.6.1"
+      ],
+      "from": "1.6.0",
+      "id": "325a59af5ba838bb",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 13,
+          "path": "Cargo.lock",
+          "repository": "./rust-cargo"
+        }
+      ],
+      "package": "smallvec",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-25900"
+      ],
+      "severity": "critical",
+      "target": "1.6.1",
+      "title": "Upgrade smallvec 1.6.0",
+      "versioning": "crates.io",
+      "where": [
+        "Cargo.lock:13"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "rust-cargo": {}
+  },
   "controls": [
     {
       "errors": 1,
-      "highest": "high",
+      "highest": "critical",
       "highestPriority": "P1",
       "name": "sca",
       "notes": 0,
@@ -27,13 +65,18 @@
     "effective": "<cleared>",
     "sources": [
       {
-        "digest": "sha256:d0ffdcce4c734211bd96cbc4ce11333cd39c9f7bc26a56f0d801ebcdbb77aa4a",
+        "digest": "sha256:f01eeb20f711a589691bb8d7e876b5125c83408338c46a3eb4254716eddfe2fb",
         "path": "draugr.saga.yaml",
         "root": true
       }
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -53,7 +96,25 @@
       "url": "./rust-cargo"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    },
+    {
+      "data": "vulnerability database, one archive per ecosystem",
+      "downloaded": "<cleared>",
+      "tool": "osv-scanner"
+    }
+  ],
   "scanners": [
+    {
+      "name": "osv-scanner",
+      "version": "<cleared>"
+    },
     {
       "name": "trivy-fs",
       "version": "<cleared>"
@@ -69,8 +130,19 @@
     "concurrency": "<cleared>",
     "deduped": 0,
     "durationMs": "<cleared>",
-    "jobs": 1,
-    "scans": 1
+    "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
+    "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "rust-cargo"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./rust-cargo"
+    }
+  ],
   "verdict": "fail"
 }

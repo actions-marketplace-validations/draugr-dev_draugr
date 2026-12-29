@@ -1,4 +1,42 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "python-pdm",
+      "control": "sca",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "ee17d23fbad6d5db",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 1,
+          "path": "pdm.lock",
+          "repository": "./python-pdm"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656-flask"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "pdm.lock:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "python-pdm": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -16,6 +54,14 @@
     {
       "component": "python-pdm",
       "control": "sca",
+      "missed": [
+        {
+          "path": "pdm.lock",
+          "reason": "no packages read",
+          "repository": "./python-pdm",
+          "scanner": "trivy-fs"
+        }
+      ],
       "read": 1,
       "scanners": [
         "grype-fs",
@@ -35,6 +81,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -52,6 +103,22 @@
     {
       "revision": "<cleared>",
       "url": "./python-pdm"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    },
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "grype",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -75,7 +142,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 2,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "python-pdm"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./python-pdm"
+    }
+  ],
   "verdict": "fail"
 }

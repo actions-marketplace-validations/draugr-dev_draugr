@@ -14,19 +14,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/report"
 	"github.com/draugr-dev/draugr/pkg/saga"
 )
-
-// skipPublisher is a no-op Publisher: a configured publisher that has nothing to do in the
-// current environment (e.g. a github publisher run outside CI). It logs why and delivers nothing.
-type skipPublisher struct{ kind, reason string }
-
-func (p skipPublisher) Kind() string { return p.kind }
-func (p skipPublisher) Publish(context.Context, []report.Artifact) error {
-	slog.Info("publisher skipped", "kind", p.kind, "reason", p.reason)
-	return nil
-}
 
 // Publisher delivers rendered report artifacts to one destination.
 type Publisher interface {
@@ -37,24 +28,39 @@ type Publisher interface {
 	Publish(ctx context.Context, artifacts []report.Artifact) error
 }
 
+// RunPublisher is a Publisher whose delivery depends on the run itself, not only on what was
+// rendered from it. An issue publisher is one: whether to open, update or close an item follows the
+// gate, and what the item lists follows the findings.
+//
+// Run calls PublishRun in place of Publish when the built publisher implements it.
+type RunPublisher interface {
+	Publisher
+	// PublishRun delivers from the run's data, with the same artifacts Publish would receive.
+	PublishRun(ctx context.Context, data report.Data, artifacts []report.Artifact) error
+}
+
 // builders maps a config kind to a constructor that validates the config and returns a
 // Publisher. Registering here keeps the set of built-in publishers in one place.
 var builders = map[string]func(saga.PublisherConfig) (Publisher, error){
 	"file":              newFilePublisher,
 	"github":            newGithubPublisher,
 	"github-pr-comment": newGithubPRCommentPublisher,
+	"github-issue":      newGithubIssuePublisher,
 	"azure-pr-comment":  newAzurePRCommentPublisher,
+	"azure-work-item":   newAzureWorkItemPublisher,
 	"gitlab-mr-comment": newGitLabMRCommentPublisher,
+	"gitlab-issue":      newGitLabIssuePublisher,
 	"draugr-api":        newDraugrAPIPublisher,
 }
 
-// For resolves a configured publisher, validating its kind and required fields.
+// For resolves a configured publisher, validating its kind and required fields. The constructor
+// is given only the fields its kind reads (see reads).
 func For(cfg saga.PublisherConfig) (Publisher, error) {
 	build, ok := builders[cfg.Kind]
 	if !ok {
 		return nil, fmt.Errorf("unknown publisher kind %q (available: %v)", cfg.Kind, Kinds())
 	}
-	return build(cfg)
+	return build(only(cfg))
 }
 
 // rendered names the report formats a publisher produces for itself.
@@ -75,8 +81,12 @@ var rendered = map[string][]string{
 	"file":              nil,
 	"github":            {"sarif"},
 	"github-pr-comment": {"markdown"},
+	// The body is built from the run rather than from a rendered report.
+	"github-issue":      nil,
 	"azure-pr-comment":  {"markdown"},
+	"azure-work-item":   nil,
 	"gitlab-mr-comment": {"markdown"},
+	"gitlab-issue":      nil,
 	// The report carries the verdict and the findings carry the evidence, and the plane stores
 	// both, so neither alone is a run it can show anybody.
 	"draugr-api": {"json", "sarif"},
@@ -99,8 +109,13 @@ var distinguishes = map[string]string{
 	"file":              "dir",
 	"github":            "repo",
 	"github-pr-comment": "marker",
+	// Two entries on one repository keep separate items when their selection or split differs,
+	// because those are what the marker is built from.
+	"github-issue":      "repo, select and split",
 	"azure-pr-comment":  "marker",
+	"azure-work-item":   "project, select and split",
 	"gitlab-mr-comment": "marker",
+	"gitlab-issue":      "repo, select and split",
 	"draugr-api":        "url",
 }
 
@@ -124,6 +139,10 @@ func DistinguishingValue(cfg saga.PublisherConfig) string {
 		return cfg.Marker
 	case "url":
 		return cfg.URL
+	case "repo, select and split":
+		return cfg.Repo + "\x00" + issueKey(cfg)
+	case "project, select and split":
+		return cfg.Org + "\x00" + cfg.Project + "\x00" + issueKey(cfg)
 	}
 	return ""
 }
@@ -139,14 +158,47 @@ var local = map[string]bool{
 	"file":              true,
 	"github":            false,
 	"github-pr-comment": false,
+	"github-issue":      false,
 	"azure-pr-comment":  false,
+	"azure-work-item":   false,
 	"gitlab-mr-comment": false,
+	"gitlab-issue":      false,
 	"draugr-api":        false,
 }
 
 // Local reports whether kind delivers to this machine. A kind this build does not have is not
 // local.
 func Local(kind string) bool { return local[kind] }
+
+// HeldOffline splits publishers into the ones that deliver offline, those whose destination is
+// this machine, and a line naming each of the others. Online it keeps them all. A destination off
+// this machine is not a target the descriptor scans, so offline the report is not sent there,
+// whatever the descriptor asks, and the run's verdict and exit status do not change for it.
+func HeldOffline(publishers []saga.PublisherConfig) (deliver []saga.PublisherConfig, held []string) {
+	if !netpolicy.Offline() {
+		return publishers, nil
+	}
+	for _, cfg := range publishers {
+		if Local(cfg.Kind) {
+			deliver = append(deliver, cfg)
+			continue
+		}
+		held = append(held, Destination(cfg))
+	}
+	return deliver, held
+}
+
+// Destination names where cfg delivers, in the words the descriptor used: its kind, and the
+// directory, repository, server or project it names. A publisher whose destination comes from the
+// environment, a pull request's comment, is named by its kind alone.
+func Destination(cfg saga.PublisherConfig) string {
+	for _, where := range []string{cfg.Dir, cfg.Repo, cfg.URL, strings.Trim(cfg.Org+"/"+cfg.Project, "/")} {
+		if where != "" {
+			return cfg.Kind + ": " + where
+		}
+	}
+	return cfg.Kind
+}
 
 // Kinds lists the available publisher kinds, sorted.
 func Kinds() []string {
@@ -162,9 +214,27 @@ func Kinds() []string {
 // every configured publisher. It returns the first error encountered; a publisher that fails
 // does not prevent the others from being attempted.
 func Run(ctx context.Context, publishers []saga.PublisherConfig, data report.Data) error {
+	return deliverAll(ctx, publishers, data, deliverTo)
+}
+
+// sender hands one built publisher what was rendered for it.
+type sender func(ctx context.Context, p Publisher, data report.Data, artifacts []report.Artifact) error
+
+// deliverAll is Run with the last step chosen by the caller: rendering is shared, and Judge reads
+// the server's answer where Run needs only whether delivery succeeded.
+func deliverAll(ctx context.Context, publishers []saga.PublisherConfig, data report.Data, send sender) error {
+	publishers, held := HeldOffline(publishers)
+	for _, where := range held {
+		slog.Warn("not delivered: offline", "to", where, "because", netpolicy.Because(),
+			"hint", "scan online to deliver it, or add a file publisher to keep the reports for later")
+	}
 	if len(publishers) == 0 {
 		return nil
 	}
+	// Publishers that stand aside are reported once per reason, after every publisher has had its
+	// turn, rather than once each as they go.
+	ctx, skipped := collectSkips(ctx)
+	defer skipped.log()
 
 	// A publisher delivers the record, so it gets the whole record. --min-priority narrows what
 	// this invocation shows you; it must not narrow what is filed.
@@ -179,6 +249,8 @@ func Run(ctx context.Context, publishers []saga.PublisherConfig, data report.Dat
 			"minPriority", data.MinPriority)
 		data.MinPriority = ""
 	}
+	// The same for --view verdict, which keeps findings out of the log and not out of the record.
+	data = data.Filed()
 
 	// Build what can be built and deliver it, rather than returning on the first format that fails.
 	// One unrenderable format used to cost every report from the run, a scan that took four minutes
@@ -251,7 +323,7 @@ func Run(ctx context.Context, publishers []saga.PublisherConfig, data report.Dat
 		// whoever is taking files. Only the file publisher writes them, and it ignores what it
 		// cannot use.
 		deliver = append(deliver, sboms...)
-		if err := p.Publish(ctx, deliver); err != nil {
+		if err := send(ctx, p, data, deliver); err != nil {
 			failures = append(failures, fmt.Errorf("publisher %q: %w", cfg.Kind, err))
 		}
 	}
@@ -259,6 +331,14 @@ func Run(ctx context.Context, publishers []saga.PublisherConfig, data report.Dat
 	// thing it was to deliver could not be built, and naming the delivery ahead of the cause sends
 	// a reader to the wrong half.
 	return errors.Join(append(buildErrs, failures...)...)
+}
+
+// deliverTo hands a publisher its artifacts, and the run as well when it asks for one.
+func deliverTo(ctx context.Context, p Publisher, data report.Data, artifacts []report.Artifact) error {
+	if rp, ok := p.(RunPublisher); ok {
+		return rp.PublishRun(ctx, data, artifacts)
+	}
+	return p.Publish(ctx, artifacts)
 }
 
 // reportKey identifies a report by everything that changes what it renders, so two destinations

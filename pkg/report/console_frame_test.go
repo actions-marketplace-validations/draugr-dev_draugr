@@ -1,7 +1,6 @@
 package report
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -22,17 +21,17 @@ func TestFixFirstHeading(t *testing.T) {
 		shown, total int
 		want         string
 	}{
-		{"a shortlist says so", summary{}, 10, 437, "FIX FIRST  top 10 of 437, by priority"},
-		{"the whole set is not a shortlist", summary{}, 437, 437, "FIX FIRST  all 437, by priority"},
+		{"a shortlist says so", summary{}, 10, 437, "FIX FIRST  10 of 437 findings, by priority"},
+		{"the whole set is not a shortlist", summary{}, 437, 437, "FIX FIRST  437 findings, by priority"},
 		{"one finding is not a list", summary{}, 1, 1, "THE FINDING  by priority"},
 		{"filtered and capped", summary{minPriority: "p2"}, 10, 50,
-			"FIX FIRST  top 10 of 50, by priority, P2 and above"},
+			"FIX FIRST  10 of 50 findings, by priority, P2 and above"},
 		{"filtered, hiding some", summary{minPriority: "p1", hidden: 12}, 3, 3,
-			"FIX FIRST  all 3, by priority, P1 and above; 12 lower-priority findings hidden"},
+			"FIX FIRST  3 findings, by priority, P1 and above; 12 lower-priority findings hidden"},
 		// The case the count is for. A line that reads correctly at twelve and says "finding(s)"
 		// at one is a line nobody checked at one, and one is the commonest number here.
 		{"filtered, hiding exactly one", summary{minPriority: "p1", hidden: 1}, 3, 3,
-			"FIX FIRST  all 3, by priority, P1 and above; 1 lower-priority finding hidden"},
+			"FIX FIRST  3 findings, by priority, P1 and above; 1 lower-priority finding hidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -172,39 +171,6 @@ func TestALocationLinksToTheRevisionThatWasRead(t *testing.T) {
 				t.Errorf("forFinding = %q,\n          want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-// What a descriptor declares and no enabled control examines, as a table: every line answers the
-// same two questions, and a reader comparing them should not have to find the answer in a
-// different place on every row.
-func TestUncoveredSurfacesAreATable(t *testing.T) {
-	t.Parallel()
-
-	var b bytes.Buffer
-	writeUncovered(&b, tui.Plain(), Data{Uncovered: []Gap{
-		{Component: "api", Surface: "hosts", Controls: []string{"dast", "headers", "tls"}},
-		{Component: "api", Surface: "images", Controls: []string{"images"}},
-	}})
-	out := b.String()
-	for _, want := range []string{
-		"NOT CHECKED",
-		// A heading row, because a surface is the reader's own word and a control is Draugr's and
-		// they are spelled alike. Without it `api images … images` is one word twice and says
-		// nothing about which is which.
-		"Component  Surface  Controls off",
-		"api        hosts    dast, headers, tls",
-		"api        images   images",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q:\n%s", want, out)
-		}
-	}
-	// Nothing declared that nothing looks at, so no block and no heading.
-	var empty bytes.Buffer
-	writeUncovered(&empty, tui.Plain(), Data{})
-	if empty.Len() != 0 {
-		t.Errorf("a fully covered descriptor should print nothing:\n%s", empty.String())
 	}
 }
 

@@ -2,8 +2,11 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/saga"
@@ -18,6 +21,10 @@ const (
 	denyKey = "deny"
 	warnKey = "warn"
 )
+
+// policySourceKeys are the job-config keys the control writes beside each list, naming the
+// settings that listed each SPDX id. A descriptor may not write them.
+var policySourceKeys = map[string]string{denyKey: "denyFrom", warnKey: "warnFrom"}
 
 // Licenses reports dependency licenses that carry an obligation.
 //
@@ -46,22 +53,43 @@ func (Licenses) Info() plugin.ControllerInfo {
 	}
 }
 
-// licenseOptionSchema describes `deny` and `warn` where they sit, under the control.
+// licenseOptionSchema describes `deny`, `warn` and `devDependencies` where they sit, under the
+// control.
+//
+// devDependencies is the control's own key rather than sca's, as each control that sets a kind of
+// finding aside keeps its own (see nonShippingKey). A team can count the flaws in a test runner and
+// still set aside its license, which nobody distributes.
 var licenseOptionSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
+    "devDependencies": {
+      "type": "string",
+      "default": "suppress",
+      "anyOf": [
+        { "const": "suppress", "description": "Each license finding in a development dependency stays in the report, suppressed with the reason development dependency, and out of the counts and the gate. The default." },
+        { "const": "report", "description": "Each license finding in a development dependency is counted, marked dev." }
+      ],
+      "description": "Whether license findings in development dependencies count. A component's setting replaces the project's."
+    },
     "deny": {
       "type": "array",
       "items": {"type": "string"},
-      "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. A component may add to the project's list; it cannot remove from it."
+      "description": "SPDX identifiers that fail the gate, e.g. [\"AGPL-3.0-only\", \"SSPL-1.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form. A component may add to the project's list; it cannot remove from it."
     },
     "warn": {
       "type": "array",
       "items": {"type": "string"},
-      "description": "SPDX identifiers reported as a warning rather than an error, e.g. [\"MPL-2.0\"]."
+      "description": "SPDX identifiers reported as a warning rather than an error, e.g. [\"MPL-2.0\"]. \"unknown\" matches any license the scanner could not identify. A GNU license the scanner names by its bare id, such as GPL-3.0, matches an entry for its -only or -or-later form."
     }
   }
 }`)
+
+// ReportsDevDependencies resolves devDependencies for one component, and names the key that decided
+// it: the component's setting first, then the project's, and with neither written the default,
+// suppress, named by the project's key.
+func (Licenses) ReportsDevDependencies(model saga.Model, component string) (bool, string) {
+	return controlSetting(model, component, licensesControl, devDependenciesKey, false)
+}
 
 // Plan produces one scan job per repository and per image, carrying the resolved license policy.
 //
@@ -78,6 +106,7 @@ func (Licenses) Plan(model saga.Model, comp *saga.Component) ([]plugin.ScanJob, 
 		return nil, nil
 	}
 	policy := licensePolicy(model, comp)
+	patterns := scaFilePatterns(model, comp)
 	selections := resolveScanners(model, comp, "licenses", []string{trivyLicenseScanner})
 	// Repositories first, so a component declaring both reports its own tree before what it runs.
 	targets := make([]plugin.Target, 0, len(comp.Repositories)+len(comp.Images))
@@ -103,10 +132,38 @@ func (Licenses) Plan(model saga.Model, comp *saga.Component) ([]plugin.ScanJob, 
 			for k, v := range policy {
 				cfg[k] = union(v, settingStrings(saga.ControllerSettings(sel.Config), k))
 			}
+			// Overwritten on every job, so what a finding names is always the control's reading
+			// of the descriptor.
+			for k, fromKey := range policySourceKeys {
+				delete(cfg, fromKey)
+				if from := policySources(model, comp, sel.Name, k); len(from) > 0 {
+					cfg[fromKey] = from
+				}
+			}
+			delete(cfg, filePatternsKey)
+			if _, repo := target.(plugin.RepositoryTarget); repo && sel.Name == trivyLicenseScanner && len(patterns) > 0 {
+				cfg[filePatternsKey] = patterns
+			}
 			jobs = append(jobs, plugin.ScanJob{Scanner: sel.Name, Target: target, Config: cfg})
 		}
 	}
 	return jobs, nil
+}
+
+// filePatternsKey is trivy-fs's setting for the files Trivy reads beyond the names it opens by
+// default, which this control passes to trivy-license too.
+const filePatternsKey = "filePatterns"
+
+// scaFilePatterns reads config.controls.sca.trivyFs.filePatterns for a component, the component's
+// block merged over the project's as sca merges it.
+//
+// Read from sca's setting rather than declared again here, so one setting decides which requirements
+// files Trivy reads for both controls, and a file sca checks for vulnerabilities is never unread for
+// its licenses.
+func scaFilePatterns(model saga.Model, comp *saga.Component) []string {
+	key := configKeyFor(trivyFSScanner)
+	blk := saga.MergeSettings(controlBlocks(model.Config.Controls, "sca")[key], controlBlocks(comp.Controls, "sca")[key])
+	return settingStrings(blk, filePatternsKey)
 }
 
 // Aggregate merges the scan reports and summarizes findings by severity.
@@ -153,6 +210,76 @@ func licensePolicy(model saga.Model, comp *saga.Component) plugin.Config {
 		cfg[warnKey] = warn
 	}
 	return cfg
+}
+
+// policySources maps each SPDX id a job's list holds to the settings that list it, joined in the
+// order they merge: the project's, the component's, then the scanner's own block.
+//
+// A finding names these rather than the project's key, because the list a scanner receives is a
+// union and a license listed only by a component is absent from the key a reader would otherwise
+// be sent to.
+func policySources(model saga.Model, comp *saga.Component, scanner, key string) map[string]any {
+	project := "config.controls." + licensesControl
+	component := fmt.Sprintf("components[%q].controls.%s", comp.Name, licensesControl)
+	from := map[string][]string{}
+	add := func(where string, ids []string) {
+		for _, id := range ids {
+			if id != "" && !slices.Contains(from[id], where) {
+				from[id] = append(from[id], where)
+			}
+		}
+	}
+	add(project+"."+key, settingStrings(model.Config.Controls[licensesControl], key))
+	add(component+"."+key, settingStrings(comp.Controls[licensesControl], key))
+	// Scanner blocks merge with the component's winning outright, so the component's list is the
+	// one the job holds whenever the component writes one.
+	block := configKeyFor(scanner)
+	if blk, ok := asMap(comp.Controls[licensesControl][block]); ok && blk[key] != nil {
+		add(component+"."+block+"."+key, settingStrings(blk, key))
+	} else if blk, ok := asMap(model.Config.Controls[licensesControl][block]); ok {
+		add(project+"."+block+"."+key, settingStrings(blk, key))
+	}
+	if len(from) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(from))
+	for id, where := range from {
+		out[id] = strings.Join(where, ", ")
+	}
+	return out
+}
+
+// Validate refuses a policy-source key written under a scanner's block. The control resolves those
+// from the descriptor on every job, so a written one would do nothing, and the published schema
+// does not offer them.
+func (Licenses) Validate(model saga.Model) []error {
+	problems := noPolicySourceKeys("config.controls", model.Config.Controls)
+	for i := range model.Components {
+		comp := &model.Components[i]
+		problems = append(problems, noPolicySourceKeys(fmt.Sprintf("components[%q].controls", comp.Name), comp.Controls)...)
+	}
+	return problems
+}
+
+// noPolicySourceKeys refuses a policy-source key in any scanner block of the licenses control, and
+// filePatterns in trivy-license's.
+func noPolicySourceKeys(where string, controls map[string]saga.ControllerSettings) []error {
+	blocks := controlBlocks(controls, licensesControl)
+	var problems []error
+	for _, name := range slices.Sorted(maps.Keys(blocks)) {
+		for _, key := range slices.Sorted(maps.Values(policySourceKeys)) {
+			if _, written := blocks[name][key]; written {
+				problems = append(problems, fmt.Errorf("%s.%s.%s: %q is set by the control and cannot be written in a descriptor",
+					where, licensesControl, name, key))
+			}
+		}
+	}
+	// The patterns come from sca's setting, so a second copy here could only disagree with it.
+	if _, written := blocks[configKeyFor(trivyLicenseScanner)][filePatternsKey]; written {
+		problems = append(problems, fmt.Errorf("%s.%s.%s: %q is set by the control from config.controls.sca.%s.%s and cannot be written here",
+			where, licensesControl, configKeyFor(trivyLicenseScanner), filePatternsKey, configKeyFor(trivyFSScanner), filePatternsKey))
+	}
+	return problems
 }
 
 // unionSetting collects a string list from the project and component blocks for the licenses

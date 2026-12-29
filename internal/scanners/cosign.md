@@ -46,10 +46,20 @@ identity` is an unexpected signer, and the identity is read out of that message 
 asking a second time. Every other reason for exit 1 stays an error: reading them all as a mismatch
 would turn a registry nobody could reach into a finding about somebody's artifact.
 
-An attestation's identity is also absent from the payload a successful read prints, so discovery
-asks for it separately, by naming an identity no certificate can carry and reading the one cosign
-names instead. Without that, the images most likely to carry provenance are the ones discovery
-says nothing about.
+An attestation's identity is also absent from the payload a successful read prints, and so is its
+issuer. The same holds for a signature in the Sigstore bundle format. So discovery asks for each,
+in two reads. cosign checks the identity before the issuer, so the first read names an identity no
+certificate can carry and reads the one cosign names instead. The second names that identity and
+an issuer no certificate can carry, and reads the issuer cosign names. Without the first, the
+images most likely to carry provenance are the ones discovery says nothing about. Without the
+second, the issuer would be a guess, and a signer written with the wrong issuer fails the image it
+was read from. An issuer that cannot be read stays empty, and `draugr survey provenance` proposes
+no signer from that identity.
+
+Each value is read only from a refusal about its own field. cosign refuses an identity and an
+issuer in sentences of the same shape, `expected SAN value "…", got "…"` and `expected issuer value
+"…", got "…"`, and a finding never gives an issuer in the identity's place. Where the
+identity is the one the signer names and only the issuer differs, the finding gives both issuers.
 
 ### What the exit code means
 
@@ -63,6 +73,8 @@ reads only those. Observed against cosign 3.1.1:
 | 11 | the reference does not exist | `provenance-unsigned` |
 | 12 | signed, by none of the expected identities | `provenance-unexpected-identity` |
 | 13 | signed, no certificate on the signature | `provenance-unexpected-identity` |
+| 1, message starts `no matching attestations` | signed, the signature does not verify against the declared signer | `provenance-unexpected-identity` |
+| 1, message `no matching signatures exist` | an attestation verified against the declared signer (cosign 3.1.6 and later) | none |
 | anything else | cosign could not answer | the control reports an error |
 
 The last row is the one that matters. cosign returns 1 for everything it has no specific code for,
@@ -70,9 +82,33 @@ which includes a registry it could not reach and a transparency log that did not
 that as "unsigned" would turn an unreachable registry into a finding somebody triages, and reading
 it as a pass would turn it into nothing at all.
 
+Exit 1 with a message starting `no matching attestations` is the exception. cosign prints it only
+after it has fetched a signature, so the image is signed and the signature does not verify against
+the declared signer: a signature made with a key and no transparency-log entry, or one whose log
+entry names a different certificate. The finding is `provenance-unexpected-identity`, with the same
+message as code 13, since neither signature offers an identity that can be believed. Sign with the declared
+signer, or declare the signer that signs.
+
+Exit 1 with `no matching signatures exist` is the other. From 3.1.6, `cosign verify` accepts only
+cosign's own signing predicate, `https://sigstore.dev/cosign/sign/v1`, and refuses with that
+sentence once something has verified and all of it is an attestation, such as a GitHub artifact
+attestation's SLSA provenance. Where nothing verifies, cosign fails earlier with `no matching
+attestations`, so this sentence means the attestation verified against the identity asked for.
+Against the declared signer that is a pass, as exit 0 was from earlier releases on the same image.
+
 On code 12 the image is read back a second time with a permissive identity pattern, to say **who**
 did sign it. That read never produces a pass; it only supplies a name for a finding that has
 already been made.
+
+### An image no signer covers
+
+With no signer to check against, the same permissive read asks who signed the image. Codes 10 and
+11 mean nothing did. Exit 1 with `no matching signatures exist` means an attestation verified, and
+its signer is read with the two probes above. Codes 12 and 13, and an exit 1 whose message starts `no matching attestations`,
+mean the registry holds a signature that does not verify as a Sigstore keyless one: a signature
+made with a key, which carries no certificate, or one that fails verification. The image is
+recorded as signed with its identity unread, and the control goes on to the next image. Any other
+failure is an error, because a registry that did not answer has said nothing about what it holds.
 
 ## Rules
 
@@ -80,11 +116,15 @@ already been made.
 |---|---|---|
 | `provenance-unexpected-identity` | error | a signer was expected and the artifact is signed by a different workload |
 | `provenance-unsigned` | error | a signer was expected and no signature is in the registry |
-| `provenance-not-covered` | warning or error | no signer covers this image, it carries no signature, and `unmatched` is `warn` or `fail` |
+| `provenance-not-covered` | warning or error | no signer covers this image and `unmatched` is `warn` or `fail`, whether or not it carries a signature |
 
 An image no signer covers produces **no finding** under the default `unmatched: observe`. What was
 found is recorded in the control's account of the run instead: the identity on each signed image,
 and a count of the ones carrying none.
+
+Under `warn` or `fail`, a signature on an image no signer covers does not make it covered. It
+shows only that somebody signed, and anybody can. The finding names the identity found, so the
+image can be given a signer or refused.
 
 A note per image would be the obvious alternative and is the wrong shape. Most of what a project
 runs is published by somebody else, so an inventory of fourteen images becomes fourteen rows about
@@ -124,17 +164,33 @@ unsaid.
 
 **Sigstore trust root**, from `tuf-repo-cdn.sigstore.dev`. cosign keeps it under `~/.sigstore`,
 and Draugr warms it once per run with `cosign initialize` so a component with fourteen images does
-not open fourteen concurrent requests for one file.
+not open fourteen concurrent requests for one file. `TUF_ROOT` moves that copy, and `TUF_MIRROR`
+names another repository to fetch it from.
+
+`draugr doctor`, and the `data` row under `draugr scan --evidence`, report the copy cosign holds:
+the version of its root metadata, such as `root 16`, and when cosign last refreshed it. They report
+nothing where cosign has not fetched one yet. A run given `trustRoot` verifies against that file
+instead, and the row still describes the cached copy.
 
 A runner that cannot reach it verifies against a copy instead: point
 `config.controls.provenance.trustRoot` at a trusted-root JSON file, which becomes
 `cosign --trusted-root`. Without either, verification reports an error rather than a pass.
 
+Under `--offline`, cosign runs only with `trustRoot` set, because without a file it fetches the root
+from its CDN on every verify, a cached copy or not. With it, Draugr also passes cosign's own
+`--offline`, since the trusted root alone does not keep cosign from asking the transparency log
+about a signature with no inclusion proof. cosign answers such a signature with `offline
+verification failed`, and the control reports the image as not checked: it is signed, but nobody
+has confirmed by whom.
+
 ## What is sent
 
-The digest of each image checked, to the registry holding it, and to the Sigstore transparency log
-where a signature carries no inclusion proof of its own. Most signatures made in the last few
-years carry one, and cosign then verifies the log entry offline and contacts nothing.
+The digest of each image checked, to the registry holding it. An inclusion proof is a receipt,
+stored with the signature, that it was recorded in the Sigstore transparency log, a public,
+append-only record of signatures. Where a signature carries none, cosign asks the Sigstore transparency log for it, sending the
+signature, its certificate and a hash of what it signed, which identify the image to the log. Most
+signatures made in the last few years carry one, and cosign then verifies the log entry offline
+and contacts nothing. Under `--offline` the log is never asked.
 
 No source, no manifest and no credential leaves the machine. The registry already knows which
 digests you pull; the transparency log is public, and an entry looked up there is an entry anybody

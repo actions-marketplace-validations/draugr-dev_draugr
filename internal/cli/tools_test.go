@@ -15,7 +15,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/builtins"
+	"github.com/draugr-dev/draugr/internal/needs"
 	"github.com/draugr-dev/draugr/internal/tools"
+	"github.com/draugr-dev/draugr/pkg/tui"
 )
 
 func TestRunToolsInstallSuccess(t *testing.T) {
@@ -24,10 +27,11 @@ func TestRunToolsInstallSuccess(t *testing.T) {
 	stubDetect(t, map[string]string{})
 	var out bytes.Buffer
 	install := func(name string) (tools.Installed, error) {
-		i := tools.Installed{Name: name, Version: "1.2.3", Path: "/home/u/.draugr/bin/" + name}
+		i := tools.Installed{Name: name, Version: "1.2.3", Path: "/home/u/.draugr/bin/" + name,
+			Checked: tools.CheckPinned}
 		if name == "trivy" { // trivy carries cosign provenance
 			i.SignatureVerified = true
-			i.ProvenanceNote = "cosign signature verified"
+			i.Checked = tools.CheckPinnedSigned
 		}
 		return i, nil
 	}
@@ -47,9 +51,17 @@ func TestProvenanceLabel(t *testing.T) {
 		in   tools.Installed
 		want string
 	}{
-		{tools.Installed{SignatureVerified: true, ProvenanceNote: "cosign signature verified"}, "sha256 + cosign verified"},
-		{tools.Installed{ProvenanceNote: "cosign not installed, skipped signature check"}, "sha256 verified; cosign not installed, skipped signature check"},
-		{tools.Installed{}, "sha256 verified"},
+		{tools.Installed{Checked: tools.CheckPinnedSigned}, "sha256 + cosign verified"},
+		{tools.Installed{Checked: tools.CheckPinned, ProvenanceNote: "cosign not installed, skipped signature check"},
+			"sha256 verified; cosign not installed, skipped signature check"},
+		{tools.Installed{Checked: tools.CheckPinned}, "sha256 verified"},
+		{tools.Installed{Checked: tools.CheckChecksum}, "upstream sha256 verified"},
+		{tools.Installed{Checked: tools.CheckPyPI}, "sha256 (+deps) verified"},
+		// What was not verified says so, such as a --version install with nothing published to
+		// check it against.
+		{tools.Installed{Checked: tools.CheckNone, ProvenanceNote: "nothing published to check this version against"},
+			"unverified; nothing published to check this version against"},
+		{tools.Installed{}, "unverified"},
 	}
 	for _, c := range cases {
 		if got := provenanceLabel(c.in); got != c.want {
@@ -134,6 +146,9 @@ func TestRunToolsInstallFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when an install fails")
 	}
+	if err.Error() != "1 tool failed to install" {
+		t.Errorf("err = %q, want a count that agrees with its noun", err)
+	}
 	if !strings.Contains(out.String(), "✗ trivy") {
 		t.Errorf("output should flag the failed tool\n%s", out.String())
 	}
@@ -163,7 +178,7 @@ func TestRunToolsInstallAllInstallsInstallable(t *testing.T) {
 
 func TestRunToolsList(t *testing.T) {
 	var out bytes.Buffer
-	if err := runToolsList(context.Background(), &out); err != nil {
+	if err := runToolsList(context.Background(), &out, t.TempDir()); err != nil {
 		t.Fatalf("runToolsList: %v", err)
 	}
 	s := out.String()
@@ -177,6 +192,122 @@ func TestRunToolsList(t *testing.T) {
 			t.Errorf("list output missing %q\n%s", want, s)
 		}
 	}
+}
+
+// listMachine lays out the machine `tools list` reads, and returns Draugr's directory: a scratch
+// one, never the home directory's. Each tool in draugr has its binary there and an install record,
+// and each in elsewhere is found under /somewhere, the directory stubDetect uses, which a golden
+// keeps rather than scrubbing. The value is the version the tool reports, and "" is one it did not.
+func listMachine(t *testing.T, draugr, elsewhere map[string]string) (bin, other string) {
+	t.Helper()
+	bin, other = filepath.Join(t.TempDir(), "bin"), "/somewhere"
+	record := map[string]map[string]string{}
+	for name := range draugr {
+		writeTestFile(t, filepath.Join(bin, name), "#!/bin/sh")
+		record[name] = map[string]string{"version": tools.PinnedVersion(name)}
+	}
+	manifest, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(bin, ".draugr-tools.json"), string(manifest))
+
+	prior := detectTool
+	t.Cleanup(func() { detectTool = prior })
+	detectTool = func(_ context.Context, tool tools.Tool) tools.Status {
+		if v, ok := draugr[tool.Binary]; ok {
+			return tools.Status{Tool: tool, Found: true, Version: v, Path: filepath.Join(bin, tool.Binary)}
+		}
+		if v, ok := elsewhere[tool.Binary]; ok {
+			return tools.Status{Tool: tool, Found: true, Version: v, Path: other + "/" + tool.Binary}
+		}
+		return tools.Status{Tool: tool}
+	}
+	return bin, other
+}
+
+func writeTestFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The Status cell says whose copy was found, by the rule `tools uninstall` applies, and it never
+// ticks a version it could not read.
+func TestToolsListSaysWhoseCopyWasFound(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	bin, other := listMachine(t,
+		map[string]string{"trivy": tools.PinnedVersion("trivy"), "grype": ""},
+		map[string]string{"kube-bench": "0.15.6", "git": "2.55.0"})
+	var out bytes.Buffer
+	if err := runToolsList(context.Background(), &out, bin); err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]string{}
+	lines := strings.Split(out.String(), "\n")
+	for _, line := range lines[1:] {
+		if f := strings.Fields(line); len(f) > 0 {
+			rows[f[0]] = line
+		}
+	}
+	if !regexp.MustCompile(`^Tool +Category +Controls +Pinned +Install with +Status\s*$`).MatchString(lines[0]) {
+		t.Errorf("header = %q", lines[0])
+	}
+
+	for tool, want := range map[string]string{
+		"trivy": fmt.Sprintf("draugr tools install  ✓ %s (%s)", tools.PinnedVersion("trivy"),
+			filepath.Join(bin, "trivy")),
+		"kube-bench": fmt.Sprintf("draugr tools install  ~ 0.15.6 (%s, not installed by Draugr)",
+			other+"/kube-bench"),
+		"git":      fmt.Sprintf("-  ✓ 2.55.0 (%s)", other+"/git"),
+		"gitleaks": "draugr tools install  ✗ not found",
+		"grype":    fmt.Sprintf("draugr tools install  ? version unknown (%s)", filepath.Join(bin, "grype")),
+	} {
+		if !strings.Contains(squeeze(rows[tool]), want) {
+			t.Errorf("%s row:\n got %q\nwant %q in it", tool, squeeze(rows[tool]), want)
+		}
+	}
+	if strings.Contains(rows["grype"], "✓") {
+		t.Errorf("a version nobody could read is ticked: %q", rows["grype"])
+	}
+	if n := strings.Count(out.String(), "not installed by Draugr"); n != 1 {
+		t.Errorf("the mark is on %d rows, want only kube-bench's:\n%s", n, out.String())
+	}
+	if strings.Contains(out.String(), "system PATH") {
+		t.Errorf("a tool Draugr does not install is still described as system PATH:\n%s", out.String())
+	}
+}
+
+// A copy found elsewhere is marked whatever its version, and a Draugr copy at another version is
+// not, because the mark is about who installed it.
+func TestFoundStatus(t *testing.T) {
+	st := tools.Status{Found: true, Path: "/opt/bin/trivy"}
+	for _, tc := range []struct {
+		version string
+		foreign bool
+		want    string
+		style   tui.Style
+	}{
+		{"", true, "? version unknown (/opt/bin/trivy, not installed by Draugr)", tui.StyleAccent},
+		{"0.1.0", false, "~ 0.1.0 (/opt/bin/trivy)", tui.StyleAccent},
+		{"1.0.0", true, "✓ 1.0.0 (/opt/bin/trivy, not installed by Draugr)", tui.StylePass},
+	} {
+		st.Version = tc.version
+		got, style := foundStatus(st, "1.0.0", tc.foreign)
+		if got != tc.want || style != tc.style {
+			t.Errorf("foundStatus(%q, foreign=%v) = %q %q, want %q %q", tc.version, tc.foreign, got, style, tc.want, tc.style)
+		}
+	}
+}
+
+// squeeze collapses the padding a table puts between columns, so a test reads two cells as two
+// words apart rather than as a column width.
+func squeeze(s string) string {
+	return strings.TrimSpace(regexp.MustCompile(` {2,}`).ReplaceAllString(s, "  "))
 }
 
 func TestToolsCommandWiring(t *testing.T) {
@@ -264,7 +395,7 @@ components:
 // every binary put on PATH is one more thing to trust and patch, so the smaller set is the
 // defensible one.
 func TestInstallNamesFromSaga(t *testing.T) {
-	t.Parallel()
+	stubDetect(t, nil) // a machine with nothing installed
 
 	var out bytes.Buffer
 	got, _, err := installNames(&out, nil, toolsInstallOptions{saga: writeSaga(t, toolsSagaTwoControls)})
@@ -277,10 +408,29 @@ func TestInstallNamesFromSaga(t *testing.T) {
 	if len(got) >= len(tools.Installable()) {
 		t.Error("a scoped install that installs everything has done nothing")
 	}
-	// git is needed and cannot be provisioned. Installing the rest and reporting success would
-	// leave someone one failed scan away from finding that out.
-	if !strings.Contains(out.String(), "git") || !strings.Contains(out.String(), "cannot provision") {
+	// git is needed, absent and cannot be provisioned. Installing the rest and reporting success
+	// would leave someone one failed scan away from finding that out.
+	if !strings.Contains(out.String(), `"git"`) || !strings.Contains(out.String(), "cannot provision") {
 		t.Errorf("the gap should be reported, got %q", out.String())
+	}
+}
+
+// A tool Draugr cannot provision and the machine already has is not a gap. Asking somebody to
+// install what they have sends them after a problem that does not exist.
+func TestInstallNamesNamesOnlyWhatIsMissing(t *testing.T) {
+	stubDetect(t, map[string]string{"git": "2.43.0"})
+
+	var out bytes.Buffer
+	got, _, err := installNames(&out, nil, toolsInstallOptions{saga: writeSaga(t, toolsSagaTwoControls)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What Draugr installs is decided as before; the plan marks what is already current.
+	if !slices.Equal(got, []string{"gitleaks", "trivy"}) {
+		t.Errorf("names = %v, want [gitleaks trivy]", got)
+	}
+	if strings.Contains(out.String(), "cannot provision") {
+		t.Errorf("git is present, so nothing is missing, got %q", out.String())
 	}
 }
 
@@ -352,8 +502,8 @@ func TestRunToolsInstallEmptySelectionInstallsNothing(t *testing.T) {
 	}
 }
 
-// --all asks for what no arguments already installs, so the one thing it must not do is change
-// the set. A flag that quietly narrowed or widened it would be worse than not having one.
+// --all asks for the whole catalog, so the one thing it must not do is change the set. A flag that
+// quietly narrowed or widened it would be worse than not having one.
 func TestInstallNamesAllSelectsEverything(t *testing.T) {
 	t.Parallel()
 
@@ -397,67 +547,114 @@ func TestInstallNamesReportsABadSaga(t *testing.T) {
 	}
 }
 
-// The set taken from a descriptor has to be what --saga would install, or the default promises a
-// coverage it does not deliver.
-func TestTheSetTakenFromADescriptor(t *testing.T) {
+// With no arguments the directory answers, as it does for `draugr scan`. A descriptor here installs
+// exactly what --saga would; a directory with none installs what a scan here synthesizes; two
+// descriptors are refused with both named, since picking one would prepare the machine for a guess.
+func TestInstallNamesReadsTheDirectoryAsScanDoes(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
-	if narrowerSetInWorkingDir() != nil {
-		t.Error("no descriptor here, so nothing to read")
+	var out bytes.Buffer
+	names, all, err := installNames(&out, nil, toolsInstallOptions{})
+	if err != nil || all {
+		t.Fatalf("no descriptor: names=%v all=%v err=%v", names, all, err)
+	}
+	want := provisionable(needs.Tools(builtins.Registry(), zeroConfigModel(t, ".")))
+	if len(want) == 0 || !slices.Equal(names, want) {
+		t.Errorf("no descriptor: names = %v, want what a zero-config scan runs, %v", names, want)
+	}
+	if !strings.Contains(out.String(), "without one, the scanners `draugr init` would enable for this tree.") {
+		t.Errorf("the zero-config install does not say what it installs for:\n%s", out.String())
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "draugr.saga.yaml"), []byte(toolsSagaTwoControls), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n := narrowerSetInWorkingDir()
-	if n == nil {
-		t.Fatal("a descriptor is right there and it read nothing")
-	}
-	// Two of the catalog, not three: git is needed but cannot be provisioned, and counting it
-	// would advertise a saving the install does not make.
-	if len(n.tools) != 2 {
-		t.Errorf("tools = %v, want the two that can actually be provisioned", n.tools)
-	}
-	if n.catalog != len(tools.Installable()) {
-		t.Errorf("catalog = %d, want %d", n.catalog, len(tools.Installable()))
-	}
-
-	// An unreadable descriptor is scan's problem to report. Here it means the directory says
-	// nothing, and the caller turns that into a message naming the ways forward.
-	if err := os.WriteFile(filepath.Join(dir, "draugr.saga.yaml"), []byte("{{not yaml"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if narrowerSetInWorkingDir() != nil {
-		t.Error("a broken descriptor should be left to scan and doctor")
-	}
-}
-
-// A scan finds any `*.saga.yaml`, so this has to as well. A project whose descriptor carries the
-// product's name rather than Draugr's is the one least likely to pass --saga by hand.
-func TestTheDescriptorCanBeCalledAnything(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
+	// A descriptor called anything a scan would find, not only the name init writes.
 	if err := os.WriteFile(filepath.Join(dir, "acme.saga.yaml"), []byte(toolsSagaTwoControls), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n := narrowerSetInWorkingDir()
-	if n == nil || n.descriptor != "acme.saga.yaml" {
-		t.Errorf("read %+v, want acme.saga.yaml", n)
+	out.Reset()
+	names, _, err = installNames(&out, nil, toolsInstallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaSaga, _, err := installNames(&bytes.Buffer{}, nil, toolsInstallOptions{saga: "acme.saga.yaml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(names, viaSaga) || !strings.Contains(out.String(), "Installing what acme.saga.yaml runs") {
+		t.Errorf("one descriptor: names = %v (%q), want --saga's %v, named", names, out.String(), viaSaga)
 	}
 
-	// With two beside each other there is no way to tell which one this host is being prepared
-	// for, and picking one would install against a guess. The caller says so and names the ways
-	// forward rather than choosing.
 	if err := os.WriteFile(filepath.Join(dir, "other.saga.yaml"), []byte(toolsSagaTwoControls), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if narrowerSetInWorkingDir() != nil {
-		t.Error("two descriptors leave nothing to choose between")
+	if _, _, err := installNames(&bytes.Buffer{}, nil, toolsInstallOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "acme.saga.yaml, other.saga.yaml") {
+		t.Errorf("two descriptors: err = %v, want both named", err)
 	}
 }
 
-// stubDetect makes presence deterministic without arranging binaries on PATH.
+// A directory given to --saga is read as `draugr scan <dir>` reads it, so a pipeline with no
+// descriptor installs what the scan of that directory runs, without changing directory first. The
+// tree calls for scanners the base does not run, so a plan made from the working directory, or
+// from the base alone, would not pass.
+func TestInstallNamesReadsADirectoryGivenToSaga(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir := t.TempDir()
+	layout(t, dir, goAndCopiedJS)
+
+	var out bytes.Buffer
+	names, all, err := installNames(&out, nil, toolsInstallOptions{saga: dir})
+	if err != nil || all {
+		t.Fatalf("names=%v all=%v err=%v", names, all, err)
+	}
+	want := provisionable(needs.Tools(builtins.Registry(), zeroConfigModel(t, dir)))
+	if !slices.Equal(names, want) || slices.Equal(want, provisionable(needs.Tools(builtins.Registry(), zeroConfigModel(t, ".")))) {
+		t.Errorf("names = %v, want what a zero-config scan of %s runs, %v", names, dir, want)
+	}
+	if !strings.Contains(out.String(), "No *.saga.yaml in "+dir+", installing what `draugr scan "+dir+"` runs without one") {
+		t.Errorf("the install does not name the directory it read:\n%s", out.String())
+	}
+
+	if _, _, err := installNames(&bytes.Buffer{}, []string{"trivy"}, toolsInstallOptions{saga: dir}); err == nil ||
+		!strings.Contains(err.Error(), "Pick one") {
+		t.Errorf("a directory and a tool list: err = %v, want them refused together", err)
+	}
+
+	// A descriptor in the directory is what it means, as it is to a scan.
+	sagaPath := filepath.Join(dir, "acme.saga.yaml")
+	if err := os.WriteFile(sagaPath, []byte(toolsSagaTwoControls), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	names, _, err = installNames(&out, nil, toolsInstallOptions{saga: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaFile, _, err := installNames(&bytes.Buffer{}, nil, toolsInstallOptions{saga: sagaPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(names, viaFile) || !strings.Contains(out.String(), "Installing what "+sagaPath+" runs") {
+		t.Errorf("a descriptor in the directory: names = %v (%q), want its own %v, named", names, out.String(), viaFile)
+	}
+}
+
+// A descriptor that does not load is reported as such, with the command that says why, rather than
+// read as a directory that says nothing.
+func TestInstallNamesReportsABrokenDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile(filepath.Join(dir, "draugr.saga.yaml"), []byte("{{not yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := installNames(&bytes.Buffer{}, nil, toolsInstallOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "draugr validate") {
+		t.Errorf("err = %v, want the descriptor's own error", err)
+	}
+}
+
+// stubDetect makes presence deterministic without arranging binaries on PATH or writing an install
+// record: each tool in found is on PATH at that version, and recorded by Draugr at it.
 func stubDetect(t *testing.T, found map[string]string) {
 	t.Helper()
 	prior := detectTool
@@ -465,6 +662,20 @@ func stubDetect(t *testing.T, found map[string]string) {
 	detectTool = func(_ context.Context, tool tools.Tool) tools.Status {
 		v, ok := found[tool.Binary]
 		return tools.Status{Tool: tool, Found: ok, Version: v, Path: "/somewhere/" + tool.Binary}
+	}
+	stubRecorded(t, found)
+}
+
+// stubRecorded decides what Draugr's install record holds: each tool in recorded is installed at
+// that version and unchanged, and current when that is the version an install would fetch.
+func stubRecorded(t *testing.T, recorded map[string]string) {
+	t.Helper()
+	prior := currentTool
+	t.Cleanup(func() { currentTool = prior })
+	currentTool = func(name, version string) (string, bool) {
+		v, ok := recorded[name]
+		want, planned := tools.PlannedVersion(name, version)
+		return v, ok && planned && v == want
 	}
 }
 
@@ -477,7 +688,7 @@ func TestInstallPlanMarksWhatIsAlreadyThere(t *testing.T) {
 	stubDetect(t, map[string]string{"trivy": pinned.Version})
 	var out bytes.Buffer
 	names := []string{"trivy", "gitleaks"}
-	writeInstallPlan(&out, names, false, present(context.Background(), names, toolsInstallOptions{}), toolsInstallOptions{})
+	writeInstallPlan(&out, names, false, present(names, toolsInstallOptions{}), toolsInstallOptions{})
 
 	got := out.String()
 	if !strings.Contains(got, "already at "+pinned.Version) {
@@ -490,14 +701,14 @@ func TestInstallPlanMarksWhatIsAlreadyThere(t *testing.T) {
 
 func TestPresentIgnoresAWrongVersion(t *testing.T) {
 	stubDetect(t, map[string]string{"trivy": "0.1.0"})
-	if have := present(context.Background(), []string{"trivy"}, toolsInstallOptions{}); len(have) != 0 {
+	if have := present([]string{"trivy"}, toolsInstallOptions{}); len(have) != 0 {
 		t.Errorf("an old version is still work to do: %v", have)
 	}
 }
 
 func TestPresentIgnoresEverythingUnderForce(t *testing.T) {
 	stubDetect(t, map[string]string{"trivy": "0.69.3"})
-	if have := present(context.Background(), []string{"trivy"}, toolsInstallOptions{force: true}); len(have) != 0 {
+	if have := present([]string{"trivy"}, toolsInstallOptions{force: true}); len(have) != 0 {
 		t.Errorf("--force reinstalls regardless: %v", have)
 	}
 }
@@ -616,11 +827,11 @@ func TestPresentIgnoresABinaryThatIsNotThePinnedVersion(t *testing.T) {
 	// The config asks for 0.68.0; 0.69.3 on disk is still work to do, or the pin does nothing.
 	stubDetect(t, map[string]string{"trivy": "0.69.3"})
 	opts := toolsInstallOptions{wanted: map[string]string{"trivy": "0.68.0"}}
-	if have := present(context.Background(), []string{"trivy"}, opts); len(have) != 0 {
+	if have := present([]string{"trivy"}, opts); len(have) != 0 {
 		t.Errorf("a pinned version that is not installed was reported as satisfied: %v", have)
 	}
 	opts.wanted["trivy"] = "v0.69.3"
-	if have := present(context.Background(), []string{"trivy"}, opts); len(have) != 1 {
+	if have := present([]string{"trivy"}, opts); len(have) != 1 {
 		t.Errorf("a leading v is how tags are written and should not force a reinstall: %v", have)
 	}
 }
@@ -632,7 +843,7 @@ func TestInstallPlanSaysHowWellItCanVerify(t *testing.T) {
 	var out bytes.Buffer
 	names := []string{"trivy"}
 	opts := toolsInstallOptions{wanted: map[string]string{"trivy": "0.68.0"}}
-	writeInstallPlan(&out, names, false, present(context.Background(), names, opts), opts)
+	writeInstallPlan(&out, names, false, present(names, opts), opts)
 
 	got := out.String()
 	if !strings.Contains(got, "0.68.0") {
@@ -643,29 +854,163 @@ func TestInstallPlanSaysHowWellItCanVerify(t *testing.T) {
 	}
 }
 
-func TestPlanVerifyReportsTheWeakestHonestClaim(t *testing.T) {
-	key := tools.PlatformKey()
-	cases := []struct {
-		name string
-		spec tools.InstallSpec
-		want string
-	}{
-		{"recorded sha", tools.InstallSpec{Assets: map[string]tools.Asset{key: {SHA256: "abc"}}}, "sha256"},
-		{"recorded sha and a signature",
-			tools.InstallSpec{Assets: map[string]tools.Asset{key: {SHA256: "abc"}}, Cosign: &tools.CosignSpec{}},
-			"sha256 + cosign"},
-		{"upstream signature",
-			tools.InstallSpec{Assets: map[string]tools.Asset{key: {}}, Cosign: &tools.CosignSpec{}},
-			"upstream cosign"},
-		{"upstream checksums only",
-			tools.InstallSpec{Assets: map[string]tools.Asset{key: {}}, ChecksumsURLTemplate: "u"},
-			"upstream sha256"},
-		{"nothing published", tools.InstallSpec{Assets: map[string]tools.Asset{key: {}}}, "unverified"},
-	}
-	for _, tc := range cases {
-		if got := planVerify(tc.spec); got != tc.want {
-			t.Errorf("%s: planVerify = %q, want %q", tc.name, got, tc.want)
+// --version and the config's pin reach every install method's row, with the check that version
+// gets. A row showing the pinned version would describe an install that is not the one about to run.
+func TestInstallPlanShowsTheRequestedVersionForEveryMethod(t *testing.T) {
+	stubDetect(t, nil)
+	names := []string{"govulncheck", "retire", "semgrep"}
+	opts := toolsInstallOptions{wanted: map[string]string{
+		"semgrep": "1.100.0", "govulncheck": "v1.5.0", "retire": "5.0.0",
+	}}
+	var out bytes.Buffer
+	writeInstallPlan(&out, names, false, present(names, opts), opts)
+
+	rows := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			rows[f[0]] = line
 		}
+	}
+	for name, want := range map[string][]string{
+		"semgrep":     {"1.100.0", tools.CheckNone},
+		"retire":      {"5.0.0", tools.CheckNone},
+		"govulncheck": {"1.5.0", tools.CheckGoSumDB},
+	} {
+		for _, w := range want {
+			if !strings.Contains(rows[name], w) {
+				t.Errorf("%s row lacks %q:\n%s", name, w, out.String())
+			}
+		}
+	}
+	if strings.Contains(out.String(), tools.PythonVersion("semgrep")) {
+		t.Errorf("the plan shows the pinned semgrep for an install of another version:\n%s", out.String())
+	}
+}
+
+// "Already at" is the install record, the test the install applies before leaving a tool alone. A
+// copy on PATH at the pinned version that Draugr did not install is still work: the install
+// fetches Draugr's own, so the plan has to say it will.
+func TestInstallPlanReadsTheRecordNotThePath(t *testing.T) {
+	pinned, _ := tools.Spec("trivy")
+	prior := detectTool
+	t.Cleanup(func() { detectTool = prior })
+	detectTool = func(_ context.Context, tool tools.Tool) tools.Status {
+		return tools.Status{Tool: tool, Found: true, Version: pinned.Version, Path: "/usr/bin/" + tool.Binary}
+	}
+	stubRecorded(t, map[string]string{"gitleaks": tools.PinnedVersion("gitleaks")})
+
+	names := []string{"trivy", "gitleaks"}
+	have := present(names, toolsInstallOptions{})
+	if _, ok := have["trivy"]; ok {
+		t.Error("a trivy on PATH that Draugr did not install was called current")
+	}
+	if _, ok := have["gitleaks"]; !ok {
+		t.Error("a recorded, unchanged gitleaks was not called current")
+	}
+}
+
+// The real record, not a stub: currentTool reads the manifest under the home directory.
+func TestCurrentToolReadsDraugrsOwnDirectory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if _, ok := currentTool("trivy", ""); ok {
+		t.Error("an empty home directory has nothing current")
+	}
+}
+
+// A tool Draugr runs and cannot provision is refused with that reason, rather than planned and, when
+// it was on PATH, counted as current by a command that can never install it.
+func TestToolsInstallRefusesAToolItDoesNotProvision(t *testing.T) {
+	stubDetect(t, map[string]string{"kubectl": "1.31.0"})
+	var out bytes.Buffer
+	err := runToolsInstall(&out, nil, []string{"kubectl"}, false, toolsInstallOptions{dryRun: true},
+		func(string) (tools.Installed, error) { return tools.Installed{}, nil })
+	want := "cannot install \"kubectl\": Draugr runs it and does not provision it. " +
+		"Run `draugr doctor` to see where to get it\ninstallable: "
+	if err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("err = %v, want a refusal starting %q", err, want)
+	}
+	err = checkInstallable([]string{"kubectl", "git"})
+	if err == nil || !strings.Contains(err.Error(), "Draugr runs them and does not provision them. "+
+		"Run `draugr doctor` to see where to get them") {
+		t.Errorf("err = %v, want the plural", err)
+	}
+	if strings.Contains(out.String(), "already current") {
+		t.Errorf("kubectl was planned:\n%s", out.String())
+	}
+}
+
+// KICS runs from its image, which `draugr tools install` does not pull, so asking for it says so
+// and names the command that does, with the digest a scan runs.
+func TestToolsInstallNamesThePullForAnImageTool(t *testing.T) {
+	err := checkInstallable([]string{"kics"})
+	want := "cannot install \"kics\": Draugr runs it and does not provision it. Run `draugr doctor` to see " +
+		"where to get it. kics runs from its image, which `draugr tools install` does not pull; pull it " +
+		"with `docker pull " + tools.KICSImage + "`\ninstallable: "
+	if err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("err = %v\nwant a refusal starting %q", err, want)
+	}
+	if got := pullAdvice([]string{"kubectl", "git"}); got != "" {
+		t.Errorf("pull advice for tools on PATH = %q", got)
+	}
+}
+
+// doctor, for a descriptor that turns KICS on, requires Docker and the image and names the pull
+// where the image is missing, though both were optional in the inventory.
+func TestDoctorRequiresTheKICSImageWhenADescriptorTurnsItOn(t *testing.T) {
+	path := writeSaga(t, `project: p
+config:
+  controls:
+    iac:
+      enabled: true
+      kics: { enabled: true }
+components:
+  - name: api
+    repositories: [{ url: https://example.com/api.git }]
+`)
+	present := map[string]string{"docker": "27.3.1", "git": "2.55.0", "trivy": tools.PinnedVersion("trivy")}
+	stubDetect(t, present)
+	var out bytes.Buffer
+	err := runDoctor(context.Background(), &out, builtins.Registry(), path, doctorRun{}, detectTool,
+		func(context.Context) (string, error) { return "9.9.9", nil })
+	if err == nil || !strings.Contains(out.String(), "kics    ✗ missing") ||
+		!strings.Contains(out.String(), "install: needs Docker, then `docker pull "+tools.KICSImage+"`") {
+		t.Errorf("err %v, output:\n%s", err, out.String())
+	}
+
+	present["kics"] = tools.KICSVersion
+	stubDetect(t, present)
+	out.Reset()
+	if err := runDoctor(context.Background(), &out, builtins.Registry(), path, doctorRun{}, detectTool,
+		func(context.Context) (string, error) { return "9.9.9", nil }); err != nil || !strings.Contains(out.String(), "kics    ✓ found") {
+		t.Errorf("with the image: err %v, output:\n%s", err, out.String())
+	}
+}
+
+// A descriptor that turns KICS on, installed from with --saga, says the image is not pulled and how
+// to pull it, beside the tools it installs.
+func TestToolsInstallForADescriptorNamesThePull(t *testing.T) {
+	stubDetect(t, map[string]string{"docker": "27.3.1", "git": "2.55.0"})
+	path := writeSaga(t, `project: p
+config:
+  controls:
+    iac:
+      enabled: true
+      kics: { enabled: true }
+components:
+  - name: api
+    repositories: [{ url: https://example.com/api.git }]
+`)
+	var out bytes.Buffer
+	names, all, err := installNames(&out, nil, toolsInstallOptions{saga: path})
+	if err != nil || all {
+		t.Fatalf("names %v, all %v, err %v", names, all, err)
+	}
+	if !slices.Contains(names, "trivy") || slices.Contains(names, "kics") {
+		t.Errorf("names = %v, want trivy and not kics", names)
+	}
+	if !strings.Contains(out.String(), `needs "kics", which Draugr cannot provision. Install it separately`) ||
+		!strings.Contains(out.String(), "pull it with `docker pull "+tools.KICSImage+"`") {
+		t.Errorf("output does not name the pull:\n%s (names %v)", out.String(), names)
 	}
 }
 
@@ -846,7 +1191,7 @@ func TestARealDownloadStillAsks(t *testing.T) {
 	}
 }
 
-// `draugr tools install` with no arguments means "everything this host can have". A tool whose
+// `draugr tools install --all` means "everything this host can have". A tool whose
 // runtime is not on the machine is not something the command was asked for and failed to do, and
 // refusing the batch over it fails nine installs to report a tenth, usually a scanner the
 // descriptor never names.
@@ -925,6 +1270,9 @@ func TestToolsOutdatedJSONFailsWhenAnUpstreamCouldNotBeAsked(t *testing.T) {
 	if err == nil {
 		t.Fatal("every upstream unreachable and the exit code said success")
 	}
+	if !strings.HasSuffix(err.Error(), " tools could not be compared") {
+		t.Errorf("err = %v, want a count that agrees with its noun", err)
+	}
 	// The rows are written even so, because a pipeline wants both the reasons and the failure.
 	var rows []struct {
 		Tool   string `json:"tool"`
@@ -950,6 +1298,82 @@ func TestToolsOutdatedJSONFailsWhenAnUpstreamCouldNotBeAsked(t *testing.T) {
 }
 
 // unreachableClient answers every request with a failure, whatever the URL.
+// The command beside a tool that is behind installs the upstream's version. Without --version it
+// installs the pin, which is the version the row reports as behind.
+func TestToolsOutdatedSuggestsTheUpstreamVersion(t *testing.T) {
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/aquasecurity/trivy/releases/latest" {
+			return &http.Response{StatusCode: http.StatusFound, Request: r, Body: http.NoBody,
+				Header: http.Header{"Location": {"https://github.com/aquasecurity/trivy/releases/tag/v99.1.0"}}}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(`{"message":"not this one"}`)), Request: r}, nil
+	})}
+	var out bytes.Buffer
+	_ = runToolsOutdated(context.Background(), &out, false, client) // the other upstreams answer nothing usable
+	if !strings.Contains(out.String(), "draugr tools install trivy --version 99.1.0") {
+		t.Errorf("the hint does not install the upstream's version:\n%s", out.String())
+	}
+}
+
+// govulncheck at its own pin and built with a Go older than the newest stable one is behind, and
+// the row names both Go releases and the command that builds with the newer one.
+func TestToolsOutdatedNamesTheGoAGoBuiltToolIsBuiltWith(t *testing.T) {
+	pinned, pinnedGo := tools.PinnedVersion("govulncheck"), tools.GoToolchain("govulncheck")
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"message":"not this one"}`
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/golang/vuln/tags"):
+			body = `[{"name":"v` + pinned + `"}]`
+		case r.URL.Host == "go.dev":
+			body = `[{"version":"go1.99.1","stable":true}]`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	var out bytes.Buffer
+	_ = runToolsOutdated(context.Background(), &out, false, client) // the other upstreams answer nothing usable
+	for _, want := range []string{
+		pinned + " · " + pinnedGo, pinned + " · go1.99.1",
+		"GOTOOLCHAIN=go1.99.1 draugr tools install govulncheck --force",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the table does not say %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	_ = runToolsOutdated(context.Background(), &out, true, client)
+	var rows []struct {
+		Tool     string `json:"tool"`
+		PinnedGo string `json:"pinnedGo"`
+		LatestGo string `json:"latestGo"`
+		Behind   bool   `json:"behind"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Tool == "govulncheck" && (r.PinnedGo != pinnedGo || r.LatestGo != "go1.99.1" || !r.Behind) {
+			t.Errorf("govulncheck row = %+v", r)
+		}
+	}
+}
+
+// Both halves moved, the tool's release and the Go minor: the command names both, and --version
+// makes --force unnecessary. A Go patch release beside a new tool release is not named, because it
+// loads the same modules.
+func TestOutdatedInstallWithBothHalvesMoved(t *testing.T) {
+	d := tools.Drift{Tool: "govulncheck", Pinned: "1.9.0", Latest: "1.10.0", PinnedGo: "go1.27.3", LatestGo: "go1.28.0"}
+	if got, want := outdatedInstall(d), "GOTOOLCHAIN=go1.28.0 draugr tools install govulncheck --version 1.10.0"; got != want {
+		t.Errorf("outdatedInstall = %q, want %q", got, want)
+	}
+	d.LatestGo = "go1.27.4"
+	if got, want := outdatedInstall(d), "draugr tools install govulncheck --version 1.10.0"; got != want {
+		t.Errorf("outdatedInstall with a Go patch = %q, want %q", got, want)
+	}
+}
+
 func unreachableClient() *http.Client {
 	return &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("no route to host")
@@ -1032,30 +1456,6 @@ func TestTheWholeCatalogIsAskedFor(t *testing.T) {
 	}
 }
 
-// TestNoDescriptorSaysWhatToDoRatherThanGuessing. The two wrong answers are a dozen silent
-// downloads and an empty success, and both look like the command worked.
-func TestNoDescriptorSaysWhatToDoRatherThanGuessing(t *testing.T) {
-	prior, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(prior) })
-
-	var out bytes.Buffer
-	_, _, err = installNames(&out, nil, toolsInstallOptions{})
-	if err == nil {
-		t.Fatal("a directory saying nothing about scanners was answered with a guess")
-	}
-	for _, want := range []string{"draugr init", "--all", "draugr tools install trivy"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the error does not offer %q:\n%v", want, err)
-		}
-	}
-}
-
 // TestAnExplicitRequestIsUnchanged. Naming tools, or naming a descriptor, already said what was
 // wanted, and reading the directory over the top of that would be the tool not listening.
 func TestAnExplicitRequestIsUnchanged(t *testing.T) {
@@ -1068,5 +1468,73 @@ func TestAnExplicitRequestIsUnchanged(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "draugr.saga.yaml") {
 		t.Errorf("it read the directory over an explicit request:\n%s", out.String())
+	}
+}
+
+// The KICS image and the Go that builds Draugr are rows of their own. Neither is something a user
+// installs, so the row says it comes with a release rather than offering an install command, and
+// the KICS row shows enough of each digest to tell them apart while the JSON carries the whole.
+func TestToolsOutdatedReportsTheKICSImageAndTheBuildGo(t *testing.T) {
+	const newDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"message":"not this one"}`
+		switch {
+		case r.URL.Path == "/Checkmarx/kics/releases/latest":
+			return &http.Response{StatusCode: http.StatusFound, Request: r, Body: http.NoBody,
+				Header: http.Header{"Location": {"https://github.com/Checkmarx/kics/releases/tag/v9.9.9"}}}, nil
+		case r.URL.Host == "hub.docker.com":
+			body = `{"name":"v9.9.9","digest":"` + newDigest + `"}`
+		case r.URL.Host == "go.dev":
+			body = `[{"version":"` + tools.BuildGo + `1","stable":true}]`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	var out bytes.Buffer
+	_ = runToolsOutdated(context.Background(), &out, false, client) // the other upstreams answer nothing usable
+	for _, want := range []string{
+		"9.9.9 · sha256:0123456789ab",
+		strings.TrimPrefix(tools.BuildGo, "go") + "1",
+		"comes with a Draugr release",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the table does not say %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "draugr tools install kics") || strings.Contains(out.String(), "draugr tools install go ") {
+		t.Errorf("the table offers to install a pin nothing installs:\n%s", out.String())
+	}
+
+	out.Reset()
+	_ = runToolsOutdated(context.Background(), &out, true, client)
+	var rows []struct {
+		Tool         string `json:"tool"`
+		Pinned       string `json:"pinned"`
+		Latest       string `json:"latest"`
+		PinnedDigest string `json:"pinnedDigest"`
+		LatestDigest string `json:"latestDigest"`
+		Behind       bool   `json:"behind"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, r := range rows {
+		switch r.Tool {
+		case tools.KICSRow:
+			seen++
+			if r.Pinned != tools.KICSVersion || r.Latest != "9.9.9" || r.LatestDigest != newDigest ||
+				!strings.HasSuffix(tools.KICSImage, "@"+r.PinnedDigest) || !r.Behind {
+				t.Errorf("kics row = %+v", r)
+			}
+		case tools.GoRow:
+			seen++
+			if "go"+r.Pinned != tools.BuildGo || "go"+r.Latest != tools.BuildGo+"1" || !r.Behind {
+				t.Errorf("go row = %+v", r)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Errorf("%d of the kics and go rows in the JSON:\n%s", seen, out.String())
 	}
 }

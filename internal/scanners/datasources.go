@@ -1,6 +1,10 @@
 package scanners
 
-import "github.com/draugr-dev/draugr/pkg/plugin"
+import (
+	"slices"
+
+	"github.com/draugr-dev/draugr/pkg/plugin"
+)
 
 // The reference data each tool reads, declared once and shared by the scanners that run the same
 // tool. Four Trivy-backed scanners pull one database; two Grype-backed scanners pull another.
@@ -18,6 +22,16 @@ var (
 		Hosts: []string{"mirror.gcr.io", "ghcr.io"},
 		Local: "--skip-db-update, which Draugr passes when offline",
 	}}
+	// Trivy's image scan also asks Google's credential helper for a registry token, for an image in
+	// gcr.io, *.gcr.io or *-docker.pkg.dev, other than mirror.gcr.io, and the helper tries the
+	// machine's metadata server. Listed
+	// where an allowlist is written rather than declared as an effect: it reaches no third party and
+	// nothing about the image leaves the machine, so it is no consequence for the target.
+	trivyImageData = append(slices.Clone(trivyData), plugin.DataSource{
+		Name:    "Google registry credentials, for an image in gcr.io or *-docker.pkg.dev",
+		Hosts:   []string{"169.254.169.254"},
+		PerScan: true,
+	})
 	// Misconfiguration checks, published as an OCI bundle. Trivy falls back to the checks compiled
 	// into the binary when it cannot fetch one.
 	trivyChecksData = []plugin.DataSource{{
@@ -30,9 +44,19 @@ var (
 		Hosts: []string{"grype.anchore.io"},
 		Local: "GRYPE_DB_AUTO_UPDATE=false with a populated cache",
 	}}
+	// OSV publishes one archive per ecosystem, and OSV-Scanner downloads the ones the packages it
+	// read belong to. Draugr runs every scan with --offline, so nothing else is contacted, and the
+	// download is asked for only once per ecosystem per run (see osvDatabases).
+	osvScannerData = []plugin.DataSource{{
+		Name:       "vulnerability database, one archive per ecosystem",
+		Hosts:      []string{"osv-vulnerabilities.storage.googleapis.com"},
+		Local:      "the archives under OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY, ~/.draugr/data/osv-scanner unless set; every scan runs --offline",
+		OnFirstUse: true,
+	}}
 	nucleiData = []plugin.DataSource{{
-		Name:  "template set",
-		Hosts: []string{"github.com"},
+		Name: "template set",
+		// The update also asks api.github.com and api.pdtm.sh, read from a trace of -update-templates.
+		Hosts: []string{"github.com", "api.github.com", "api.pdtm.sh"},
 		Local: "a populated template directory; nuclei reads it without asking",
 	}}
 	retireJSData = []plugin.DataSource{{
@@ -46,7 +70,7 @@ var (
 	govulncheckData = []plugin.DataSource{{
 		Name:    "vulnerability database",
 		Hosts:   []string{"vuln.go.dev"},
-		Local:   "draugr feeds update govulndb, checked before each scan and passed as -db file://<dir>",
+		Local:   "draugr feeds update govulndb, checked before each scan, fetched again when stale, and passed as -db file://<dir>",
 		PerScan: true,
 	}}
 	semgrepData = []plugin.DataSource{{

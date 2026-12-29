@@ -1,4 +1,159 @@
 {
+  "actions": [
+    {
+      "clears": 2,
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "services/api/deploy/aws.env",
+          "repository": "./monorepo-paths"
+        },
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "services/web/deploy/aws.env",
+          "repository": "./monorepo-paths"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "services/api/deploy/aws.env:1",
+        "services/web/deploy/aws.env:1"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "npm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "662be2b5a2681630",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 15,
+          "path": "services/api/package-lock.json",
+          "repository": "./monorepo-paths"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "services/api/package-lock.json:15"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "693b562c7885d3b1",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 4,
+          "path": "services/api/src/index.js",
+          "repository": "./monorepo-paths"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "draugr-fixture-eval"
+      ],
+      "severity": "high",
+      "title": "Fix “eval runs its argument as code”",
+      "where": [
+        "services/api/src/index.js:4"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "web",
+      "control": "sca",
+      "ecosystem": "npm",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "1.2.6"
+      ],
+      "from": "1.2.5",
+      "id": "e09d61a37363c152",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "lockfile",
+          "line": 15,
+          "path": "services/web/package-lock.json",
+          "repository": "./monorepo-paths"
+        }
+      ],
+      "package": "minimist",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-44906"
+      ],
+      "severity": "high",
+      "target": "1.2.6",
+      "title": "Upgrade minimist 1.2.5",
+      "versioning": "npm",
+      "where": [
+        "services/web/package-lock.json:15"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "web",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "5b84e7848c982efb",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 4,
+          "path": "services/web/src/index.js",
+          "repository": "./monorepo-paths"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "draugr-fixture-eval"
+      ],
+      "severity": "high",
+      "title": "Fix “eval runs its argument as code”",
+      "where": [
+        "services/web/src/index.js:4"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "web": {}
+  },
   "controls": [
     {
       "errors": 2,
@@ -64,10 +219,16 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
+    "distinct": 5,
     "p1": 6,
     "p2": 0,
     "p3": 0,
@@ -81,6 +242,15 @@
     {
       "revision": "<cleared>",
       "url": "./monorepo-paths"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -108,7 +278,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 6,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 6
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "web"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./monorepo-paths"
+    }
+  ],
   "verdict": "fail"
 }

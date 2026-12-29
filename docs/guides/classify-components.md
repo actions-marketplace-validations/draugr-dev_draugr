@@ -44,22 +44,56 @@ Component: web
   → web: exposure=public, criticality=critical
 ```
 
+On a descriptor written by `draugr init --per-deployable`, a line under each component's name says
+what deploys it, such as `Deployed by Compose service worker`.
+
 ## The ladders
 
 Both are fixed ladders (an organization can redefine the meaning; the levels stay stable):
 
 | `exposure` | meaning | | `criticality` | meaning |
 |------------|---------|-|---------------|---------|
-| `public` | internet-facing, no auth | | `critical` | failure causes outage / data loss |
-| `authenticated` | internet-facing, behind auth | | `important` | degraded, no immediate outage |
-| `internal` | reachable within the environment | | `supporting` | limited operational impact |
-| `restricted` | namespace- / network-policy-scoped | | | |
+| `public` | anyone on the internet, no sign-in | | `critical` | an outage or data loss for the business |
+| `authenticated` | on the internet, behind a login | | `important` | degraded service, but no outage |
+| `internal` | only from inside your network or VPN | | `supporting` | limited impact, easily worked around |
+| `restricted` | inside your network and locked down further, an allowlist, a private link, its own segment | | | |
 
-**`criticality: critical` is not `severity: critical`.** This ladder describes the *component*, how
-much the organization depends on it. Severity describes a *flaw*, and a scanner assigns it: how
+**`criticality: critical` is not `severity: critical`.** This ladder describes the *component*, the
+business impact if it fails. Severity describes a *flaw*, and a scanner assigns it: how
 much harm it could cause if it were exploited. A component you mark `critical` will still carry
 low-severity findings, and both words appear on the same finding. See
 [prioritization](../concepts/prioritization.md) for the tables where the two meet.
+
+## Libraries
+
+A library has no deployment of its own, so its `exposure` and `criticality` come from where it is
+used. Left undeclared, a library is ranked as `public` and `critical` like any other component,
+which is the cautious answer for one nobody has looked at.
+
+- A library used inside public services keeps `exposure: public`, because a flaw in it is reachable
+  the way a flaw in those services is.
+- A library only a build tool uses can declare `exposure: internal`, on its owner's say-so, written
+  in the descriptor where review sees it.
+
+Pick `criticality` the same way, from the most critical component that uses the library.
+
+```yaml
+components:
+  - name: pricing             # a library the public checkout service imports
+    exposure: public
+    criticality: critical
+    repositories:
+      - url: https://github.com/acme/pricing.git
+  - name: changelog-parser    # a library only the release tooling uses
+    exposure: internal        # its owner's call, seen in review
+    criticality: important
+    repositories:
+      - url: https://github.com/acme/changelog-parser.git
+```
+
+Declaring a lower `exposure` or `criticality` moves the library's findings down, so a high-severity
+flaw that ranks P1 in `pricing` ranks P3 in `changelog-parser`. That is why the lower level is a
+reviewed declaration in the descriptor rather than a default.
 
 ## By hand, or from discovery
 

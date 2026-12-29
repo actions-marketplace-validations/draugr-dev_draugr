@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -301,7 +302,8 @@ func TestRenderJSONReportsWhereTheTimeWent(t *testing.T) {
 			"sca":  61*time.Second + 200*time.Millisecond,
 			"sast": 4 * time.Second,
 		},
-		ToolWaits: map[string]time.Duration{"trivy": 51 * time.Second},
+		ToolWaits:  map[string]time.Duration{"trivy": 51 * time.Second},
+		OrderWaits: map[string]time.Duration{"trivy-license": 7 * time.Second},
 	}
 	var buf bytes.Buffer
 	if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
@@ -309,9 +311,10 @@ func TestRenderJSONReportsWhereTheTimeWent(t *testing.T) {
 	}
 	var doc struct {
 		Stats struct {
-			DurationMs  int64            `json:"durationMs"`
-			ByControlMs map[string]int64 `json:"byControlMs"`
-			ToolWaitsMs map[string]int64 `json:"toolWaitsMs"`
+			DurationMs   int64            `json:"durationMs"`
+			ByControlMs  map[string]int64 `json:"byControlMs"`
+			ToolWaitsMs  map[string]int64 `json:"toolWaitsMs"`
+			OrderWaitsMs map[string]int64 `json:"orderWaitsMs"`
 		} `json:"stats"`
 	}
 	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
@@ -331,6 +334,70 @@ func TestRenderJSONReportsWhereTheTimeWent(t *testing.T) {
 	// contended one.
 	if got := doc.Stats.ToolWaitsMs["trivy"]; got != 51_000 {
 		t.Errorf("toolWaitsMs[trivy] = %d, want 51000", got)
+	}
+	// An ordering wait is reported beside the cache waits and never among them, which the console
+	// words as contention for the named tool's own cache.
+	if got := doc.Stats.OrderWaitsMs["trivy-license"]; got != 7_000 {
+		t.Errorf("orderWaitsMs[trivy-license] = %d, want 7000", got)
+	}
+	if _, ok := doc.Stats.ToolWaitsMs["trivy-license"]; ok {
+		t.Errorf("toolWaitsMs holds the ordering wait: %v", doc.Stats.ToolWaitsMs)
+	}
+}
+
+// The largest tool process is what says a run came close to the machine's memory, and the
+// document is what CI keeps of the run.
+func TestRenderJSONReportsThePeakToolMemory(t *testing.T) {
+	run := sampleRun()
+	run.Stats = engine.Stats{Jobs: 2, Scans: 2, Concurrency: 2, PeakToolMemory: 6 << 30}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Stats struct {
+			PeakToolMemoryBytes uint64 `json:"peakToolMemoryBytes"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("not JSON: %v", err)
+	}
+	if doc.Stats.PeakToolMemoryBytes != 6<<30 {
+		t.Errorf("peakToolMemoryBytes = %d, want %d", doc.Stats.PeakToolMemoryBytes, uint64(6<<30))
+	}
+}
+
+// Draugr's own peak is written beside the tools', and each job that ran a tool with its own, so a
+// run whose memory went to Draugr reads differently from one whose memory went to a tool.
+func TestRenderJSONReportsDraugrsOwnAndEachJobsMemory(t *testing.T) {
+	run := sampleRun()
+	run.Stats = engine.Stats{Jobs: 2, Scans: 2, Concurrency: 2, PeakToolMemory: 6 << 30, PeakOwnMemory: 27 << 30,
+		JobMemory: []engine.JobMemory{
+			{Scanner: "gitleaks", Control: "secrets", Component: "api", Kind: "repository", Target: "https://example.com/api.git", PeakBytes: 6 << 30},
+			{Scanner: "trivy", Control: "images", Kind: "image", Target: "app:1", PeakBytes: 1 << 30},
+		}}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Stats struct {
+			PeakDraugrMemoryBytes uint64      `json:"peakDraugrMemoryBytes"`
+			JobMemory             []jobMemory `json:"jobMemory"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("not JSON: %v", err)
+	}
+	if doc.Stats.PeakDraugrMemoryBytes != 27<<30 {
+		t.Errorf("peakDraugrMemoryBytes = %d", doc.Stats.PeakDraugrMemoryBytes)
+	}
+	want := []jobMemory{
+		{Scanner: "gitleaks", Control: "secrets", Component: "api", Kind: "repository", Target: "https://example.com/api.git", PeakBytes: 6 << 30},
+		{Scanner: "trivy", Control: "images", Kind: "image", Target: "app:1", PeakBytes: 1 << 30},
+	}
+	if !slices.Equal(doc.Stats.JobMemory, want) {
+		t.Errorf("jobMemory = %+v\nwant %+v", doc.Stats.JobMemory, want)
 	}
 }
 
@@ -376,7 +443,7 @@ func TestUnrecordedTimingsAreAbsentRatherThanZero(t *testing.T) {
 	if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"durationMs", "byControlMs", "toolWaitsMs"} {
+	for _, key := range []string{"durationMs", "byControlMs", "toolWaitsMs", "peakToolMemoryBytes", "peakDraugrMemoryBytes", "jobMemory"} {
 		if strings.Contains(buf.String(), key) {
 			t.Errorf("%s present with nothing recorded:\n%s", key, buf.String())
 		}
@@ -589,7 +656,7 @@ func TestJSONOmitsTheCaveatsWhenThereAreNone(t *testing.T) {
 	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, verdict, ""); err != nil {
 		t.Fatalf("RenderJSON: %v", err)
 	}
-	for _, absent := range []string{"scanErrors", "notMeasured", "dependencyFiles"} {
+	for _, absent := range []string{"scanErrors", "notMeasured", "dependencyFiles", "notChecked", "unboundImports"} {
 		if strings.Contains(buf.String(), absent) {
 			t.Errorf("a complete run must not carry %q:\n%s", absent, buf.String())
 		}
@@ -599,14 +666,14 @@ func TestJSONOmitsTheCaveatsWhenThereAreNone(t *testing.T) {
 // The skip travels too, naming what could not be answered and for which component.
 func TestJSONCarriesWhatWasNotMeasured(t *testing.T) {
 	run := engine.Result{
-		Controls: map[string]plugin.ControlResult{"infrastructure": {Report: sarif.Report{}}},
+		Controls: map[string]plugin.ControlResult{"kubernetes": {Report: sarif.Report{}}},
 		Skipped: []engine.SkippedJob{{
-			Control: "infrastructure", Scanner: "kube-bench-job", Component: "team-a",
+			Control: "kubernetes", Scanner: "kube-bench-job", Component: "team-a",
 			Reason: "audits the whole cluster and cannot be narrowed to namespace team-a",
 		}},
 	}
 	verdict := norn.Result{Verdict: norn.Pass, Controls: []norn.ControlOutcome{
-		{Control: "infrastructure", Verdict: norn.Pass},
+		{Control: "kubernetes", Verdict: norn.Pass},
 	}}
 	var buf bytes.Buffer
 	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, verdict, ""); err != nil {
@@ -794,6 +861,26 @@ func TestTheDefaultGateIsWrittenOutRatherThanLeftBlank(t *testing.T) {
 	}
 }
 
+// A run the gate on new findings judged keeps the whole run's outcome against its own gate, which
+// the top-level verdict no longer states; any other run writes no such key, since its verdict is
+// that outcome.
+func TestTheWholeRunsOutcomeIsKeptBesideAJudgedVerdict(t *testing.T) {
+	judged, err := json.Marshal(describeGate(&Gate{FailOnNew: "P2", New: &NewFindings{}, WholeRun: norn.Fail}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(judged, []byte(`"wholeRun":"fail"`)) {
+		t.Errorf("gate = %s, want wholeRun: fail", judged)
+	}
+	plain, err := json.Marshal(describeGate(&Gate{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(plain, []byte("wholeRun")) {
+		t.Errorf("gate = %s, want no wholeRun on a run judged on all its findings", plain)
+	}
+}
+
 func TestAGateNobodyStatedIsAbsentRatherThanDefaulted(t *testing.T) {
 	if got := describeGate(nil); got != nil {
 		t.Errorf("describeGate(nil) = %+v, want nil", got)
@@ -818,7 +905,7 @@ func TestPrioritiesCountWhatTheGateJudges(t *testing.T) {
 			{RuleID: "CVE-1", Level: sarif.LevelError, Priority: "P1"},
 			// Excused. Still in the report with its reason, and not work.
 			{RuleID: "CVE-2", Level: sarif.LevelError, Priority: "P1", Suppression: &sarif.Suppression{
-				Kind: "external", Justification: "a documentation example", AcceptedBy: "someone@example.test",
+				Kind: "external", Justification: "a documentation example",
 			}},
 			// The other matcher's copy of CVE-1. Not work either, and not a suppression: it is
 			// already in the number above under the first tool's rule id.
@@ -857,7 +944,8 @@ func TestAnExcusedFindingStaysInTheListAndSaysWhy(t *testing.T) {
 	run := engine.Result{Controls: map[string]plugin.ControlResult{
 		"secrets": {Control: "secrets", Report: sarif.Report{Results: []sarif.Result{
 			{RuleID: "github-pat", Level: sarif.LevelError, Priority: "P1", Suppression: &sarif.Suppression{
-				Kind: "external", Justification: "a documentation example", AcceptedBy: "someone@example.test",
+				Kind: "external", Justification: "a documentation example", Origin: sarif.OriginSaga,
+				Source: "draugr.saga.yaml", Line: 14,
 			}},
 		}}},
 	}}
@@ -867,11 +955,8 @@ func TestAnExcusedFindingStaysInTheListAndSaysWhy(t *testing.T) {
 	}
 	var doc struct {
 		Findings []struct {
-			RuleID     string `json:"ruleId"`
-			Suppressed *struct {
-				Justification string `json:"justification"`
-				AcceptedBy    string `json:"acceptedBy"`
-			} `json:"suppressed"`
+			RuleID     string         `json:"ruleId"`
+			Suppressed map[string]any `json:"suppressed"`
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
@@ -884,8 +969,10 @@ func TestAnExcusedFindingStaysInTheListAndSaysWhy(t *testing.T) {
 	if got == nil {
 		t.Fatal("the excused finding is in the list and does not say it was excused")
 	}
-	if got.Justification == "" || got.AcceptedBy == "" {
-		t.Errorf("suppressed = %+v, want the reason and who accepted it", got)
+	// The reason, and the file and line that match the rule's entry in descriptor.exclusions, whose
+	// git history records who wrote it.
+	if got["justification"] != "a documentation example" || got["source"] != "draugr.saga.yaml" || got["line"] != float64(14) {
+		t.Errorf("suppressed = %+v, want the reason and where the rule is written", got)
 	}
 }
 
@@ -960,5 +1047,258 @@ func TestJSONCarriesTheDependencyFilesNoScanRead(t *testing.T) {
 	}
 	if web.Component != "web" || web.Read != 1 || len(web.Unread) != 0 {
 		t.Errorf("web = %+v", web)
+	}
+}
+
+// A file read in part is counted once: listed under unread and marked partly, and left out of read,
+// so read and unread together count the files. The engine counts it as read for the caveats.
+func TestJSONCountsAFileReadInPartOnce(t *testing.T) {
+	run := engine.Result{
+		Controls: map[string]plugin.ControlResult{"licenses": {Report: sarif.Report{}}},
+		Inputs: []engine.InputCoverage{{
+			Component: "native", Control: "licenses", Scanners: []string{"trivy-license"}, Read: 3,
+			Unread: []engine.UnreadInput{
+				{Repository: "native", Path: "Cargo.lock", Reason: "records no license for 1 package", Partly: true},
+				{Repository: "native", Path: "Gemfile.lock", Reason: "records no license for 1 package", Partly: true},
+				{Repository: "native", Path: "pyproject.toml", Reason: "no lockfile"},
+			},
+		}},
+	}
+	verdict := norn.Result{Verdict: norn.Pass, Controls: []norn.ControlOutcome{{Control: "licenses", Verdict: norn.Pass}}}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, verdict, ""); err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	var doc struct {
+		DependencyFiles []struct {
+			Read   int
+			Unread []struct {
+				Path   string
+				Partly bool
+			}
+		} `json:"dependencyFiles"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(doc.DependencyFiles) != 1 {
+		t.Fatalf("dependencyFiles = %+v", doc.DependencyFiles)
+	}
+	got := doc.DependencyFiles[0]
+	if got.Read != 1 || len(got.Unread) != 3 || !got.Unread[0].Partly || !got.Unread[1].Partly || got.Unread[2].Partly {
+		t.Errorf("dependencyFiles = %+v, want read 1 and the two files read in part marked partly", got)
+	}
+	if !strings.Contains(buf.String(), `"partly": true`) || strings.Count(buf.String(), `"partly"`) != 2 {
+		t.Errorf("partly should be written for a file read in part only:\n%s", buf.String())
+	}
+}
+
+// Each target's outcome reaches the document with the names a reader filters on, and a run that
+// planned none leaves the key out rather than printing an empty list.
+func TestRenderJSONCarriesTargets(t *testing.T) {
+	run := sampleRun()
+	run.Targets = []engine.TargetOutcome{
+		{Kind: "repository", Target: "https://github.com/acme/api@main", Status: engine.TargetReached, Components: []string{"api", "web"}},
+		{Kind: "repository", Target: "https://github.com/acme/api-archive@main", Status: engine.TargetFailed,
+			Detail: "trivy-fs: git clone: Repository not found", Components: []string{"api"}},
+	}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Targets []map[string]any `json:"targets"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"kind": "repository", "target": "https://github.com/acme/api@main", "status": "reached", "components": []any{"api", "web"}},
+		{"kind": "repository", "target": "https://github.com/acme/api-archive@main", "status": "failed",
+			"detail": "trivy-fs: git clone: Repository not found", "components": []any{"api"}},
+	}
+	if !reflect.DeepEqual(doc.Targets, want) {
+		t.Errorf("targets = %v, want %v", doc.Targets, want)
+	}
+
+	buf.Reset()
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, sampleRun(), sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), `"targets"`) {
+		t.Errorf("a run with no targets printed the key:\n%s", buf.String())
+	}
+}
+
+// A check the scan could not evaluate is named with its service and the reason, so a pipeline can
+// tell an unread check from a clean one.
+func TestRenderJSONCarriesUnreadChecks(t *testing.T) {
+	run := sampleRun()
+	run.UnreadChecks = []engine.UnreadChecks{
+		{Component: "api", Control: "cloud", Group: "compute",
+			Checks: []string{"compute_instance_public_ip"}, Reason: "denied compute.instances.list"},
+		// Every check of the service read in part: an empty list of unread ones, not null.
+		{Component: "web", Control: "cloud", Group: "efs",
+			PartlyRead: []string{"efs_encryption_at_rest_enabled"}, Reason: "denied elasticfilesystem:DescribeAccessPoints"},
+	}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		UnreadChecks []map[string]any `json:"unreadChecks"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"component": "api", "control": "cloud", "service": "compute",
+			"checks": []any{"compute_instance_public_ip"}, "reason": "denied compute.instances.list"},
+		{"component": "web", "control": "cloud", "service": "efs", "checks": []any{},
+			"partlyRead": []any{"efs_encryption_at_rest_enabled"}, "reason": "denied elasticfilesystem:DescribeAccessPoints"},
+	}
+	if !reflect.DeepEqual(doc.UnreadChecks, want) {
+		t.Errorf("unreadChecks = %v, want %v", doc.UnreadChecks, want)
+	}
+}
+
+// Each data refresh reaches the document, so the copy CI keeps can say what a slow run was waiting
+// on; a run that refreshed nothing writes no key.
+func TestDataRefreshReachesTheDocument(t *testing.T) {
+	render := func(rs []engine.DataRefresh) map[string]any {
+		t.Helper()
+		run := engine.Result{Stats: engine.Stats{Duration: 16 * time.Second, DataRefresh: rs}}
+		var buf bytes.Buffer
+		if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Stats map[string]any `json:"stats"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Stats
+	}
+	stats := render([]engine.DataRefresh{
+		{Scanner: "trivy", Data: []string{"vulnerability database"}, Took: 4340 * time.Millisecond},
+		{Scanner: "grype", Took: 2 * time.Second, Failed: true},
+	})
+	got, _ := json.Marshal(stats["dataRefresh"])
+	want := `[{"data":["vulnerability database"],"ms":4340,"scanner":"trivy"},{"failed":true,"ms":2000,"scanner":"grype"}]`
+	if string(got) != want {
+		t.Errorf("dataRefresh = %s\nwant %s", got, want)
+	}
+	if _, present := render(nil)["dataRefresh"]; present {
+		t.Error("a run that refreshed nothing wrote a dataRefresh key")
+	}
+}
+
+// Each data source reaches the document with the dates its tool reported, in UTC, and none it did
+// not; a run whose scanners report nothing writes no key.
+func TestScannerDataReachesTheDocument(t *testing.T) {
+	render := func(ds []engine.ScannerData) map[string]any {
+		t.Helper()
+		run := engine.Result{Stats: engine.Stats{Data: ds}}
+		var buf bytes.Buffer
+		if err := RenderJSON(&buf, saga.Release{Version: "1.0"}, run, sampleVerdict(), ""); err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	cdt := time.FixedZone("CDT", -5*3600)
+	doc := render([]engine.ScannerData{
+		{Tool: "trivy", DataState: plugin.DataState{Name: "vulnerability database", Version: "schema 2",
+			Published: time.Date(2026, 10, 10, 13, 59, 50, 0, cdt), Downloaded: time.Date(2026, 10, 11, 0, 2, 0, 0, time.UTC)}},
+		{Tool: "grype", DataState: plugin.DataState{Name: "vulnerability database", TooOld: "the database is too old"}},
+	})
+	got, _ := json.Marshal(doc["scannerData"])
+	want := `[{"data":"vulnerability database","downloaded":"2026-10-11T00:02:00Z","published":"2026-10-10T18:59:50Z","tool":"trivy","version":"schema 2"},` +
+		`{"data":"vulnerability database","tooOld":"the database is too old","tool":"grype"}]`
+	if string(got) != want {
+		t.Errorf("scannerData = %s\nwant %s", got, want)
+	}
+	if _, present := render(nil)["scannerData"]; present {
+		t.Error("a run whose scanners report nothing wrote a scannerData key")
+	}
+}
+
+// A lookup made during the run that did not answer is in report.json with why and how many packages it
+// was asked about, beside the datasets that answered, so a script reading it can tell the run from one
+// that never asked.
+func TestReportJSONRecordsALookupThatFailed(t *testing.T) {
+	run := prioritizedRun()
+	run.Consulted = []sarif.Consulted{
+		{Signal: "kev", AsOf: "2026-10-30", Entries: 1},
+		{Signal: "dependency-health", Entries: 1, Failed: "deps.dev: 503", Asked: 3},
+	}
+	var buf bytes.Buffer
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, run, sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Consulted []sarif.Consulted `json:"consulted"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(doc.Consulted, run.Consulted) {
+		t.Errorf("consulted = %+v, want %+v", doc.Consulted, run.Consulted)
+	}
+	if !strings.Contains(buf.String(), `"failed": "deps.dev: 503"`) || !strings.Contains(buf.String(), `"asked": 3`) {
+		t.Errorf("report.json does not spell the failure as results.sarif does:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := RenderJSON(&buf, saga.Release{Version: "1"}, prioritizedRun(), sampleVerdict(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), `"consulted"`) {
+		t.Error("a run that consulted nothing writes a consulted key")
+	}
+}
+
+// Where components share a file, priorities keeps each component's copy in its band and says how
+// many distinct findings they are. A suppressed copy is in neither.
+func TestSummarizePrioritiesCountsDistinctFindingsWhereFilesAreShared(t *testing.T) {
+	var results []sarif.Result
+	for _, c := range []struct{ component, priority string }{{"api", "P1"}, {"worker", "P3"}} {
+		for _, line := range []int{3, 9} {
+			results = append(results, sarif.Result{Tool: "gosec", RuleID: "G115", Level: sarif.LevelWarning,
+				Component: c.component, Priority: c.priority, Location: sarif.Location{URI: "shared/conv.go", StartLine: line}})
+		}
+	}
+	results = append(results, sarif.Result{Tool: "gosec", RuleID: "G115", Level: sarif.LevelWarning, Component: "cron",
+		Priority: "P2", Location: sarif.Location{URI: "shared/conv.go", StartLine: 20},
+		Suppression: &sarif.Suppression{Justification: "test"}})
+	run := engine.Result{Controls: map[string]plugin.ControlResult{"sast": {Report: sarif.Report{Results: results}}}}
+	counts, _, _ := summarizePriorities(run, "")
+	if counts == nil || counts.P1 != 2 || counts.P3 != 2 || counts.Distinct != 2 {
+		t.Fatalf("priorities = %+v, want 2 P1, 2 P3 and 2 distinct", counts)
+	}
+
+	single := engine.Result{Controls: map[string]plugin.ControlResult{"sast": {Report: sarif.Report{Results: results[:1]}}}}
+	if counts, _, _ := summarizePriorities(single, ""); counts == nil || counts.Distinct != 0 {
+		t.Errorf("priorities = %+v, want distinct left out where nothing is counted twice", counts)
+	}
+}
+
+// One advisory two components reach by two call paths, which govulncheck's message ends with, is one
+// distinct finding.
+func TestSummarizePrioritiesCountsOneAdvisoryWithTwoCallPathsOnce(t *testing.T) {
+	var results []sarif.Result
+	for component, path := range map[string]string{"scheduler": "main.main → http.Get", "admission": "webhook.serve → http.Do"} {
+		results = append(results, sarif.Result{Tool: "govulncheck", RuleID: "CVE-2025-22870", Level: sarif.LevelWarning, Priority: "P2",
+			Message:   "golang.org/x/net: proxy bypass (GO-2025-3503), reachable: " + path,
+			Component: component, Location: sarif.Location{URI: "go.mod", StartLine: 12},
+			Package: &sarif.Package{Name: "golang.org/x/net", Version: "v0.30.0", PURL: "pkg:golang/golang.org/x/net@v0.30.0"}})
+	}
+	run := engine.Result{Controls: map[string]plugin.ControlResult{"sca": {Report: sarif.Report{Results: results}}}}
+	if counts, _, _ := summarizePriorities(run, ""); counts == nil || counts.P2 != 2 || counts.Distinct != 1 {
+		t.Errorf("priorities = %+v, want 2 P2 and 1 distinct", counts)
 	}
 }

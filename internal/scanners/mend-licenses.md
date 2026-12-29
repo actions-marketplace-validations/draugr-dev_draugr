@@ -68,7 +68,8 @@ and telling you it did leaves the decision where the evidence is.
 
 Trivy also carries a license *category*, so it can flag a copyleft license a project never listed.
 Mend supplies none. This scanner therefore reports exactly the licenses named in
-`deny` and `warn`, and **nothing at all without a policy**.
+`deny` and `warn`, and **nothing at all without a policy**. A license Mend gives no SPDX id and no
+name for is `unknown`, so `deny: ["unknown"]` selects it here as it does under Trivy.
 
 That is a real difference between the two scanners on one control. A project running only this one
 and expecting category-based flagging would get silence, which is why it is stated here rather
@@ -86,6 +87,9 @@ Identical to [`mend-sca`](mend-sca.md), because it is the same upload: the resol
 inventory, names, versions, ecosystems, checksums, and the absolute paths on the scanning machine
 where they were found. See that document for Mend's published position on source code, and for
 what their privacy notice does and does not address.
+
+Under `--offline` (or `DRAUGR_OFFLINE`, or `offline: true`) this scanner is refused before anything
+is uploaded. [Air-gapped](../../docs/guides/air-gapped.md) names the scanners that run offline.
 
 ## Data
 

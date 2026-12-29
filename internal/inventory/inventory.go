@@ -1,5 +1,6 @@
 // Package inventory lists what a source tree holds that a control has something to say about:
-// dependency files, vendored JavaScript, infrastructure code, Dockerfiles and API documents.
+// dependency files, vendored JavaScript, infrastructure code, Dockerfiles, API documents, and SARIF
+// files another tool wrote, in the tree or from a CI step.
 //
 // It is what `draugr init` reads to decide what a descriptor enables. Dependency files come from
 // internal/manifests, so the files init proposes a scanner for are the files a scan later accounts
@@ -10,9 +11,7 @@ package inventory
 
 import (
 	"bytes"
-	"io"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -20,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/draugr-dev/draugr/internal/manifests"
+	"github.com/draugr-dev/draugr/internal/nonshipping"
 )
 
 // Tree is what a directory holds. Every path is slash-separated and relative to the root.
@@ -39,7 +39,7 @@ type Tree struct {
 	Go []string
 	// VendoredJS are JavaScript files committed as copies of a library rather than written here.
 	VendoredJS []string
-	// Terraform are the directories holding a .tf file.
+	// Terraform are the directories holding Terraform or OpenTofu code or variables.
 	Terraform []string
 	// Kubernetes are manifests outside a Helm chart.
 	Kubernetes []string
@@ -47,13 +47,36 @@ type Tree struct {
 	Helm []string
 	// Dockerfiles are the files an image is built from.
 	Dockerfiles []string
+	// CloudFormation are AWS CloudFormation templates.
+	CloudFormation []string
+	// AzureARM are Azure Resource Manager templates.
+	AzureARM []string
+	// TerraformPlans are Terraform plans written as JSON.
+	TerraformPlans []string
+	// Ansible are the entries that make a directory an Ansible project to Trivy: an ansible.cfg, an
+	// inventory, group_vars, host_vars, roles or playbooks, or a playbook.
+	Ansible []string
 	// OpenAPI are OpenAPI and Swagger documents.
 	OpenAPI []string
+	// Serves are the files that say the tree runs something reached over a network: a Dockerfile
+	// that exposes a port, a Kubernetes Service or Ingress, and a Compose file that publishes ports.
+	Serves []string
+	// Compose are the files Docker Compose reads by default name: compose.yaml, docker-compose.yml
+	// and their overrides. Listed by name only; `draugr init --per-deployable` reads their services.
+	Compose []string
 	// Parts are the directories below the root that hold their own dependency file or go.mod, the
 	// units a monorepo is made of. A JavaScript workspace member, a directory the root package.json
 	// or pnpm-workspace.yaml names, is not one by its package.json alone: the lockfile at the
 	// workspace root resolves it, so it stays with that root.
 	Parts []string
+	// NonShipping are the directories holding documentation, examples or tests, by the names
+	// internal/nonshipping lists, outermost only: `test/` and not `test/integration/testdata/` beneath
+	// it. A directory under vendor/ is someone else's and is left out.
+	NonShipping []string
+	// SARIF are the SARIF files another tool wrote that a descriptor could import: the ones in the
+	// tree, then the ones a CI step writes or uploads that the tree does not hold. Draugr's own output
+	// and files under NonShipping are left out.
+	SARIF []SARIF
 }
 
 // trivyUnread names the dependency files Trivy's filesystem scan does not parse and Grype's does.
@@ -69,6 +92,10 @@ const trivyPip = "requirements.txt"
 // unlike in manifests: a vendored Go module is not the project's, but a vendored jquery.js is
 // exactly the file retire.js exists to find.
 var skipDirs = []string{".git", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".tox", ".terraform"}
+
+// Skips reports whether a walk of a tree leaves out the directory called name, because it holds
+// installed copies of other people's code or tooling state.
+func Skips(name string) bool { return slices.Contains(skipDirs, name) }
 
 // versioned matches a library file named for its release: jquery-1.8.3.js, angular.1.2.min.js.
 var versioned = regexp.MustCompile(`[-.@]v?\d+\.\d+(\.\d+)?([-.][0-9A-Za-z]+)*\.js$`)
@@ -97,14 +124,29 @@ func Read(root string) Tree {
 	}
 
 	terraform, helm, goMods := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	var yamls []string
+	var yamls, nonShipping, sarifs []string
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil //nolint:nilerr // an unreadable subtree holds nothing init can propose for
 		}
 		if d.IsDir() {
-			if p != root && slices.Contains(skipDirs, d.Name()) {
+			if p != root && Skips(d.Name()) {
 				return filepath.SkipDir
+			}
+			if p == root {
+				return nil
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return nil //nolint:nilerr // outside the root cannot happen under WalkDir
+			}
+			rel = filepath.ToSlash(rel)
+			// Recorded and still walked: a Dockerfile under tests/ is still something iac reads.
+			if nonshipping.DirKind(d.Name()) != "" {
+				nonShipping = append(nonShipping, rel)
+			}
+			if isAnsibleAnchor(rel) {
+				t.Ansible = append(t.Ansible, rel)
 			}
 			return nil
 		}
@@ -117,6 +159,9 @@ func Read(root string) Tree {
 		}
 		rel = filepath.ToSlash(rel)
 		base := d.Name()
+		if isAnsibleAnchor(rel) {
+			t.Ansible = append(t.Ansible, rel)
+		}
 		switch {
 		case base == "go.mod":
 			// Found here rather than taken from Dependencies: manifests leaves out a go.mod that
@@ -127,10 +172,15 @@ func Read(root string) Tree {
 			}
 		case isDockerfile(base):
 			t.Dockerfiles = append(t.Dockerfiles, rel)
+			if exposes(readUpTo(p, dockerfileBytes)) {
+				t.Serves = append(t.Serves, rel)
+			}
 		case base == "Chart.yaml":
 			helm[path.Dir(rel)] = true
-		case strings.HasSuffix(base, ".tf"):
+		case isTerraform(base):
 			terraform[path.Dir(rel)] = true
+		case strings.HasSuffix(base, ".sarif"):
+			sarifs = append(sarifs, rel)
 		case strings.HasSuffix(base, ".js"):
 			if isVendoredJS(rel) {
 				t.VendoredJS = append(t.VendoredJS, rel)
@@ -143,6 +193,7 @@ func Read(root string) Tree {
 	t.Terraform = sortedKeys(terraform)
 	t.Helm = sortedKeys(helm)
 	t.Go = sortedKeys(goMods)
+	t.NonShipping = outermost(nonShipping)
 
 	// A workspace member's package.json is resolved by the lockfile at the workspace root, so it
 	// makes its directory no part. A lockfile of its own, or a dependency file of another
@@ -163,36 +214,105 @@ func Read(root string) Tree {
 	t.Parts = sortedKeys(parts)
 
 	for _, rel := range yamls {
-		head := readHead(filepath.Join(root, filepath.FromSlash(rel)))
+		data := readUpTo(filepath.Join(root, filepath.FromSlash(rel)), sniffBytes)
+		head := data[:min(len(data), headBytes)]
 		switch {
 		case isOpenAPI(rel, head):
 			t.OpenAPI = append(t.OpenAPI, rel)
 		case isKubernetes(rel, head) && !insideAny(rel, t.Helm):
 			t.Kubernetes = append(t.Kubernetes, rel)
+		default:
+			switch iacKind(rel, data) {
+			case kindCloudFormation:
+				t.CloudFormation = append(t.CloudFormation, rel)
+			case kindAzureARM:
+				t.AzureARM = append(t.AzureARM, rel)
+			case kindTerraformPlan:
+				t.TerraformPlans = append(t.TerraformPlans, rel)
+			case kindKubernetes:
+				if !insideAny(rel, t.Helm) {
+					t.Kubernetes = append(t.Kubernetes, rel)
+				}
+			case kindAnsible:
+				t.Ansible = append(t.Ansible, rel)
+			}
+		}
+		if !strings.HasSuffix(rel, ".json") && (declaresService(data) || isCompose(path.Base(rel)) && publishesPorts(data)) {
+			t.Serves = append(t.Serves, rel)
+		}
+		if isCompose(path.Base(rel)) {
+			t.Compose = append(t.Compose, rel)
 		}
 	}
 	slices.Sort(t.Dockerfiles)
+	slices.Sort(t.CloudFormation)
+	slices.Sort(t.AzureARM)
+	slices.Sort(t.TerraformPlans)
+	slices.Sort(t.Ansible)
+	slices.Sort(t.Serves)
 	slices.Sort(t.VendoredJS)
 	slices.Sort(t.OpenAPI)
 	slices.Sort(t.Kubernetes)
+	slices.Sort(t.Compose)
+
+	var workflows []string
+	for _, rel := range yamls {
+		if isWorkflow(rel) {
+			workflows = append(workflows, rel)
+		}
+	}
+	slices.Sort(workflows)
+	inTree := sarifInTree(root, sarifs, t.NonShipping)
+	t.SARIF = append(inTree, sarifInCI(root, workflows, inTree)...)
 	return t
 }
 
-// isDockerfile matches Dockerfile, Dockerfile.prod, api.Dockerfile and Containerfile.
-func isDockerfile(base string) bool {
-	return base == "Dockerfile" || base == "Containerfile" ||
-		strings.HasPrefix(base, "Dockerfile.") || strings.HasSuffix(base, ".Dockerfile")
+// outermost are the directories not beneath another of them, sorted, and none under vendor/.
+func outermost(dirs []string) []string {
+	slices.Sort(dirs)
+	var out []string
+	for _, d := range dirs {
+		if slices.Contains(strings.Split(d, "/"), "vendor") || insideAny(d, out) {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
-// isVendoredJS reports whether a .js file is a copy of a library: minified, named for a release,
-// or kept under a directory named vendor. Code written in the repository is none of the three,
-// and a lockfile already accounts for a library installed through one.
+// isDockerfile matches the names Trivy reads as a Dockerfile: Dockerfile, Dockerfile.prod,
+// api.Dockerfile and api.dockerfile, and the same with Containerfile. An ignore file named for the
+// Dockerfile beside it, such as Dockerfile.agent.dockerignore, is left out: Trivy's name match takes
+// it too, but it holds paths to leave out of a build, and the Dockerfile it belongs to is counted.
+func isDockerfile(base string) bool {
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".dockerignore") || strings.HasSuffix(lower, ".containerignore") {
+		return false
+	}
+	for _, name := range []string{"Dockerfile", "Containerfile"} {
+		if base == name || strings.HasPrefix(base, name+".") || strings.EqualFold(path.Ext(base), "."+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVendoredJS reports whether a .js file is a copy of a library: kept under a directory named
+// vendor, or minified or named for a release. Code written in the repository is none of these, and
+// a lockfile already accounts for a library installed through one.
+//
+// The name is not trusted for a file named as a test, `*.test.js` or `*.spec.js`: a version in its
+// name says what it tests, so only vendor/ marks one of those as a copy. A library copied into a test
+// directory under its own name is still one, and still read.
 func isVendoredJS(rel string) bool {
-	base := path.Base(rel)
-	if strings.HasSuffix(base, ".min.js") || versioned.MatchString(base) {
+	if slices.Contains(strings.Split(path.Dir(rel), "/"), "vendor") {
 		return true
 	}
-	return slices.Contains(strings.Split(path.Dir(rel), "/"), "vendor")
+	base := path.Base(rel)
+	if strings.HasSuffix(base, ".test.js") || strings.HasSuffix(base, ".spec.js") {
+		return false
+	}
+	return strings.HasSuffix(base, ".min.js") || versioned.MatchString(base)
 }
 
 // isOpenAPI reports whether a document opens with the key an OpenAPI 3 or Swagger 2 document
@@ -231,16 +351,6 @@ func insideAny(rel string, dirs []string) bool {
 		}
 	}
 	return false
-}
-
-func readHead(p string) []byte {
-	f, err := os.Open(p) // #nosec G304 -- a file under the tree being initialized
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = f.Close() }()
-	head, _ := io.ReadAll(io.LimitReader(f, headBytes))
-	return head
 }
 
 func sortedKeys(m map[string]bool) []string {

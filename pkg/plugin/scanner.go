@@ -5,16 +5,38 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
 
 // Scanner wraps a single security tool and runs one kind of scan. It is the atomic unit
 // of work. Implementations must be side-effect-free with respect to the target and must
 // honor ctx cancellation. Output is normalized to SARIF.
+//
+// A scan that read part of its target and failed on the rest returns a *PartialScanError holding
+// what it read.
 type Scanner interface {
 	Info() ScannerInfo
 	Scan(ctx context.Context, target Target, cfg Config) (sarif.Report, error)
 }
+
+// PartialScanError is the error of a scan that read part of its target and failed on the rest, such
+// as a tool run once per module whose run over one module failed. Report holds what the scan read.
+//
+// The engine records Err against the control as it records any failed scan, so the control is in
+// error and the run is incomplete, and keeps Report beside it. A failure on one module then costs the
+// findings of that module and not those of every other. The report is not cached, so the next run
+// scans the target again.
+type PartialScanError struct {
+	Report sarif.Report
+	Err    error
+}
+
+// Error is Err's message.
+func (e *PartialScanError) Error() string { return e.Err.Error() }
+
+// Unwrap returns Err.
+func (e *PartialScanError) Unwrap() error { return e.Err }
 
 // DataSource is reference data a scanner reads to do its work: a vulnerability database, a rule
 // pack, a template set. Fetched independently of any target, which is what separates it from the
@@ -43,6 +65,16 @@ type DataSource struct {
 	// The difference between a scanner that works behind an allowlist and one that also works
 	// without a network, which is the question an operator is actually asking.
 	PerScan bool
+	// OnFirstUse marks data fetched once per run, by the first job that reads it, rather than
+	// before the jobs start. For a tool whose data comes in parts, one per ecosystem, where which parts
+	// a run needs is known only once a job has read its target: the scanner's Prewarm cannot fetch
+	// them, and the hosts are contacted during the scan rather than before it.
+	OnFirstUse bool
+	// Providers names the clouds whose scans contact Hosts, spelled as a descriptor's `provider:`
+	// is: "gcp", "aws", "azure". Empty for data a scan reads whatever it checks. A scanner that
+	// serves several clouds declares it, so an allowlist built for one cloud's scan is not widened
+	// by another cloud's hosts.
+	Providers []string
 }
 
 // CacheVersioner is an optional interface a Scanner may implement to say what version of the tool
@@ -116,6 +148,17 @@ type HistoryReader interface {
 	ReadsHistory(cfg Config) bool
 }
 
+// SettingFiler is an optional interface a Scanner may implement to name the files and directories
+// its settings point it at, such as a ruleset or a template directory, as the descriptor writes
+// them. They are read relative to where Draugr runs.
+//
+// The engine records each one's digest beside the descriptor's declaration. A pull request that
+// edits a ruleset in place leaves the setting that names it as it was, and still changes what the
+// scanner finds as surely as a new setting would.
+type SettingFiler interface {
+	SettingFiles(cfg Config) []string
+}
+
 // Prewarmer is an optional interface a Scanner may implement to warm shared, expensive state once
 // before a run's concurrent fan-out, e.g. downloading a vulnerability database, so that many
 // parallel scans don't each cold-start it (a thundering herd). The engine calls Prewarm once per
@@ -125,9 +168,44 @@ type Prewarmer interface {
 	Prewarm(ctx context.Context) error
 }
 
+// DataState is what a scanner can say about one data source as it stands on this machine.
+type DataState struct {
+	// Name is the data source's name, as ScannerInfo.Data gives it.
+	Name string
+	// Version is the tool's identifier for this copy: a schema version, a template-set release, a
+	// bundle digest. Empty where the tool gives none.
+	Version string
+	// Published is when the data's publisher built it, and Downloaded when this machine fetched it.
+	// Either is zero where the tool does not say.
+	Published  time.Time
+	Downloaded time.Time
+	// TooOld is the tool's own verdict that this copy is past the age it accepts, in its words.
+	// Empty where the tool accepts it or has no such rule.
+	TooOld string
+}
+
+// DataStater is an optional interface a Scanner may implement to report the state of the data it
+// reads: its version, when it was published and when it was downloaded. The engine asks once per
+// distinct scanner after the warm-up, so the state describes the data the run used.
+type DataStater interface {
+	DataState(ctx context.Context) []DataState
+}
+
 // OriginDraugr marks a scanner whose detection logic is Draugr's own rather than an external
 // tool's. It is the value the registry stamps on every built-in native scanner.
 const OriginDraugr = "draugr"
+
+// ExclusiveGoPackageLoad is the ScannerInfo.Exclusive resource of a scanner that loads a Go
+// module's packages with the go command, which compiles them with as many processes as the
+// machine's CPUs, or as the per-tool bound allows where the run limits tool threads.
+const ExclusiveGoPackageLoad = "go-package-load"
+
+// ExclusiveTerraformModuleCache is the ScannerInfo.Exclusive resource of a scanner that runs Trivy
+// over Terraform. Trivy downloads a remote module into one directory under the system's temporary
+// directory, removing it and cloning in place with no lock. A second job using that module then
+// either fails to load it or reads the directory while the first is still writing, and reports
+// nothing from it with no error, so the repository reads as clean.
+const ExclusiveTerraformModuleCache = "terraform-module-cache"
 
 // ScannerInfo describes a scanner and its capabilities.
 type ScannerInfo struct {
@@ -184,6 +262,54 @@ type ScannerInfo struct {
 	// Declared here so the descriptor can be refused instead: the pairing is visible in the file,
 	// and `draugr validate` is the cheap place to be told.
 	ClusterWide bool
+	// ModuleManifest names the file marking the root of the build unit this scanner analyzes
+	// whole, `go.mod` for a Go analyzer. Empty for a scanner that reads files one at a time.
+	//
+	// Such an analyzer type-checks packages, and a package needs every package it imports, so a
+	// checkout narrowed to one component's `paths` can leave nothing that compiles. Set, the engine
+	// widens a scoped job to the modules its paths belong to and gives each finding to the
+	// component whose paths hold its file. A file-by-file analyzer reads each module once however
+	// many components share it; a Reachability analyzer is run once per component, starting from
+	// the component's own paths (RepositoryTarget.Entry).
+	ModuleManifest string
+	// ReadsAfter names the scanners whose jobs on a target must finish before this scanner's job on
+	// the same target starts. A repository is the same target whatever paths each job reads. Empty
+	// for a scanner whose result depends on nothing another scanner leaves behind.
+	//
+	// It exists for state outside the target that one tool fills and another reads. Loading a Go
+	// module's packages downloads the modules it needs into the shared module cache, and a license
+	// read from that cache depends on whether the download had finished. Run concurrently, the
+	// reader sees whatever had landed when it looked, and two scans of one tree disagree.
+	//
+	// Declared rather than coded into one scanner so the engine can schedule it. Only jobs planned
+	// in the same run are waited for, a job that fails releases its readers as surely as one that
+	// succeeds, a waiting job holds no concurrency slot, and the time spent waiting is reported
+	// under this scanner's name with the run's other waits. The declarations across a registry
+	// must not form a cycle; a run that plans one reports it and orders nothing.
+	ReadsAfter []string
+	// ReadsAfterRun widens ReadsAfter to the whole run: this scanner's job waits for every job of
+	// the named scanners, on any target, rather than only those on its own. For state the run's
+	// targets share, as every repository's Go loaders fill one module cache, so a module another
+	// repository downloads is either in the cache for every read of it or for none.
+	ReadsAfterRun bool
+	// Exclusive names a resource this scanner's jobs use whole. Jobs of every scanner declaring the
+	// same name never run at the same time in one run, on any target. Empty for a scanner whose
+	// jobs may run beside each other.
+	//
+	// It exists for a tool whose own parallelism already fills what Draugr lets each tool use: the
+	// machine's CPUs, or the bound each tool is held to where the run limits tool threads. Loading a
+	// Go module's packages starts up to that many compile processes, so two loads at once take
+	// twice it, and a run over many Go repositories takes memory in proportion to how many it loads
+	// together. One load at a time keeps the run within it. It serves too
+	// for a tool whose jobs corrupt each other's shared state, as ExclusiveTerraformModuleCache says.
+	//
+	// Declared rather than coded into one scanner so the engine can schedule it. A job takes the
+	// resource after the jobs it reads after have finished and before its concurrency slot, so a
+	// job waiting for the resource holds no slot, and a job holding it releases it when it ends,
+	// however it ends. The time spent waiting is reported under this scanner's name with the run's
+	// other ordering waits. Use a declared constant, such as ExclusiveGoPackageLoad, so scanners
+	// that share a resource name it the same way.
+	Exclusive string
 	// ConfigSchema is a JSON Schema for Config; it drives validation and the config wizard.
 	ConfigSchema json.RawMessage
 	// Effects declare what this scanner does to a target beyond reading it. Empty. The common case.
@@ -251,6 +377,65 @@ type Effect struct {
 	// Detail is one line, addressed to whoever has to approve it: what will happen, in terms of
 	// the target rather than the implementation.
 	Detail string
+	// Option is the boolean option in the scanner's Saga block that gives a job this effect, and
+	// empty for an effect every job has. A job whose config leaves the option unset or false does
+	// not have the effect. Declared here rather than decided inside the scanner, so a listing can
+	// say which option turns it on before any descriptor is read.
+	Option string
+	// Default is the Option's value where the config leaves it unset: true for an option that is on
+	// unless somebody turns it off.
+	Default bool
+	// Online marks an effect that happens only by reaching the internet, which a run under
+	// --offline does not do, so an offline job does not have it.
+	Online bool
+	// Spec marks an effect a job has only where its target is a host that declares spec, an
+	// OpenAPI document the scan takes its requests from. Read from the target rather than the
+	// scanner's Saga block, so EffectsFor, which sees only the block, never includes it.
+	Spec bool
+	// Source marks an effect a job has only where its target is an import that names this source, a
+	// service whose alerts are read in place of a file (FileTarget.Source). Read from the target, as
+	// Spec is, so EffectsFor never includes it, and an import of a file never has it.
+	Source string
+}
+
+// EffectsFor is the effects a job of the scanner described by info has under cfg: every effect
+// with no Option, and each one whose Option is true, as cfg sets it or as its Default leaves it,
+// less any Online effect when this process is offline. An effect marked Spec or Source depends on
+// the job's target, which cfg does not hold, so it is left out; EffectsForJob includes it.
+func EffectsFor(info ScannerInfo, cfg Config) []Effect {
+	return EffectsForJob(info, ScanJob{Config: cfg})
+}
+
+// EffectsForJob is the effects job has, as EffectsFor gives them for its config, each effect
+// marked Spec where the job's target is a host that declares spec, and each marked Source where it
+// is an import of that source.
+func EffectsForJob(info ScannerInfo, job ScanJob) []Effect {
+	cfg := job.Config
+	host, _ := job.Target.(HostTarget)
+	file, _ := job.Target.(FileTarget)
+	var out []Effect
+	for _, e := range info.Effects {
+		if e.Spec && host.Spec == nil {
+			continue
+		}
+		if e.Source != "" && file.Source != e.Source {
+			continue
+		}
+		if e.Option != "" {
+			on, set := cfg[e.Option].(bool)
+			if !set {
+				on = e.Default
+			}
+			if !on {
+				continue
+			}
+		}
+		if e.Online && netpolicy.Offline() {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // EffectKinds is every effect a scanner can declare, most consequential first.

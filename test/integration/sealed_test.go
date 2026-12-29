@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"os"
 	"os/exec"
@@ -16,7 +17,12 @@ import (
 	"github.com/draugr-dev/draugr/test/sealed"
 )
 
-var updateSealed = flag.Bool("update-sealed", false, "rewrite the sealed scenarios' golden reports")
+var (
+	updateSealed = flag.Bool("update-sealed", false, "rewrite the sealed scenarios' golden reports")
+	// writeSealedBase writes each scenario's base report from the binary it runs, which is a
+	// release's rather than this tree's, so it checks nothing else.
+	writeSealedBase = flag.Bool("write-sealed-base", false, "write the base report of each sealed scenario that has one, from DRAUGR_BIN")
+)
 
 // ecosystems holds the sealed scenarios, one directory each.
 const ecosystems = "testdata/ecosystems"
@@ -32,8 +38,16 @@ const ecosystems = "testdata/ecosystems"
 func TestSealedScenarios(t *testing.T) {
 	requireTool(t, "docker", "the sealed tier runs every scan in a container with no network")
 	requireTool(t, "git", "each scenario is committed to a repository before it is scanned")
-	for _, tool := range []string{"trivy", "grype", "semgrep", "gitleaks", "gosec", "govulncheck", "retire", "nuclei", "go"} {
+	for _, tool := range []string{"trivy", "grype", "semgrep", "gitleaks", "gosec", "govulncheck", "retire", "nuclei", "osv-scanner", "go"} {
 		requireTool(t, tool, "a sealed scenario runs it")
+	}
+	// A golden rewritten by a draugr found on PATH records whichever release is installed rather
+	// than the tree under test, and the diff then reads as this change's.
+	if *updateSealed && os.Getenv("DRAUGR_BIN") == "" {
+		t.Fatal("-update-sealed rewrites the goldens from the binary it runs: set DRAUGR_BIN to one built from this tree")
+	}
+	if *writeSealedBase && os.Getenv("DRAUGR_BIN") == "" {
+		t.Fatal("-write-sealed-base writes each base from the binary it runs: set DRAUGR_BIN to the release's draugr")
 	}
 	bin := draugrBin(t)
 
@@ -96,6 +110,7 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 		sealed.WriteGrypeDB(home, advs, now),
 		sealed.WriteGoVulnDB(home, advs, goVulnFetched),
 		sealed.WriteRetireRepo(home, advs, now),
+		sealed.WriteOSVDB(home, advs, now),
 		copyFile(filepath.Join(s.Dir, "draugr.saga.yaml"), filepath.Join(work, "draugr.saga.yaml"), 0o600),
 		copyFile(filepath.Join(ecosystems, "semgrep.yaml"), filepath.Join(work, "semgrep.yaml"), 0o600),
 		s.CopyWorkdir(work),
@@ -117,8 +132,11 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 		t.Fatal(err)
 	}
 	c.Server, c.Served, c.RequestLog = filepath.Join(work, "bin", "serve"), served, filepath.Join(work, "requests.log")
+	// The scenarios' descriptors name the rules by substitution, and a descriptor may substitute
+	// only what the pipeline lists, so the harness lists it as a pipeline would.
 	c.Env = map[string]string{
 		"DRAUGR_SEALED_SEMGREP_RULES": filepath.Join(work, "semgrep.yaml"),
+		"DRAUGR_SAGA_ENVS":            "DRAUGR_SEALED_SEMGREP_RULES",
 		"SEMGREP_URL":                 sealed.ServedURL,
 	}
 	draugr := filepath.Join(work, "bin", "draugr")
@@ -146,6 +164,9 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 	scan := append([]string{draugr, "scan", "draugr.saga.yaml", "--output", out}, opts.ScanFlags()...)
 	console, err := c.Command(work, scan...).CombinedOutput()
 	t.Logf("%s: draugr scan exit=%v\n%s", s.Name, err, console)
+	if err := sealed.GrypeDBRewritten(home); err != nil {
+		t.Errorf("%s: %v", s.Name, err)
+	}
 
 	report := readFile(t, filepath.Join(out, "report.json"))
 	errProblems, err := sealed.CheckErrors(s.Expected.Errors, report)
@@ -157,6 +178,10 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 	}
 
 	results := readFile(t, filepath.Join(out, "results.sarif"))
+	if *writeSealedBase {
+		writeBase(t, s, work, repo, results)
+		return
+	}
 	if err := sealed.ValidateSARIF(results); err != nil {
 		t.Errorf("%s: results.sarif is not valid SARIF 2.1.0: %v", s.Name, err)
 	}
@@ -179,6 +204,19 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 	for _, p := range sealed.CheckRequests(s.Expected.Requests, s.Expected.NeverRequested, requests) {
 		t.Errorf("%s: %s", s.Name, p)
 	}
+	// Offline, Draugr and every tool it runs reach only the targets the descriptor names, and here
+	// every one is on the container's loopback, so no name has a reason to be looked up. A lookup
+	// is a program reaching for a host it was not given: a feed, a registry, a log or an API. The
+	// container has no network, so the reach fails and the scenario would pass without this.
+	if slices.Contains(opts.ScanFlags(), "--offline") {
+		lookups, err := sealed.ReadLookups(sealed.LookupLog(c.RequestLog))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(lookups) > 0 {
+			t.Errorf("%s: offline, init and the scan looked up %d names, none of them a target:\n%s", s.Name, len(lookups), strings.Join(lookups, "\n"))
+		}
+	}
 
 	replace := sealed.RunReplacements(work, now)
 	// The fetch time a stale database is refused for, which moves with the run.
@@ -197,7 +235,91 @@ func runSealed(t *testing.T, s sealed.Scenario, advs sealed.Advisories, bin, ser
 	compareSealedGolden(t, s, "results.sarif", results, sarifN)
 	compareSealedGolden(t, s, "report.json", report, reportN)
 
+	checkBase(t, c, draugr, s, work, repo, filepath.Join(out, "results.sarif"))
 	scanWithInit(t, c, draugr, s, repo, anns)
+}
+
+// writeBase stores results as s's base report, written by the binary under test, which for
+// -write-sealed-base is the release named in s's base.release.
+func writeBase(t *testing.T, s sealed.Scenario, work, repo string, results []byte) {
+	t.Helper()
+	if s.Expected.Base == nil {
+		return
+	}
+	if got, err := sealed.BaseRelease(results); err != nil || got != s.Expected.Base.Release {
+		t.Fatalf("%s: DRAUGR_BIN is %q (%v), and base.release says %s", s.Name, got, err, s.Expected.Base.Release)
+	}
+	commits, err := sealed.Commits(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir, sealed.BaseFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, sealed.StoreBase(results, work, commits), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: wrote %s from %s", s.Name, path, s.Expected.Base.Release)
+}
+
+// checkBase compares this tree's scan of s, unchanged, with the base report an earlier release
+// wrote of the same repository, as a pull request is compared on the day its pipeline upgrades,
+// with `draugr diff` and with `draugr scan --base`, and holds each exit status to base. Where base
+// says what a base whose commit cannot be read decides, it compares once more with the base's
+// commits replaced by ones no repository holds.
+func checkBase(t *testing.T, c sealed.Container, draugr string, s sealed.Scenario, work, repo, head string) {
+	t.Helper()
+	b := s.Expected.Base
+	if b == nil {
+		return
+	}
+	stored := readFile(t, filepath.Join(s.Dir, sealed.BaseFile))
+	commits, err := sealed.Commits(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// run writes a base report and runs draugr with argv, each "<base>" in it the report's path,
+	// returning the exit status and what it printed.
+	run := func(name string, raw []byte, argv ...string) (int, string) {
+		t.Helper()
+		base := filepath.Join(work, name)
+		if err := os.WriteFile(base, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := []string{draugr}
+		for _, a := range argv {
+			cmd = append(cmd, strings.ReplaceAll(a, "<base>", base))
+		}
+		out, err := c.Command(work, cmd...).CombinedOutput()
+		code := 0
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			code = exit.ExitCode()
+		} else if err != nil {
+			t.Fatalf("%s: %v\n%s", s.Name, err, out)
+		}
+		t.Logf("%s: %s exit=%d\n%s", s.Name, strings.Join(cmd[1:], " "), code, out)
+		return code, string(out)
+	}
+	restored := sealed.RestoreBase(stored, work, commits)
+	if got, err := sealed.BaseRelease(restored); err != nil || got != b.Release {
+		t.Errorf("%s: %s is from %q (%v), and base.release says %s", s.Name, sealed.BaseFile, got, err, b.Release)
+	}
+	if code, _ := run("base.sarif", restored, "diff", "<base>", head); code != b.Diff {
+		t.Errorf("%s: draugr diff against the %s base exited %d, want %d", s.Name, b.Release, code, b.Diff)
+	}
+	scan := append([]string{"scan", "draugr.saga.yaml", "--output", filepath.Join(work, "out-base"), "--base", "<base>"},
+		s.Expected.Sealed.ScanFlags()...)
+	if code, _ := run("base.sarif", restored, scan...); code != b.ScanBase {
+		t.Errorf("%s: draugr scan --base against the %s base exited %d, want %d", s.Name, b.Release, code, b.ScanBase)
+	}
+	if u := b.Unread; u != nil {
+		code, out := run("base-unread.sarif", sealed.UnreadBase(stored, work, commits), "diff", "<base>", head)
+		if code != u.Diff || !strings.Contains(out, u.Contains) {
+			t.Errorf("%s: draugr diff against a %s base whose commit is not in the checkout exited %d, want %d, saying %q:\n%s",
+				s.Name, b.Release, code, u.Diff, u.Contains, out)
+		}
+	}
 }
 
 // scanWithInit scans with the descriptor init wrote, from the repository, which is where init's
@@ -269,7 +391,7 @@ func checkInit(t *testing.T, c sealed.Container, draugr, name, repo, out string,
 	if o, err := c.Command(repo, argv...).CombinedOutput(); err != nil {
 		t.Fatalf("%s: draugr init: %v\n%s", name, err, o)
 	}
-	got, err := sealed.ObserveInit(out)
+	got, err := sealed.ObserveInit(out, repo)
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}

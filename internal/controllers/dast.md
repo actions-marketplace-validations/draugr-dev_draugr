@@ -44,8 +44,18 @@ config:
 - Requires the app to be **served**. Point `hosts:` at a running (usually staging/pre-prod)
   deployment. Nuclei must be installed (`draugr tools install nuclei`); `draugr doctor` checks
   for it when `dast` is enabled.
-- Runs Nuclei's default (safe) template set, **no active/attack scanning**. Intrusive testing
-  stays a deliberate, authorized opt-in.
+- Tests the URL a host declares and no other port or host. The measured-against line states
+  [what was left out](../scanners/nuclei.md#reach).
+- Skips the templates Nuclei tags `intrusive`, some of which write to the endpoint. The scanner's
+  [`intrusive`](../scanners/nuclei.md#intrusive-templates) option runs them, and declares the
+  `mutate` effect, which `config.allowEffects` has to accept.
+- A host with a [`spec`](../scanners/nuclei.md#scanning-from-an-openapi-specification) also has the
+  operations its OpenAPI document declares fuzzed with injection payloads, beside the default
+  templates at the URL. It declares `mutate` as well, which `config.allowEffects` has to accept.
+- The scanner's [options](../scanners/nuclei.md#options) set its pace, its templates and its tags.
+- A host's `auth.tokenEnv` names the variable holding a credential for an
+  [authenticated scan](../scanners/nuclei.md#authenticated-scans). The pipeline must list it in
+  `$DRAUGR_TOKEN_ENVS`.
 - A deeper opt-in engine (e.g. OWASP ZAP) is a future follow-up
   ([#92](https://github.com/draugr-dev/draugr/issues/92),
   [#129](https://github.com/draugr-dev/draugr/issues/129)).

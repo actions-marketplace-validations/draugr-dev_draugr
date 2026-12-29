@@ -1,7 +1,100 @@
 {
+  "actions": [
+    {
+      "clears": 2,
+      "component": "go-module",
+      "control": "sca",
+      "ecosystem": "gomod",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "v0.3.7",
+        "v0.3.8"
+      ],
+      "from": "v0.3.6",
+      "id": "60ea9102ca5aaffa",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 5,
+          "path": "go.mod",
+          "repository": "./go-module"
+        }
+      ],
+      "package": "golang.org/x/text",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2021-38561",
+        "CVE-2022-32149"
+      ],
+      "severity": "high",
+      "target": "v0.3.8",
+      "title": "Upgrade golang.org/x/text v0.3.6",
+      "versioning": "go",
+      "where": [
+        "go.mod:5"
+      ]
+    },
+    {
+      "clears": 2,
+      "component": "go-module",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "323b6e3bd5c88204",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 26,
+          "path": "main.go",
+          "repository": "./go-module"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "G702",
+        "G204"
+      ],
+      "severity": "high",
+      "title": "Check who can set the command's arguments",
+      "where": [
+        "main.go:26"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "go-module",
+      "control": "secrets",
+      "findings": "<cleared>",
+      "id": "8a6b62c38ce5b2e9",
+      "kind": "credential",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 1,
+          "path": "deploy/aws.env",
+          "repository": "./go-module"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "aws-access-token"
+      ],
+      "severity": "high",
+      "severityFrom": "medium",
+      "summary": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms",
+      "title": "Remove and rotate the AWS access key if it is real",
+      "where": [
+        "deploy/aws.env:1"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "go-module": {}
+  },
   "controls": [
     {
-      "errors": 2,
+      "errors": 1,
       "highest": "high",
       "highestPriority": "P1",
       "name": "sast",
@@ -9,7 +102,7 @@
       "threshold": "",
       "total": 2,
       "verdict": "fail",
-      "warnings": 0
+      "warnings": 1
     },
     {
       "errors": 2,
@@ -56,12 +149,17 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
-    "p1": 4,
-    "p2": 1,
+    "p1": 3,
+    "p2": 2,
     "p3": 0,
     "p4": 0
   },
@@ -86,6 +184,15 @@
     {
       "revision": "<cleared>",
       "url": "./go-module"
+    }
+  ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
     }
   ],
   "scanners": [
@@ -121,7 +228,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 5,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 5
   },
+  "targets": [
+    {
+      "components": [
+        "go-module"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./go-module"
+    }
+  ],
   "verdict": "fail"
 }

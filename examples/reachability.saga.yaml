@@ -1,7 +1,6 @@
 # Example Saga, reachability for Go.
 # Run it with:  draugr scan examples/reachability.saga.yaml
-# (Requires Trivy and govulncheck on your PATH: `draugr tools install trivy`, then
-#  `go install golang.org/x/vuln/cmd/govulncheck@latest`. `draugr doctor` will tell you.)
+# (Requires Trivy and govulncheck on your PATH: `draugr tools install trivy govulncheck`. `draugr doctor` will tell you.)
 #
 # Every other sca scanner reads a manifest and tells you which dependencies have known
 # vulnerabilities. govulncheck builds a call graph from the packages actually in the build and
@@ -16,7 +15,7 @@
 #   * The severity column does not change. Reachability feeds the priority band; the report still
 #     shows what the scanner said, the same way exploitability enrichment works in reverse.
 #
-#   * Findings nothing can reach drop one band and stay in the report. Nothing is suppressed,
+#   * Findings nothing can reach drop one severity level and stay in the report. Nothing is suppressed,
 #     a call graph does not see reflection or dynamic dispatch, and an inference is not a
 #     decision. To excuse a finding, use config.exclude or a VEX document, which carry an author.
 #

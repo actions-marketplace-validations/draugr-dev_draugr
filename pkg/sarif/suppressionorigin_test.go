@@ -1,6 +1,9 @@
 package sarif
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // A descriptor rule says so in the report, whether or not it named a person.
 //
@@ -12,9 +15,9 @@ func TestADescriptorRuleSaysSoWhateverItNamed(t *testing.T) {
 		name string
 		sup  Suppression
 	}{
-		{"naming who accepted it", Suppression{
+		{"naming where it is written", Suppression{
 			Kind: "external", Justification: "a compensating control covers this",
-			Origin: OriginSaga, AcceptedBy: "ada@acme.example",
+			Origin: OriginSaga, Source: "draugr.saga.yaml", Line: 9,
 		}},
 		{"naming nobody", Suppression{
 			Kind: "external", Justification: "a compensating control covers this",
@@ -42,22 +45,58 @@ func TestASuppressionDraugrDidNotMakeIsTheTools(t *testing.T) {
 	}
 }
 
-// A report from before origins were recorded still means what it said.
+// A report from before origins were recorded still means what it said, under either key an earlier
+// release wrote a descriptor rule's name under, so a baseline from one compares as the decision it
+// recorded.
 func TestAnOldReportWithANameIsStillADescriptorRule(t *testing.T) {
+	for _, key := range []string{"acceptedBy", "unverifiedAcceptedBy"} {
+		t.Run(key, func(t *testing.T) {
+			older := `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Draugr"}},"results":[{"ruleId":"CVE-2026-1",
+"level":"error","message":{"text":"x"},"suppressions":[{"kind":"external","justification":"j",
+"properties":{"` + key + `":"ada@acme.example","expires":"2027-01-01"}}]}]}]}`
+			back, err := FromSARIF([]byte(older))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sup := back.Results[0].Suppression
+			if sup == nil || sup.Origin != OriginSaga || sup.Justification != "j" || sup.Expires != "2027-01-01" {
+				t.Errorf("an older report read back as %+v", sup)
+			}
+			if !back.Results[0].Suppressed() || back.Results[0].SilencedInSource() {
+				t.Error("an older report's decision did not read back as a recorded decision")
+			}
+		})
+	}
+}
+
+// A report this release writes has no key for a typed name on any suppression.
+func TestNoNameIsWrittenForADecision(t *testing.T) {
 	data, err := Report{Tool: "trivy", Results: []Result{{
 		RuleID: "CVE-2026-1", Level: LevelError, Message: "x",
-		// No Origin, which is every report a Draugr before this one wrote.
-		Suppression: &Suppression{Kind: "external", AcceptedBy: "ada@acme.example"},
+		Suppression: &Suppression{Kind: "external", Justification: "j", Origin: OriginSaga,
+			Source: "draugr.saga.yaml", Line: 9},
 	}}}.MarshalSARIF()
 	if err != nil {
 		t.Fatal(err)
 	}
-	back, err := FromSARIF(data)
-	if err != nil {
-		t.Fatal(err)
+	if strings.Contains(string(data), "cceptedBy") {
+		t.Errorf("a suppression carries a name key:\n%s", data)
 	}
-	if got := back.Results[0].Suppression.Origin; got != OriginSaga {
-		t.Errorf("origin %q, want %q", got, OriginSaga)
+}
+
+// The file and line an exclusion is written at survive the report, so a consumer of the SARIF can
+// find the exclusion, and its git history in report.json, from the finding it set aside.
+func TestASuppressionKeepsWhereItsExclusionIsWritten(t *testing.T) {
+	got := roundTrip(t, Suppression{
+		Kind: "external", Justification: "fixtures", Origin: OriginSaga,
+		Source: "excl/fixtures.saga-fragment.yaml", Line: 14,
+	})
+	if got.Source != "excl/fixtures.saga-fragment.yaml" || got.Line != 14 {
+		t.Errorf("source %q line %d, want excl/fixtures.saga-fragment.yaml and 14", got.Source, got.Line)
+	}
+	// A line alone is still worth carrying, and is the one field that would otherwise be dropped.
+	if got := roundTrip(t, Suppression{Kind: "external", Justification: "x", Line: 3}); got.Line != 3 {
+		t.Errorf("line %d, want 3", got.Line)
 	}
 }
 

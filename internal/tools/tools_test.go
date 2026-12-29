@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -321,5 +322,45 @@ func TestNucleiTemplatesAsksTheDirectory(t *testing.T) {
 				t.Errorf("NucleiTemplatesOK = (%v, %q), want (%v, %q)", ok, describe, c.present, c.describe)
 			}
 		})
+	}
+}
+
+// The mark classifies an error without changing its text, and the cause stays reachable.
+func TestRuntimeMissingKeepsTheMessageAndTheCause(t *testing.T) {
+	cause := os.ErrNotExist
+	err := RuntimeMissing(fmt.Errorf("no `go` is on PATH: %w", cause))
+	if err.Error() != "no `go` is on PATH: file does not exist" {
+		t.Errorf("message changed: %q", err)
+	}
+	if !errors.Is(err, ErrRuntimeMissing) {
+		t.Error("not classified as a missing runtime")
+	}
+	if !errors.Is(err, cause) {
+		t.Error("the cause is no longer reachable")
+	}
+	if errors.Is(fmt.Errorf("no `go` is on PATH: %w", cause), ErrRuntimeMissing) {
+		t.Error("an unmarked error classified as a missing runtime")
+	}
+}
+
+// A tool installed through a language's package manager runs on that language's runtime, so the
+// catalog says so for each. gosec arrives as a release binary and still loads packages with `go`.
+func TestTheCatalogNamesTheRuntimeEachToolRunsOn(t *testing.T) {
+	cat := Catalog()
+	for name := range goInstallable {
+		if cat[name].Runtime != RuntimeGo {
+			t.Errorf("%s is built with Go and its catalog entry names runtime %+v", name, cat[name].Runtime)
+		}
+	}
+	for name := range nodeInstallable {
+		if cat[name].Runtime != RuntimeNode {
+			t.Errorf("%s is an npm package and its catalog entry names runtime %+v", name, cat[name].Runtime)
+		}
+	}
+	if cat["gosec"].Runtime != RuntimeGo {
+		t.Errorf("gosec runtime = %+v, want Go", cat["gosec"].Runtime)
+	}
+	if cat["trivy"].Runtime != (Runtime{}) {
+		t.Errorf("trivy needs nothing to run, and the catalog names %+v", cat["trivy"].Runtime)
 	}
 }

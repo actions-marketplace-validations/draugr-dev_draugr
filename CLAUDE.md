@@ -53,8 +53,9 @@ CI runs the same checks, so a local failure is a CI failure you caught early. Tw
 
 - Lint with a **fresh** `GOLANGCI_LINT_CACHE`. A warm cache produces false passes that then fail
   in CI: `GOLANGCI_LINT_CACHE=$(mktemp -d) golangci-lint run ./...`
-- Keep your Go toolchain on the **latest 1.26.x patch**. `govulncheck` reports stdlib
-  vulnerabilities fixed in patch releases, and CI always resolves the newest one.
+- Keep your Go toolchain on the patch CI pins, `GO_VERSION` in `.github/workflows/ci.yml`.
+  `govulncheck` reports standard-library vulnerabilities fixed in patch releases, so a different
+  patch gives a different verdict.
 
 ## Design principles
 
@@ -100,6 +101,12 @@ This is deliberate and constrains how integrations are written.
 component's declared exposure and criticality. Context no scanner can compute, because it isn't in
 the code.
 
+**Doubt never makes a finding look safer.** A finding moves down only on evidence: reachability
+lowers one when analysis shows no path from the code to it. Where Draugr cannot tell, a component
+nobody classified or a check that never looks at where a value comes from, it assumes the worse case
+or leaves the rank alone, never the milder one. A ranking change that lowers findings because a check
+was not made breaks this, however much noise it would clear.
+
 ## Definition of done
 
 A user-facing change isn't finished until, **in the same pull request**:
@@ -110,8 +117,8 @@ A user-facing change isn't finished until, **in the same pull request**:
    in [`docs/reference/catalog.md`](docs/reference/catalog.md) linking to it. This is enforced by
    `TestEveryPluginHasColocatedDocs`, which walks the real registry, so registering a plugin is
    what triggers the requirement.
-3. **`CHANGELOG.md`** has an entry under `## [Unreleased]`, written **user-first**: what you can
-   now do and what changed for you, not which functions moved.
+3. **A changelog entry** in `changelog.d/`, written with `./scripts/changelog.sh add <section>` and
+   **user-first**: what you can now do and what changed for you, not which functions moved.
 4. **Tests** cover the new behavior. The bar is **≥90% on changed packages**; pure glue and
    unreachable OS-error branches are exempt, and coverage theater helps nobody.
 
@@ -177,6 +184,11 @@ go test ./pkg/report -run TestConsoleGolden   # fails if the layout moved
 go test ./pkg/report -update                  # accept the new layout
 make examples                                 # real output from the demo sandbox, to paste
 ```
+
+After `-update`, `TestThePastedRunsFollowTheGoldens` still fails until you have refreshed the
+pastes and then run `make pastes-refreshed`, which stores a digest of the goldens and checks
+nothing else. On the release pull request, `TestTheReadmePictureShowsTheNewestRelease` fails
+until `RELEASE=X.Y.Z make screenshot` redraws the picture.
 
 If the golden fails, its message lists everything that needs refreshing. Please work through it
 rather than only regenerating the golden, a stale example in the docs costs a reader more than it

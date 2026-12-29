@@ -96,6 +96,33 @@ func TestAHostIsCoveredWithoutTheControlNobodyIsOffered(t *testing.T) {
 	}
 }
 
+// dast on covers nothing headers and tls look at, so a host with both off is still a gap, and names
+// only the two that are off. One of headers or tls on covers it.
+func TestDastDoesNotCoverAHost(t *testing.T) {
+	model := func(on ...string) *saga.Model {
+		controls := map[string]saga.ControllerSettings{}
+		for _, name := range on {
+			controls[name] = saga.ControllerSettings{"enabled": true}
+		}
+		return &saga.Model{Config: saga.Config{Controls: controls},
+			Components: []saga.Component{{Name: "web", Hosts: []saga.Host{{URL: "h"}}}, {Name: "api", Hosts: []saga.Host{{URL: "a"}}}}}
+	}
+	gaps := Gaps(model("dast"))
+	if len(gaps) != 2 {
+		t.Fatalf("got %d gaps, want both hosts with dast alone on: %+v", len(gaps), gaps)
+	}
+	for _, g := range gaps {
+		if got := strings.Join(g.Controls, ","); got != "headers,tls" {
+			t.Errorf("%s: controls = %q, want headers,tls", g.Component, got)
+		}
+	}
+	for _, on := range [][]string{{"dast", "headers"}, {"tls"}} {
+		if gaps := Gaps(model(on...)); len(gaps) != 0 {
+			t.Errorf("%v on: gaps %+v, want none", on, gaps)
+		}
+	}
+}
+
 func TestComponentHasRejectsASurfaceThatDoesNotExist(t *testing.T) {
 	// Controls is the only source of surface names; an unknown one must not read as declared,
 	// because a "yes" here would put a component into the uncovered list for a surface it has no
@@ -119,7 +146,7 @@ func TestEnableControlsForSurface(t *testing.T) {
 	}{
 		{"repositories", saga.Component{Repositories: []saga.Repository{{URL: "u"}}}, []string{"iac", "sast", "sca", "secrets"}},
 		{"images", saga.Component{Images: []saga.Image{{Image: "nginx:1"}}}, []string{"images"}},
-		{"infrastructure", saga.Component{Infrastructure: []saga.Infrastructure{{Kind: "kubernetes"}}}, []string{"infrastructure"}},
+		{"kubernetes", saga.Component{Kubernetes: []saga.ClusterRef{{}}}, []string{"kubernetes"}},
 
 		// Passive host controls only. dast sends attack traffic at a live service, and enabling
 		// that because a survey noticed the service exists is not discovery's decision to make.
@@ -130,7 +157,7 @@ func TestEnableControlsForSurface(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			m := &saga.Model{Components: []saga.Component{tc.comp}}
-			got := EnableControls(m)
+			got := EnableControls(m, m.Components)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("enabled %v, want %v", got, tc.want)
 			}
@@ -158,7 +185,7 @@ func TestEnableControlsLeavesConfiguredControlsAlone(t *testing.T) {
 		}},
 		Components: []saga.Component{{Repositories: []saga.Repository{{URL: "u"}}}},
 	}
-	added := EnableControls(m)
+	added := EnableControls(m, m.Components)
 
 	if slices.Contains(added, "sca") || slices.Contains(added, "secrets") {
 		t.Errorf("a configured control must be left alone, added %v", added)
@@ -172,5 +199,34 @@ func TestEnableControlsLeavesConfiguredControlsAlone(t *testing.T) {
 	// The ones nobody mentioned are still filled in.
 	if !slices.Equal(added, []string{"iac", "sast"}) {
 		t.Errorf("added = %v, want [iac sast]", added)
+	}
+}
+
+// A control off beside another that examines the same surface is named, grouped by control across
+// components, and a surface nothing examines is left to Gaps.
+func TestOffControls(t *testing.T) {
+	model := &saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{
+			"headers": {"enabled": true}, "sca": {"enabled": true},
+		}},
+		Components: []saga.Component{
+			{Name: "api", Hosts: []saga.Host{{URL: "a"}}, Repositories: []saga.Repository{{URL: "r"}}},
+			{Name: "web", Hosts: []saga.Host{{URL: "w"}},
+				Controls: map[string]saga.ControllerSettings{"tls": {"enabled": true}}},
+			{Name: "edge", Hosts: []saga.Host{{URL: "e"}},
+				Controls: map[string]saga.ControllerSettings{"headers": {"enabled": false}}},
+		},
+	}
+	var got []string
+	for _, o := range OffControls(model) {
+		got = append(got, o.Control+"/"+o.Surface+":"+strings.Join(o.Components, ","))
+	}
+	want := []string{"dast/hosts:api,web", "tls/hosts:api", "iac/repositories:api", "sast/repositories:api", "secrets/repositories:api"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v\nwant %v", got, want)
+	}
+	// edge has headers off and no tls, so its host is a gap and has no row here.
+	if gaps := Gaps(model); len(gaps) != 1 || gaps[0].Component != "edge" {
+		t.Errorf("gaps %+v, want edge's host", gaps)
 	}
 }

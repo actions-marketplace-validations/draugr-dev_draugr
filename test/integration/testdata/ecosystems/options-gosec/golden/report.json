@@ -1,7 +1,298 @@
 {
+  "actions": [
+    {
+      "clears": 2,
+      "component": "default",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "1b5dd5594352b75e",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 21,
+          "path": "default/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "G702",
+        "G204"
+      ],
+      "severity": "high",
+      "title": "Check who can set the command's arguments",
+      "where": [
+        "default/main.go:21"
+      ]
+    },
+    {
+      "clears": 2,
+      "component": "tags",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "4b3386fad6a19f19",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 21,
+          "path": "tags/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "G702",
+        "G204"
+      ],
+      "severity": "high",
+      "title": "Check who can set the command's arguments",
+      "where": [
+        "tags/main.go:21"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "exclude",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "92e491d7a8d512c1",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 22,
+          "path": "exclude/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P1",
+      "ruleIds": [
+        "G702"
+      ],
+      "severity": "high",
+      "title": "Fix “Command injection via taint analysis: os/exec.Command”",
+      "where": [
+        "exclude/main.go:22"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "default",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "df792fde8b5c04d6",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 18,
+          "path": "default/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "df792fde8b5c04d6",
+      "ruleIds": [
+        "G401"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "default/main.go:18"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "default",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "a5c1c100cf4e9c4c",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 6,
+          "path": "default/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "df792fde8b5c04d6",
+      "ruleIds": [
+        "G501"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "default/main.go:6"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "exclude",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "a00781c326c6660a",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 18,
+          "path": "exclude/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "a00781c326c6660a",
+      "ruleIds": [
+        "G401"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "exclude/main.go:18"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "exclude",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "354713ab636f1e12",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 6,
+          "path": "exclude/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "a00781c326c6660a",
+      "ruleIds": [
+        "G501"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "exclude/main.go:6"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "include",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "cfcf71d1beafc31c",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 22,
+          "path": "include/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "ruleIds": [
+        "G204"
+      ],
+      "severity": "medium",
+      "title": "Check who can set the command's arguments",
+      "where": [
+        "include/main.go:22"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "tags",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "93934b2ba2daec64",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 18,
+          "path": "tags/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "93934b2ba2daec64",
+      "ruleIds": [
+        "G401"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "tags/main.go:18"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "tags",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "e509606486200a46",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 6,
+          "path": "tags/main.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "row": "93934b2ba2daec64",
+      "ruleIds": [
+        "G501"
+      ],
+      "severity": "medium",
+      "title": "Use SHA-256, or bcrypt for passwords, if the hash protects data",
+      "where": [
+        "tags/main.go:6"
+      ]
+    },
+    {
+      "clears": 1,
+      "component": "tags",
+      "control": "sast",
+      "findings": "<cleared>",
+      "id": "a967f8280dcd7510",
+      "kind": "code",
+      "locations": [
+        {
+          "kind": "file",
+          "line": 10,
+          "path": "tags/tagged.go",
+          "repository": "./options-gosec"
+        }
+      ],
+      "priority": "P2",
+      "ruleIds": [
+        "G306"
+      ],
+      "severity": "medium",
+      "title": "Set file permissions to 0600 or less",
+      "where": [
+        "tags/tagged.go:10"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "default": {},
+    "exclude": {},
+    "include": {},
+    "tags": {}
+  },
   "controls": [
     {
-      "errors": 13,
+      "errors": 3,
       "highest": "high",
       "highestPriority": "P1",
       "name": "sast",
@@ -9,7 +300,7 @@
       "threshold": "",
       "total": 13,
       "verdict": "fail",
-      "warnings": 0
+      "warnings": 10
     }
   ],
   "descriptor": {
@@ -24,12 +315,17 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
   "priorities": {
-    "p1": 13,
-    "p2": 0,
+    "p1": 3,
+    "p2": 10,
     "p3": 0,
     "p4": 0
   },
@@ -60,7 +356,21 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 4,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 4
   },
+  "targets": [
+    {
+      "components": [
+        "default",
+        "exclude",
+        "include",
+        "tags"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./options-gosec"
+    }
+  ],
   "verdict": "fail"
 }

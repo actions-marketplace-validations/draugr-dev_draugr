@@ -4,18 +4,23 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/otel"
 
+	"github.com/draugr-dev/draugr/internal/draugrhome"
 	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/internal/observability"
 	"github.com/draugr-dev/draugr/internal/tools"
 	"github.com/draugr-dev/draugr/internal/version"
+	"github.com/draugr-dev/draugr/pkg/tui"
 )
 
 type globalOptions struct {
@@ -41,6 +46,12 @@ var closeLogFile = func() error { return nil }
 // constructor would let one path forget.
 var rootConfigPath string
 
+// Every command's own persistent hook runs after the root's, not instead of it. Without this,
+// Cobra runs only the nearest such hook, so a subcommand that sets one of its own (survey does, to
+// check its shared flags) skips the root's, and with it --offline, the configuration's offline
+// setting, the log options and the palette. TestEveryCommandRunsTheRootHook holds every command to it.
+func init() { cobra.EnableTraverseRunHooks = true }
+
 func newRootCommand() *cobra.Command {
 	opts := &globalOptions{}
 
@@ -59,11 +70,12 @@ func newRootCommand() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			logger, closeLog, err := observability.NewLogger(LogWriter(cmd.ErrOrStderr()), observability.LogOptions{
-				Level:  opts.logLevel,
-				Format: opts.logFormat,
-				File:   opts.logFile,
-			})
+			typed := changedFlags(cmd)
+			// Before the logger exists, so log.level and log.format hold for every record the command
+			// writes, and offline for every call it makes.
+			startup := startupConfig(opts.config)
+			logger, closeLog, err := observability.NewLogger(LogWriter(cmd.ErrOrStderr()),
+				logOptions(opts, startup.File.Log, typed))
 			if err != nil {
 				return err
 			}
@@ -74,8 +86,19 @@ func newRootCommand() *cobra.Command {
 			closeLogFile = closeLog
 			// Recorded once, here, so every network call in the process reads the same answer
 			// rather than each deciding for itself.
-			if opts.offline {
-				netpolicy.SetOffline(true)
+			var offline *bool
+			if typed["offline"] {
+				offline = &opts.offline
+			}
+			by := ""
+			if path := startup.OfflineBy(); path != "" {
+				by = herePath(path)
+			}
+			netpolicy.Decide(offline, by)
+			// The same way for color: one palette for every painter the command makes. startupConfig
+			// left out a name that is not a palette, which loadConfig reports in the command's words.
+			if err := tui.SetPalette(tui.Palette(startup.File.Output.Palette)); err != nil {
+				return err
 			}
 			rootConfigPath = opts.config
 			return nil
@@ -83,15 +106,16 @@ func newRootCommand() *cobra.Command {
 	}
 
 	cmd.PersistentFlags().StringVar(&opts.logLevel, "log-level", "info",
-		"log level: trace, debug, info, warn, error (trace relays scanner output)")
+		"log level: trace, debug, info, warn, error (trace relays scanner output; also log.level in draugr.config.yaml)")
 	cmd.PersistentFlags().StringVar(&opts.logFormat, "log-format", "console",
-		"log format: console (human-readable, colorized on a terminal), json, or text")
+		"log format: console (human-readable, colorized on a terminal), json, or text (also log.format in draugr.config.yaml)")
 	cmd.PersistentFlags().StringVar(&opts.logFile, "log-file", "",
 		"also append every record to this file, at trace level and unclamped")
 	cmd.PersistentFlags().StringVar(&opts.config, "config", "",
 		"machine/organization settings file, used instead of the discovered ones (also DRAUGR_CONFIG)")
 	cmd.PersistentFlags().BoolVar(&opts.offline, "offline", false,
-		"make no network calls: skip optional fetches, and refuse rather than download (also DRAUGR_OFFLINE=1)")
+		"make no network calls: skip optional fetches, and refuse rather than download "+
+			"(also DRAUGR_OFFLINE=1, or offline: true in draugr.config.yaml)")
 
 	cmd.AddCommand(newVersionCommand())
 	cmd.AddCommand(newSchemaCommand())
@@ -103,6 +127,8 @@ func newRootCommand() *cobra.Command {
 	cmd.AddCommand(newClassifyCommand())
 	cmd.AddCommand(newValidateCommand())
 	cmd.AddCommand(newDoctorCommand())
+	cmd.AddCommand(newLoginCommand())
+	cmd.AddCommand(newLogoutCommand())
 	cmd.AddCommand(newToolsCommand())
 	cmd.AddCommand(newFeedsCommand())
 	cmd.AddCommand(newConfigCommand())
@@ -192,10 +218,25 @@ func execute(ctx context.Context, args []string) int {
 	ctx, span := otel.Tracer("draugr").Start(ctx, "cli.execute")
 	defer span.End()
 
-	// Make tools provisioned by `draugr tools install` (~/.draugr/bin) discoverable to the
-	// scanners we spawn and to `doctor`, without the user editing their shell. Best-effort.
+	// A DRAUGR_HOME that cannot be used stops every command, not only the ones that install. A scan
+	// that skipped it would run whatever is on PATH, or report tools missing that were installed
+	// where the variable says, and either reads as though the variable had been honored.
+	if err := draugrhome.Check(); err != nil {
+		fmt.Fprintln(os.Stderr, "draugr: "+err.Error())
+		return 1
+	}
+
+	// Make tools provisioned by `draugr tools install` (~/.draugr/bin, or bin/ under DRAUGR_HOME)
+	// discoverable to the scanners we spawn and to `doctor`, without the user editing their shell.
+	// Best-effort: with no home directory there is nothing installed to find.
 	if dir, err := tools.BinDir(); err == nil {
 		_ = os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	// And with DRAUGR_HOME set, what those tools write as they run goes under it too, so a home
+	// directory that cannot be written does not stop a scan whose tools were installed elsewhere.
+	if err := tools.PointToolWritesUnderDraugrHome(); err != nil {
+		fmt.Fprintln(os.Stderr, "draugr: "+err.Error())
+		return 1
 	}
 
 	root := newRootCommand()
@@ -205,8 +246,32 @@ func execute(ctx context.Context, args []string) int {
 	defer func() { _ = closeLogFile() }()
 	if err := root.ExecuteContext(ctx); err != nil {
 		span.RecordError(err)
-		fmt.Fprintln(os.Stderr, "draugr: "+err.Error())
+		writeExitError(os.Stderr, err)
 		return 1
 	}
 	return 0
+}
+
+// writeExitError writes the error a command ended on, the last line of a failing run. On a
+// terminal each of its lines wraps between words to the width, so a setting it names is never split
+// at the edge, nor parted from its value, nor a count from its noun; a file or a pipe gets each line
+// as the error wrote it.
+func writeExitError(w io.Writer, err error) {
+	msg := "draugr: " + err.Error()
+	if cols := tui.Columns(w); cols > 0 {
+		lines := strings.Split(msg, "\n")
+		for i, line := range lines {
+			if utf8.RuneCountInString(line) <= cols {
+				continue
+			}
+			// An indented line, such as an item in a list of problems, keeps its indent on each
+			// line it wraps to.
+			body := strings.TrimLeft(line, " ")
+			indent := line[:len(line)-len(body)]
+			wrapped := tui.Wrap(body, max(cols-len(indent), 20))
+			lines[i] = indent + strings.Join(wrapped, "\n"+indent)
+		}
+		msg = strings.Join(lines, "\n")
+	}
+	_, _ = fmt.Fprintln(w, msg)
 }

@@ -1,8 +1,15 @@
 package scanners
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"testing"
 
+	"github.com/draugr-dev/draugr/internal/toolexec"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 )
 
@@ -20,15 +27,24 @@ func TestSemgrepInfo(t *testing.T) {
 }
 
 func TestSemgrepArgs(t *testing.T) {
-	argv := semgrepArgs("/work/repo", nil)
+	// A repository with its own .semgrepignore, so Semgrep reads that and is passed no list.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".semgrepignore"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argv := semgrepArgs(dir, nil)
 	want := []string{
 		"semgrep", "scan",
 		"--sarif",
-		"--quiet",
+		"--json-output", semgrepJSONPath,
+		"--verbose",
+		"--time",
+		"--max-target-bytes", "1000000",
+		"--timeout-threshold", "3",
 		"--no-error",
 		"--metrics=off",
 		"--config", "p/default",
-		"/work/repo",
+		dir,
 	}
 	if len(argv) != len(want) {
 		t.Fatalf("argv = %v", argv)
@@ -78,5 +94,111 @@ func TestSemgrepConfigSchemaValid(t *testing.T) {
 	}
 	if err := plugin.ValidateConfig(schema, plugin.Config{"rules": "x"}); err == nil {
 		t.Error("unknown key should be rejected by schema")
+	}
+}
+
+// A relative config resolves against Draugr's working directory, whichever directory Semgrep scans:
+// the root of one clone, or a component's directory inside another.
+func TestSemgrepArgsResolvesARelativeConfig(t *testing.T) {
+	wd := t.TempDir()
+	t.Chdir(wd)
+	want := filepath.Join(wd, ".draugr", "semgrep.yaml")
+	for _, dir := range []string{"/tmp/clone-a", "/tmp/clone-b/services/api"} {
+		if got := semgrepConfigArg(t, semgrepArgs(dir, plugin.Config{"config": ".draugr/semgrep.yaml"})); got != want {
+			t.Errorf("scanning %s: --config %s, want %s", dir, got, want)
+		}
+	}
+	for _, config := range []string{"p/owasp-top-ten", "r/python.lang", "s/team", "auto", "https://example.com/r.yaml", want} {
+		if got := semgrepConfigArg(t, semgrepArgs("/tmp/clone-a", plugin.Config{"config": config})); got != config {
+			t.Errorf("--config %s, want %s unchanged", got, config)
+		}
+	}
+}
+
+func semgrepConfigArg(t *testing.T, argv []string) string {
+	t.Helper()
+	i := slices.Index(argv, "--config")
+	if i < 0 || i+1 >= len(argv) {
+		t.Fatalf("no --config in %v", argv)
+	}
+	return argv[i+1]
+}
+
+// Semgrep's own default is round(0.85 × min(16, CPUs)), at least one.
+func TestSemgrepDefaultJobs(t *testing.T) {
+	for cpus, want := range map[int]int{1: 1, 2: 2, 4: 3, 16: 14, 32: 14} {
+		if got := semgrepDefaultJobs(cpus); got != want {
+			t.Errorf("semgrepDefaultJobs(%d) = %d, want %d", cpus, got, want)
+		}
+	}
+}
+
+// One of several Semgrep runs gets the CPUs divided among them, at least one and never more than
+// Semgrep's own default, round(0.85 × min(16, CPUs)).
+func TestSemgrepShare(t *testing.T) {
+	for _, tc := range []struct{ cpus, sharers, want int }{
+		{16, 1, 14}, {16, 4, 4}, {16, 5, 3}, {32, 1, 14}, {32, 2, 14}, {32, 4, 8}, {2, 4, 1}, {1, 1, 1},
+	} {
+		if got := semgrepShare(tc.cpus, tc.sharers); got != tc.want {
+			t.Errorf("semgrepShare(%d, %d) = %d, want %d", tc.cpus, tc.sharers, got, tc.want)
+		}
+	}
+}
+
+// A run that shares the machine with other Semgrep runs carries --jobs after `semgrep scan`; a run
+// alone carries none, so it keeps Semgrep's own default, however many jobs of other scanners run
+// beside it.
+func TestSemgrepJobsOnlyWhenShared(t *testing.T) {
+	var got []string
+	run := withSemgrepJobs(func(_ context.Context, _ string, argv []string) ([]byte, error) {
+		got = argv
+		return nil, nil
+	})
+	argv := semgrepArgs("/work/repo", nil)
+	if _, err := run(toolexec.WithJobs(context.Background(), 1000), "/work/repo", argv); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(got, "--jobs") {
+		t.Errorf("a run alone passed --jobs: %v", got)
+	}
+	if _, err := run(plugin.WithSharers(context.Background(), 4), "/work/repo", argv); err != nil {
+		t.Fatal(err)
+	}
+	want := strconv.Itoa(semgrepShare(runtime.GOMAXPROCS(0), 4))
+	if len(got) < 4 || got[0] != "semgrep" || got[1] != "scan" || got[2] != "--jobs" || got[3] != want {
+		t.Errorf("a shared run's argv = %v, want --jobs %s after `semgrep scan`", got, want)
+	}
+	if slices.Contains(argv, "--jobs") {
+		t.Error("the caller's argv was changed")
+	}
+}
+
+// Where the operator asked to share worker pools, every run carries --jobs at its job's share of
+// the bound, which the jobs running at once of every scanner divide among them, never above
+// Semgrep's default, and in place of the share among Semgrep runs alone.
+func TestSemgrepJobsAreTheJobsShareWhenAsked(t *testing.T) {
+	var got []string
+	run := withSemgrepJobs(func(_ context.Context, _ string, argv []string) ([]byte, error) {
+		got = argv
+		return nil, nil
+	})
+	argv := semgrepArgs("/work/repo", nil)
+	def := semgrepDefaultJobs(runtime.GOMAXPROCS(0))
+	asked := toolexec.WithSharedWorkers(plugin.WithSharers(context.Background(), 2))
+	for _, beside := range []int{1, 4, 1000} {
+		ctx := toolexec.WithJobs(asked, beside)
+		if _, err := run(ctx, "/work/repo", argv); err != nil {
+			t.Fatal(err)
+		}
+		want := strconv.Itoa(max(1, min(def, toolexec.Bound(ctx))))
+		if len(got) < 4 || got[0] != "semgrep" || got[1] != "scan" || got[2] != "--jobs" || got[3] != want {
+			t.Errorf("%d jobs at once: argv = %v, want --jobs %s after `semgrep scan`", beside, got, want)
+		}
+	}
+	if got[3] != "1" {
+		t.Errorf("among a thousand jobs, --jobs %s, want 1", got[3])
+	}
+	if slices.Contains(argv, "--jobs") {
+		t.Error("the caller's argv was changed")
 	}
 }

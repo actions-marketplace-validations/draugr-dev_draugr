@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/draugr-dev/draugr/internal/mendapi"
+	"github.com/draugr-dev/draugr/internal/netpolicy"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
@@ -406,14 +407,19 @@ func (s stubResults) Await(_ context.Context, o mendapi.AwaitOpts) ([]mendapi.Al
 }
 
 // repoAt makes dir a git repository so the checkout in Scan has something to clone.
+//
+// The developer's git configuration is shut out. A signing key, a hook or a template in it would
+// otherwise decide whether the fixture can be built, and the end-to-end tests built on it would
+// stop running on any machine where one is set.
 func repoAt(t *testing.T, dir string) {
 	t.Helper()
 	for _, args := range [][]string{{"init", "-q", "."}, {"add", "-A"},
-		{"-c", "user.email=e@e", "-c", "user.name=e", "commit", "-q", "-m", "i"}} {
-		cmd := exec.Command("git", args...) //nolint:gosec // fixed argv in a temp dir
+		{"-c", "user.email=e@e", "-c", "user.name=e", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "i"}} {
+		cmd := exec.Command("git", args...) // #nosec G204 -- fixed argv in a temp dir
 		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Skipf("git unavailable: %v %s", err, out)
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
 }
@@ -619,4 +625,38 @@ func monorepo(t *testing.T) string {
 	}
 	repoAt(t, dir)
 	return dir
+}
+
+// Offline, neither Mend scanner uploads anything: Mend has no offline form, so both refuse before
+// the checkout and the agent, and say where the inventory would have gone.
+func TestMendRefusesOffline(t *testing.T) {
+	offline(t)
+	tenant := &fakeMend{projects: map[string][]string{}}
+	web := plugin.RepositoryTarget{URL: monorepo(t), Paths: []string{"services/web"}}
+	cfg := plugin.Config{"productToken": "tok", "deny": []any{"MIT"}}
+	sca := mendSCAScanner{info: NewMendSCA().Info(), run: tenant.run, env: fakeMendEnv,
+		api: func(string, string) mendResults { return tenant }}
+	lic := mendLicensesScanner{info: NewMendLicenses().Info(), run: tenant.run, env: fakeMendEnv,
+		api: func(string, string) mendInventory { return tenant }}
+
+	_, scaErr := sca.Scan(context.Background(), web, cfg)
+	_, licErr := lic.Scan(context.Background(), web, cfg)
+	for name, err := range map[string]error{"sca": scaErr, "licenses": licErr} {
+		if err == nil || !strings.HasPrefix(err.Error(), "mend does not run offline") ||
+			!strings.Contains(err.Error(), "https://saas.mend.io") || !strings.Contains(err.Error(), netpolicy.Because()) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if tenant.uploads != 0 {
+		t.Errorf("uploads = %d offline, want none", tenant.uploads)
+	}
+	noServer := func(k string) string {
+		if k == envMendURL {
+			return ""
+		}
+		return "x"
+	}
+	if err := mendOfflineRefusal(noServer); err == nil || !strings.Contains(err.Error(), "to the Mend server") {
+		t.Errorf("with no server set, err = %v", err)
+	}
 }

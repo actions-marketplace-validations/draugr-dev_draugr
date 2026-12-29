@@ -39,8 +39,8 @@ func (s Severity) Rank() int {
 // AtLeast reports whether s is at least as severe as other.
 func (s Severity) AtLeast(other Severity) bool { return s.Rank() >= other.Rank() }
 
-// Escalate returns the next-higher severity band; critical is already the maximum. Used by
-// exploitability enrichment to bump a finding one band.
+// Escalate returns the next-higher severity level; critical is already the maximum. Used by
+// exploitability enrichment to bump a finding one level.
 func (s Severity) Escalate() Severity {
 	switch s {
 	case SeverityLow:
@@ -52,10 +52,10 @@ func (s Severity) Escalate() Severity {
 	}
 }
 
-// Deescalate returns the next-lower severity band; low is already the minimum. Used by
-// reachability analysis to rank a finding one band down when nothing can reach it.
+// Deescalate returns the next-lower severity level; low is already the minimum. Used by
+// reachability analysis to rank a finding one level down when nothing can reach it.
 //
-// One band, not several, and never to nothing. A call graph is evidence about how the code is
+// One level, not several, and never to nothing. A call graph is evidence about how the code is
 // called today, not a proof that the flaw cannot be triggered. Reflection and dynamic dispatch
 // are invisible to it, and the call that makes it reachable can be written tomorrow. Ranking it
 // below the things that are reachable is the useful part; making it disappear would be a
@@ -73,9 +73,10 @@ func (s Severity) Deescalate() Severity {
 	}
 }
 
-// severityFromScore maps a numeric CVSS-style score (0–10) to a band, using the standard
-// CVSS v3 ranges.
-func severityFromScore(score float64) Severity {
+// SeverityFromScore maps a numeric CVSS-style score (0–10) to a band, using the standard
+// CVSS v3 ranges. Exported for a scanner that reads a score from somewhere other than
+// security-severity and has to band it the way every other score is banded.
+func SeverityFromScore(score float64) Severity {
 	switch {
 	case score >= 9.0:
 		return SeverityCritical
@@ -101,22 +102,65 @@ func severityFromLevel(l Level) Severity {
 	}
 }
 
+// NotScoredYet is the rating, and the end of the message, of a vulnerability its source has not
+// scored yet, which ranks as high until a score arrives: Trivy's UNKNOWN, Grype's Unknown, an OSV
+// record with no severity. A report that shows the rating's detail beside the message, as the
+// console does, trims MessageNotScoredYet from the message so the label is read once.
+const NotScoredYet = "not scored yet"
+
+// MessageNotScoredYet ends the message of a vulnerability not scored yet.
+const MessageNotScoredYet = " (" + NotScoredYet + ")"
+
 // Severity resolves a finding's normalized severity, in the order the SARIF/prioritization
 // design prescribes:
 //
 //  1. the finding's numeric score (CVSS / SARIF security-severity), if present;
-//  2. otherwise its SARIF level;
-//  3. then raised to floor if floor is more severe (a control-default floor, e.g. a leaked
+//  2. otherwise the scanner's own rating, where one decided it (see Rating);
+//  3. otherwise its SARIF level;
+//  4. then raised to floor if floor is more severe (a control-default floor, e.g. a leaked
 //     secret is never "low"). Pass an empty floor for no floor.
 func (r Result) Severity(floor Severity) Severity {
 	base := severityFromLevel(r.Level)
-	if r.HasScore {
-		base = severityFromScore(r.Score)
+	switch {
+	case r.HasScore:
+		base = SeverityFromScore(r.Score)
+	case r.Rating != nil && r.Rating.Severity.Rank() > 0:
+		base = r.Rating.Severity
 	}
 	if floor.Rank() > base.Rank() {
 		return floor
 	}
 	return base
+}
+
+// RankedSeverity is the severity the finding's priority band was computed from: its own rating
+// held at the control's minimum severity, then moved by every signal that argued with it.
+//
+// The order is the prioritizer's, read back from what it recorded on the finding:
+//
+//  1. the rating, the score, the scanner's rating or the SARIF level as Severity resolves it, held
+//     at SeverityFloor where the control's floor raised it;
+//  2. Escalation.To, where exploitability data or dependency health raised it;
+//  3. Reachability.RankedAs, where an unreachable verdict lowered it, or Shipped.RankedAs, where no
+//     binary built from the finding's dependency file installs its version. Last because these are
+//     applied last: a deprecated package can raise a low finding to medium and a proof that nothing
+//     reaches it can then lower it back, and the band was computed from the lowered value. At most
+//     one of the two is set, since a finding is lowered one step at most.
+//
+// This is the severity the console, markdown and HTML print beside the band, and the one a
+// severity gate judges. The machine formats carry the scanner's own rating unchanged beside the
+// records that moved it, so a reader can check this value against them.
+func (r Result) RankedSeverity() Severity {
+	if r.Reachability != nil && r.Reachability.State == ReachabilityUnreachable && r.Reachability.RankedAs != "" {
+		return r.Reachability.RankedAs
+	}
+	if r.Shipped != nil && r.Shipped.State == ShippedAbsent && r.Shipped.RankedAs != "" {
+		return r.Shipped.RankedAs
+	}
+	if r.Escalation != nil && r.Escalation.To != "" {
+		return r.Escalation.To
+	}
+	return r.Severity(r.SeverityFloor)
 }
 
 // legacyLevelWords maps the SARIF level a gate used to be set to onto the band it means.

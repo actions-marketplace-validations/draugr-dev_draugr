@@ -38,6 +38,8 @@ project or group access token with **`api`** scope and at least **Developer** ro
 
 That variable is the one thing GitLab cannot do for you, and it is worth knowing why.
 
+To scan an image before pushing it, see [Scanning an image before it is pushed](../../internal/controllers/images.md#scanning-an-image-before-it-is-pushed).
+
 ## `CI_JOB_TOKEN` will not work, and it is the obvious thing to reach for
 
 GitLab puts `CI_JOB_TOKEN` in every job, so it is the credential already to hand. It is **read-only
@@ -72,8 +74,16 @@ This is on by default and needs nothing set up.
 sticky comment, one note per merge request, edited in place on each push rather than stacking up.
 The gate is on what the change *introduces* (`DRAUGR_FAIL_ON_NEW_PRIORITY`, default `P1`), not on
 the backlog it inherited, so a project with two hundred existing findings is not blocked on every
-merge request. `DRAUGR_DIFF_VIEW` decides what the comment says. See [gate PRs on new
+merge request. Set it empty and the descriptor's
+[`config.gate.failOnNew`](../reference/saga-schema.md#configgate) is the gate, which a release
+without `draugr diff --saga` ignores. `DRAUGR_DIFF_VIEW` decides what the comment says. See [gate PRs on new
 findings](pr-diff.md) for what the states mean and how findings are matched across two scans.
+`DRAUGR_TRUST_DESCRIPTOR_CHANGE` takes the digest a failing diff prints for a merge request that
+changes its descriptor on purpose; see [when a pull request changes its own
+descriptor](pr-diff.md#when-a-pull-request-changes-its-own-descriptor).
+
+A merge request that adds the project's first descriptor has none at the merge base, and is compared
+against no findings instead: every finding is new and the gate applies to them.
 
 **On the default branch** it scans the whole descriptor and applies the descriptor's own gate.
 
@@ -150,6 +160,36 @@ Without `config.sbom` there is nothing to render: the format says so rather than
 document, because an SBOM report with no SBOM behind it is a clean-looking answer to a question
 nobody asked. Requires Syft, which `draugr tools install` provisions.
 
+## Server
+
+The [`draugr-api` publisher](reports-and-publishers.md#a-server-that-keeps-your-runs) sends each run
+to a Draugr server, which keeps it with the runs before it. Without a server, the scan still decides
+the verdict and the gate.
+
+Create an ingest token for the project on your server. It is write-only and scoped to that project.
+
+[Publish runs to a Draugr server](publish-to-a-draugr-server.md) goes from creating the token to the
+first run in the console. The hosted server, [app.draugr.dev](https://app.draugr.dev), takes sign-ups
+by invitation for now, and you can [ask for one](https://draugr.dev/contact/?about=early-access). A
+server you run yourself works the same way at its own address.
+
+In *Settings → CI/CD → Variables*, add `DRAUGR_API_TOKEN` as a **masked** variable and
+`DRAUGR_API_URL` as a plain one holding the server's address. GitLab puts every CI/CD variable in
+each job's environment, so the template needs no change. Protect both or neither, because a pipeline
+that receives one without the other fails its scan.
+
+The template publishes from branch pipelines only, since a merge request's scans run with
+`--no-publish`.
+
+Add the publisher to the descriptor, beside any it already has:
+
+```yaml
+# draugr.saga.yaml
+config:
+  publishers:
+    - kind: draugr-api
+```
+
 ## Tune it
 
 Override any variable on the job:
@@ -159,7 +199,7 @@ draugr:
   variables:
     DRAUGR_SAGA: services/api/draugr.saga.yaml
     DRAUGR_VERSION: v0.90.0               # empty installs the latest release
-    DRAUGR_FAIL_ON_NEW_PRIORITY: P2       # empty disables the differential gate
+    DRAUGR_FAIL_ON_NEW_PRIORITY: P2       # empty applies the descriptor's failOnNew, given diff --saga
     DRAUGR_DIFF_VIEW: actions             # the comment lists what to do, not every finding
     DRAUGR_GATE_DEFAULT_BRANCH: "false"   # keep the default branch green so the widgets populate
     DRAUGR_TOOLS: "false"                 # a runner image that already has the scanners
@@ -192,6 +232,10 @@ descriptor declares that no enabled control examines. The pipeline that goes gre
 opened your images. Add `--fail-on-uncovered` to make that a failing job on a descriptor meant to be
 complete.
 
+Where GitLab's SAST or dependency scanning already runs in the pipeline, Draugr can read the
+reports it writes, and their findings join those of Draugr's own scanners, ranked and gated the same
+way: see [Import GitLab's security reports](importing-sarif.md#import-gitlabs-security-reports).
+
 ## Without the template
 
 Nothing above is magic. The whole integration is the binary plus the environment GitLab already
@@ -202,7 +246,7 @@ draugr:
   image: alpine:3.22
   script:
     - apk add --no-cache bash curl git ca-certificates
-    - curl -fsSL https://draugr.dev/install.sh | sh
+    - curl -fsSL 'https://draugr.dev/install.sh?ci' | sh
     - export PATH="$HOME/.local/bin:$HOME/.draugr/bin:$PATH"
     - draugr scan draugr.saga.yaml -o draugr-out --report gitlab-codequality
   artifacts:

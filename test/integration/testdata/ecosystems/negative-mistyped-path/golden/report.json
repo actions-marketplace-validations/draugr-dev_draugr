@@ -1,4 +1,43 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "api",
+      "control": "sca",
+      "ecosystem": "pip",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "a2dcc0014f5349c3",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "manifest",
+          "line": 2,
+          "path": "services/api/requirements.txt",
+          "repository": "./negative-mistyped-path"
+        }
+      ],
+      "package": "Flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade Flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "services/api/requirements.txt:2"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "api": {},
+    "web": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -6,6 +45,9 @@
       "highestPriority": "P1",
       "name": "sca",
       "notes": 0,
+      "reported": [
+        "trivy-fs"
+      ],
       "scanErrors": [
         "trivy-fs: paths \"services/wbe\": not in the repository at 2278d40c2894"
       ],
@@ -19,12 +61,15 @@
       "highest": "",
       "name": "secrets",
       "notes": 0,
+      "reported": [
+        "gitleaks"
+      ],
       "scanErrors": [
         "gitleaks: paths \"services/wbe\": not in the repository at 2278d40c2894"
       ],
       "threshold": "",
       "total": 0,
-      "verdict": "pass",
+      "verdict": "fail",
       "warnings": 0
     }
   ],
@@ -50,6 +95,11 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
@@ -69,13 +119,40 @@
       "url": "./negative-mistyped-path"
     }
   ],
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "trivy",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
-      "name": "gitleaks",
+      "failed": [
+        {
+          "component": "web",
+          "control": "sca",
+          "detail": "trivy-fs: paths \"services/wbe\": not in the repository at 2278d40c2894",
+          "kind": "repository",
+          "target": "./negative-mistyped-path"
+        }
+      ],
+      "name": "trivy-fs",
       "version": "<cleared>"
     },
     {
-      "name": "trivy-fs",
+      "failed": [
+        {
+          "component": "web",
+          "control": "secrets",
+          "detail": "gitleaks: paths \"services/wbe\": not in the repository at 2278d40c2894",
+          "kind": "repository",
+          "target": "./negative-mistyped-path"
+        }
+      ],
+      "name": "gitleaks",
       "version": "<cleared>"
     }
   ],
@@ -90,7 +167,19 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 4,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 2
   },
+  "targets": [
+    {
+      "components": [
+        "api",
+        "web"
+      ],
+      "kind": "repository",
+      "status": "reached",
+      "target": "./negative-mistyped-path"
+    }
+  ],
   "verdict": "fail"
 }

@@ -54,6 +54,10 @@ config:
           name: chainguard-images   # read from the signature on cgr.dev/chainguard/static:latest
 ```
 
+An image declared with a separate `digest:` is written as `<repository>@<digest>`, the digest the
+signature was read against. The control matches a signer's `images` against that form as well as
+against `image` as written, so the signer covers the image it was read from.
+
 Generating a pattern would mean guessing how broad to be, and one that is too broad accepts
 signatures from people the reader did not mean to trust. That passes validation: the schema can
 refuse a signer that recognizes nobody and cannot refuse one that recognizes too many. So what it
@@ -90,7 +94,9 @@ published by somebody else and carries no signature. A signer proposed for an im
 is a policy that can only fail.
 
 **A signature whose identity cannot be read produces no signer either.** "Signed by somebody" is
-not something to check against.
+not something to check against. Nor does an identity whose issuer cannot be read: the issuer is
+read from the signature like the identity, never assumed, because the same identity from another
+issuer is another signer.
 
 **Nothing is inferred about `unmatched`.** Whether an uncovered image is a gap or a fact about the
 ecosystem is a judgment belonging to whoever answers for the verdict, and moving from observing to

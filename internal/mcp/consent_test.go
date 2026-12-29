@@ -110,7 +110,7 @@ func TestScanDeliversTheDescriptorsPublishers(t *testing.T) {
 			"components:\n  - name: api\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, res, err := scanTool(builtins.Registry(), ScanAlways)(context.Background(), nil, ScanInput{Path: path})
+	_, res, err := scanTool(builtins.Registry(), ScanAlways, nil)(context.Background(), nil, ScanInput{Path: path})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestScanReportsNoDeliveryWhenNoneIsConfigured(t *testing.T) {
 		"project: app\nrelease:\n  version: \"1.0\"\ncomponents:\n  - name: api\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, res, err := scanTool(builtins.Registry(), ScanAlways)(context.Background(), nil, ScanInput{Path: path})
+	_, res, err := scanTool(builtins.Registry(), ScanAlways, nil)(context.Background(), nil, ScanInput{Path: path})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -199,8 +199,10 @@ func TestEffectsModeAsksWhenAnyComponentPlansAnEffect(t *testing.T) {
 	if !needsApproval(ScanEffects, p) {
 		t.Fatalf("a plan with dast against a host should ask: %+v", p)
 	}
-	if len(p.effects) != 1 || !strings.HasPrefix(p.effects[0], "nuclei (network)") {
-		t.Errorf("effects = %v, want the one nuclei declares", p.effects)
+	// The probe traffic, and the out-of-band callbacks interactsh: false would turn off.
+	if len(p.effects) != 2 || !strings.HasPrefix(p.effects[0], "nuclei (disclosure)") ||
+		!strings.HasPrefix(p.effects[1], "nuclei (network)") {
+		t.Errorf("effects = %v, want the two nuclei declares", p.effects)
 	}
 	if p.components != 2 {
 		t.Errorf("components = %d, want 2", p.components)
@@ -211,6 +213,32 @@ func TestEffectsModeAsksWhenAnyComponentPlansAnEffect(t *testing.T) {
 	model.Components[0].Repositories = []saga.Repository{{URL: "https://example.com/api.git"}}
 	if p := mustPlan(t, model); needsApproval(ScanEffects, p) {
 		t.Errorf("a repository-only plan should not ask: %+v", p.effects)
+	}
+}
+
+// trivy-fs discloses only for a component whose block sets resolveMaven. Two components in two
+// repositories, one setting it: the scan asks, and names trivy-fs once. With neither setting it,
+// the same plan reads only.
+func TestEffectsModeAsksOnlyWhereResolveMavenIsSet(t *testing.T) {
+	model := &saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{"sca": {"enabled": true}}},
+		Components: []saga.Component{
+			{Name: "api", Repositories: []saga.Repository{{URL: "https://example.com/api.git"}},
+				Controls: map[string]saga.ControllerSettings{"sca": {"trivyFs": map[string]any{"resolveMaven": true}}}},
+			{Name: "web", Repositories: []saga.Repository{{URL: "https://example.com/web.git"}}},
+		},
+	}
+	p := mustPlan(t, model)
+	if !needsApproval(ScanEffects, p) {
+		t.Fatalf("a component resolving poms against Maven Central should ask: %+v", p)
+	}
+	if len(p.effects) != 1 || !strings.HasPrefix(p.effects[0], "trivy-fs (disclosure)") {
+		t.Errorf("effects = %v, want trivy-fs's disclosure once", p.effects)
+	}
+
+	model.Components[0].Controls = nil
+	if p := mustPlan(t, model); needsApproval(ScanEffects, p) {
+		t.Errorf("trivy-fs without resolveMaven should not ask: %v", p.effects)
 	}
 }
 
@@ -402,5 +430,32 @@ func TestATLSScanAsksBeforeItConnects(t *testing.T) {
 	}
 	if !slices.ContainsFunc(p.effects, func(e string) bool { return strings.HasPrefix(e, "draugr-tls (network)") }) {
 		t.Errorf("effects = %v, want the one draugr-tls declares", p.effects)
+	}
+}
+
+// Dependency health sends the packages a scan finds to deps.dev. No scanner declares that, so the
+// plan names it itself, and a scan that would otherwise run unasked asks first.
+func TestEffectsModeAsksBeforeDependencyHealth(t *testing.T) {
+	model := &saga.Model{
+		Config: saga.Config{Controls: map[string]saga.ControllerSettings{"secrets": {"enabled": true}}},
+		Components: []saga.Component{
+			{Name: "api", Repositories: []saga.Repository{{URL: "https://example.com/api.git"}}},
+			{Name: "web", Repositories: []saga.Repository{{URL: "https://example.com/web.git"}}},
+		},
+	}
+	if p := mustPlan(t, model); needsApproval(ScanEffects, p) {
+		t.Fatalf("a repository-only plan should not ask: %+v", p.effects)
+	}
+	model.Config.DependencyHealth = &saga.DependencyHealthConfig{Enabled: true}
+	p := mustPlan(t, model)
+	if !needsApproval(ScanEffects, p) {
+		t.Fatalf("a plan enabling dependency health should ask: %+v", p)
+	}
+	want := "dependency health (disclosure): sends package URLs to api.deps.dev"
+	if !slices.Contains(p.effects, want) {
+		t.Errorf("effects = %v, want %q", p.effects, want)
+	}
+	if msg := describeScan(p, "app.saga.yaml"); !strings.Contains(msg, want) {
+		t.Errorf("the prompt does not name it:\n%s", msg)
 	}
 }

@@ -15,6 +15,50 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "by-advisory",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-grype-fs\"]",
+              "repositoryScopes": "[{\"url\":\"./options-grype-fs\",\"paths\":[\"by-advisory\"]}]",
+              "settings": "{\"sca\":{\"grypeFs\":\"a8753321bb5645e8\",\"trivyFs\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "default",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-grype-fs\"]",
+              "repositoryScopes": "[{\"url\":\"./options-grype-fs\",\"paths\":[\"default\"]}]",
+              "settings": "{\"sca\":{\"grypeFs\":\"26b3426b2593763c\",\"trivyFs\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "grype-yaml",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./options-grype-fs\"]",
+              "repositoryScopes": "[{\"url\":\"./options-grype-fs\",\"paths\":[\"grype-yaml\"]}]",
+              "settings": "{\"sca\":{\"grypeFs\":\"26b3426b2593763c\",\"trivyFs\":\"5acf3ff77b442067\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"scanner\",\"repository\":\"./options-grype-fs\",\"path\":\".grype.yaml\",\"digests\":[\"be302726a8a386fa\"]}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./options-grype-fs",
               "revision": "<cleared>"
@@ -50,8 +94,10 @@
           "properties": {
             "component": "by-advisory",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "5.4",
               "fixedVersion": "5.4",
               "name": "pyyaml",
               "purl": "pkg:pypi/pyyaml@5.3.1",
@@ -59,6 +105,7 @@
             },
             "priority": "P1",
             "repository": "./options-grype-fs",
+            "scanner": "grype-fs",
             "security-severity": "9",
             "tool": "grype"
           },
@@ -89,8 +136,10 @@
           "properties": {
             "component": "default",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "5.4",
               "fixedVersion": "5.4",
               "name": "pyyaml",
               "purl": "pkg:pypi/pyyaml@5.3.1",
@@ -98,6 +147,7 @@
             },
             "priority": "P1",
             "repository": "./options-grype-fs",
+            "scanner": "grype-fs",
             "security-severity": "9",
             "tool": "grype"
           },
@@ -127,8 +177,10 @@
           "properties": {
             "component": "grype-yaml",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "python",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -136,6 +188,7 @@
             },
             "priority": "P1",
             "repository": "./options-grype-fs",
+            "scanner": "grype-fs",
             "security-severity": "7",
             "tool": "grype"
           },

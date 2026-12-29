@@ -3,12 +3,17 @@ package scanners
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/draugr-dev/draugr/internal/git"
 	"github.com/draugr-dev/draugr/internal/netpolicy"
+	"github.com/draugr-dev/draugr/internal/standin"
 	"github.com/draugr-dev/draugr/pkg/plugin"
 	"github.com/draugr-dev/draugr/pkg/sarif"
 )
@@ -49,7 +54,7 @@ func TestGrypeArgv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"grype", "registry:repo/app:1.0", "-q", "-o", "sarif", "--by-cve"}
+	want := []string{"grype", "registry:repo/app:1.0", "-o", "sarif", "--by-cve"}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv = %v, want %v", argv, want)
 	}
@@ -92,7 +97,7 @@ func TestGrypeArgvErrors(t *testing.T) {
 }
 
 func TestGrypeFSArgs(t *testing.T) {
-	want := []string{"grype", "dir:/checkout", "-q", "-o", "sarif", "--by-cve"}
+	want := []string{"grype", "dir:/checkout", "-o", "sarif", "--by-cve"}
 	if got := grypeFSArgs("/checkout", nil); !slices.Equal(got, want) {
 		t.Errorf("args = %v, want %v", got, want)
 	}
@@ -140,8 +145,8 @@ func TestGrypeNeverFiltersInsideTheTool(t *testing.T) {
 }
 
 func TestGrypeEnvOnlyDisablesUpdatesOffline(t *testing.T) {
-	if env := grypeEnv(); env != nil {
-		t.Errorf("online, Grype should run with the ambient environment, got %v", env)
+	if env := grypeEnv(); slices.Contains(env, "GRYPE_DB_AUTO_UPDATE=false") {
+		t.Errorf("online env = %v, want Grype free to refresh its database", env)
 	}
 	netpolicy.SetOffline(true)
 	t.Cleanup(func() { netpolicy.SetOffline(false) })
@@ -151,36 +156,116 @@ func TestGrypeEnvOnlyDisablesUpdatesOffline(t *testing.T) {
 	}
 }
 
-const grypeRepoSARIF = `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"grype"}},"results":[
-{"ruleId":"CVE-1-requests","level":"error","message":{"text":"vuln"},
- "locations":[{"physicalLocation":{"artifactLocation":{"uri":"/app/requirements.txt"}}}]}]}]}`
-
-// TestGrypeRepoPathsAreRepositoryRelative covers the one transformation this scanner exists to
-// apply. Grype roots directory paths at the directory it scanned, so they arrive looking absolute
-// and survive the checkout-relative rewrite untouched.
-func TestGrypeRepoPathsAreRepositoryRelative(t *testing.T) {
-	s := repoScanner{
-		info: plugin.ScannerInfo{Name: "grype-fs", Controls: []string{"sca"}},
-		args: grypeFSArgs,
-		checkout: func(_ context.Context, _, _ string, _ git.Scope) (git.Tree, func(), error) {
-			return git.Tree{Dir: "/tmp/checkout-1"}, func() {}, nil
-		},
-		parse: parseGrypeRepoSARIF,
-		run: func(context.Context, string, []string) ([]byte, error) {
-			return []byte(grypeRepoSARIF), nil
-		},
+// The application update check reaches toolbox-data.anchore.io from every scan, offline included,
+// and logs its failure at ERROR, where it would be the line quoted for an unrelated failure.
+func TestGrypeEnvNeverChecksForANewerGrype(t *testing.T) {
+	t.Cleanup(func() { netpolicy.SetOffline(false) })
+	for _, offline := range []bool{false, true} {
+		netpolicy.SetOffline(offline)
+		if got := grypeEnv(); !slices.Contains(got, "GRYPE_CHECK_FOR_APP_UPDATE=false") {
+			t.Errorf("offline=%v: env = %v, want the application update check off", offline, got)
+		}
 	}
-	rep, err := s.Scan(context.Background(), plugin.RepositoryTarget{URL: "u"}, nil)
+}
+
+// A failed Grype scan says why. Grype writes the reason to its log, which -q silences, so the
+// stand-in refuses -q. The stderr below is what grype 0.121.0 writes when its database no longer
+// matches the digest in import.json, with the color codes it adds without NO_COLOR, and the scan
+// runs through the real exec path with the stand-in on PATH.
+func TestGrypeFSErrorCarriesWhatGrypeSaid(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do [ \"$a\" = -q ] && exit 3; done\n" +
+		"printf '%s\\n' '[0000]  WARN no explicit name and version provided for directory source, deriving artifact ID from the given path (which is not ideal) from=syft' >&2\n" +
+		"printf '%s\\n' 'Database checksum invalid, run `grype db delete` to remove it and `grype db update` to update.' >&2\n" +
+		"printf '[0000] ERROR \\033[31mfailed to load vulnerability db: bad db checksum (/home/u/.cache/grype/db/6/vulnerability.db): \"xxh64:55000f2cfe183096\" vs \"xxh64:4a9cf99fd7662c01\"\\033[0m\\n' >&2\n" +
+		"exit 1\n"
+	standin.Write(t, filepath.Join(bin, "grype"), []byte(script), 0o700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	useGrypeDB(t, execGrype)
+
+	for _, repo := range []string{"api", "worker"} {
+		s := NewGrypeFS().(repoScanner)
+		dir := t.TempDir()
+		s.checkout = func(context.Context, string, string, git.Scope) (git.Tree, func(), error) {
+			return git.Tree{Dir: dir}, func() {}, nil
+		}
+		_, err := s.Scan(context.Background(), plugin.RepositoryTarget{URL: repo}, nil)
+		if err == nil {
+			t.Fatalf("%s: want the scan to fail", repo)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "exit status 1") || !strings.Contains(msg, "bad db checksum") {
+			t.Errorf("%s: error = %q, want the exit status and grype's reason", repo, msg)
+		}
+		for _, noise := range []string{"\x1b", "[0000]", "WARN"} {
+			if strings.Contains(msg, noise) {
+				t.Errorf("%s: error = %q, carries %q", repo, msg, noise)
+			}
+		}
+	}
+}
+
+// TestGrypeRepoFindingsAreRepositoryRelativeAndCarryThePackage drives the repository scanner as it
+// is constructed, over two repositories, with Grype's own SARIF.
+//
+// testdata/grype-fs-flask.sarif is what Grype 0.118.0, with a database built 2026-10-04, wrote for
+// `grype dir:<root> -q -o sarif --by-cve` over a tree holding app/requirements.txt with flask
+// pinned at 0.12.2. Grype roots directory paths at the directory it scanned, so they arrive looking
+// absolute and survive the checkout-relative rewrite untouched. It also states the package on the
+// rule rather than the result, so the results read on their own carry no package identity.
+func TestGrypeRepoFindingsAreRepositoryRelativeAndCarryThePackage(t *testing.T) {
+	out, err := os.ReadFile("testdata/grype-fs-flask.sarif")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rep.Results) != 1 {
-		t.Fatalf("results = %d", len(rep.Results))
+	prior := grypeRunInDir
+	t.Cleanup(func() { grypeRunInDir = prior })
+	grypeRunInDir = func(_ context.Context, _ string, argv []string) ([]byte, error) {
+		fakeGrypeOutputs(t, argv, grypeJSON())
+		return out, nil
 	}
-	if got := rep.Results[0].Location.URI; got != "app/requirements.txt" {
-		t.Errorf("location = %q, want a repository-relative path: a leading slash anchors the "+
-			"finding nowhere in code scanning and stops it matching the same package reported "+
-			"by another scanner", got)
+
+	// The fixing version differs per advisory, so each finding has to take the package from its own
+	// rule rather than from whichever rule was read first.
+	fixedBy := map[string]string{
+		"CVE-2018-1000656-flask": "0.12.3",
+		"CVE-2019-1010083-flask": "1.0",
+		"CVE-2023-30861-flask":   "2.2.5",
+		"CVE-2026-27205-flask":   "3.1.3",
+	}
+	for _, repo := range []string{"api", "worker"} {
+		dir := t.TempDir()
+		s := NewGrypeFS().(repoScanner)
+		s.checkout = func(context.Context, string, string, git.Scope) (git.Tree, func(), error) {
+			return git.Tree{Dir: dir}, func() {}, nil
+		}
+		rep, err := s.Scan(context.Background(), plugin.RepositoryTarget{URL: repo}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Results) != len(fixedBy) {
+			t.Fatalf("%s: results = %d, want one per advisory in Grype's output", repo, len(rep.Results))
+		}
+		for _, r := range rep.Results {
+			if got := r.Location.URI; got != "app/requirements.txt" {
+				t.Errorf("%s: %s location = %q, want a repository-relative path: a leading slash "+
+					"anchors the finding nowhere in code scanning and stops it matching the same "+
+					"package reported by another scanner", repo, r.RuleID, got)
+			}
+			p := r.Package
+			if p == nil {
+				t.Errorf("%s: %s carries no package, so no VEX statement or other scanner's finding "+
+					"can be matched to it", repo, r.RuleID)
+				continue
+			}
+			if p.PURL != "pkg:pypi/flask@0.12.2" || p.Name != "flask" || p.Version != "0.12.2" || p.Ecosystem != "python" {
+				t.Errorf("%s: %s package = %+v", repo, r.RuleID, *p)
+			}
+			if want, ok := fixedBy[r.RuleID]; !ok || p.FixedVersion != want {
+				t.Errorf("%s: %s fixed version = %q, want %q", repo, r.RuleID, p.FixedVersion, want)
+			}
+		}
 	}
 }
 
@@ -305,13 +390,13 @@ func TestGrypeCacheVersionDegradesRatherThanGuessing(t *testing.T) {
 	}
 }
 
-func TestGrypeDBWarmRunsOnceAndNotOffline(t *testing.T) {
-	var calls int
+// grypeOpen is the command that reads Grype's database without scanning anything.
+var grypeOpen = []string{"grype", "db", "providers", "-o", "json"}
+
+func TestGrypeDBWarmUpdatesThenReadsOnceAndNeverUpdatesOffline(t *testing.T) {
+	var ran [][]string
 	w := &grypeDBWarmer{run: func(_ context.Context, argv []string) ([]byte, error) {
-		calls++
-		if !slices.Contains(argv, "update") {
-			t.Errorf("warm ran %v, want a database update", argv)
-		}
+		ran = append(ran, argv)
 		return nil, nil
 	}}
 	for range 3 {
@@ -319,18 +404,161 @@ func TestGrypeDBWarmRunsOnceAndNotOffline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if calls != 1 {
-		t.Errorf("warmed %d times, want once, the point is that concurrent jobs share one download", calls)
+	want := [][]string{{"grype", "db", "update", "-q"}, grypeOpen}
+	if !slices.EqualFunc(ran, want, slices.Equal) {
+		t.Errorf("warm ran %v, want %v: one download that concurrent jobs share, then one read "+
+			"that migrates what the download left", ran, want)
 	}
 
 	netpolicy.SetOffline(true)
 	t.Cleanup(func() { netpolicy.SetOffline(false) })
-	offline := &grypeDBWarmer{run: func(context.Context, []string) ([]byte, error) {
-		t.Error("an offline run must not reach out to warm a database it was told not to fetch")
-		return nil, nil
-	}}
+	ran = nil
+	offline := &grypeDBWarmer{run: w.run}
 	if err := offline.warm(context.Background()); err != nil {
-		t.Errorf("offline warm should be a no-op, not an error: %v", err)
+		t.Errorf("offline warm should not be an error: %v", err)
+	}
+	if want := [][]string{grypeOpen}; !slices.EqualFunc(ran, want, slices.Equal) {
+		t.Errorf("offline warm ran %v, want only %v: an offline run must not fetch a database it "+
+			"was told not to fetch, and still reads the one on disk", ran, want)
+	}
+}
+
+// A failed update is the warm's answer, and the database on disk is still read: a run whose
+// download failed scans whatever is there, and that is the database that may need migrating.
+func TestGrypeDBWarmReadsTheDatabaseAfterAFailedUpdate(t *testing.T) {
+	var opened bool
+	w := &grypeDBWarmer{run: func(_ context.Context, argv []string) ([]byte, error) {
+		if slices.Equal(argv, grypeOpen) {
+			opened = true
+			return nil, errors.New("exit status 1")
+		}
+		return nil, errors.New("unable to update vulnerability database")
+	}}
+	if err := w.warm(context.Background()); err == nil || !strings.Contains(err.Error(), "unable to update") {
+		t.Errorf("warm = %v, want the update's error rather than the read's", err)
+	}
+	if !opened {
+		t.Error("the database was not read after the update failed")
+	}
+}
+
+// useGrypeDB replaces the process-wide database preparation with one that runs run, for the test.
+func useGrypeDB(t *testing.T, run func(ctx context.Context, argv []string) ([]byte, error)) {
+	t.Helper()
+	prior := sharedGrypeDB
+	t.Cleanup(func() { sharedGrypeDB = prior })
+	sharedGrypeDB = &grypeDBWarmer{run: run}
+}
+
+// grypeMigratingStandIn is a grype that behaves as the real one does over a database an older Grype
+// imported. `grype db providers` migrates it, which takes a moment, and a scan that starts before
+// the migration has finished fails as the real one does, with a checksum that no longer matches.
+// Each invocation is logged to $GRYPE_STANDIN_STATE/log so a test can read the order.
+const grypeMigratingStandIn = `#!/bin/sh
+state="$GRYPE_STANDIN_STATE"
+if [ "$1" = db ] && [ "$2" = providers ]; then
+  echo open-start >> "$state/log"
+  sleep 0.2
+  : > "$state/migrated"
+  echo open-end >> "$state/log"
+  echo '[]'
+  exit 0
+fi
+if [ "$1" = db ]; then
+  echo "db $2" >> "$state/log"
+  exit 0
+fi
+echo "scan $1" >> "$state/log"
+if [ ! -f "$state/migrated" ]; then
+  echo '[0000] ERROR failed to load vulnerability db: bad db checksum' >&2
+  exit 1
+fi
+prev=
+for a in "$@"; do
+  if [ "$prev" = -o ]; then
+    case "$a" in
+      json=*) printf '{"matches": [], "ignoredMatches": [], "source": {"type": "directory", "target": "/src"}}' > "${a#json=}" ;;
+      cyclonedx-json=*) printf '{"components": []}' > "${a#cyclonedx-json=}" ;;
+    esac
+  fi
+  prev=$a
+done
+echo '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"grype"}},"results":[]}]}'
+`
+
+// TestGrypeScansReadTheDatabaseOnceBeforeAnyScan runs Grype scans of two repositories and an image
+// at once, through the real exec path, against a stand-in grype whose database has to be migrated
+// before it can be scanned. Every scan has to wait for the one read that migrates it, the read has
+// to happen once however many scans arrive, and offline it has to happen too, because an offline
+// run has no prewarm to do it.
+func TestGrypeScansReadTheDatabaseOnceBeforeAnyScan(t *testing.T) {
+	t.Cleanup(func() { netpolicy.SetOffline(false) })
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offline=%v", offline), func(t *testing.T) {
+			netpolicy.SetOffline(offline)
+			bin, state := t.TempDir(), t.TempDir()
+			standin.Write(t, filepath.Join(bin, "grype"), []byte(grypeMigratingStandIn), 0o700)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("GRYPE_STANDIN_STATE", state)
+			useGrypeDB(t, execGrype)
+
+			scans := map[string]func(context.Context) error{}
+			for _, repo := range []string{"api", "worker"} {
+				s := NewGrypeFS().(repoScanner)
+				dir := t.TempDir()
+				s.checkout = func(context.Context, string, string, git.Scope) (git.Tree, func(), error) {
+					return git.Tree{Dir: dir}, func() {}, nil
+				}
+				scans["repository "+repo] = func(ctx context.Context) error {
+					_, err := s.Scan(ctx, plugin.RepositoryTarget{URL: repo}, nil)
+					return err
+				}
+			}
+			image := NewGrype()
+			scans["image"] = func(ctx context.Context) error {
+				_, err := image.Scan(ctx, plugin.ImageTarget{Ref: "registry.example/app:1"}, nil)
+				return err
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			errs := make(map[string]error, len(scans))
+			var mu sync.Mutex
+			for name, scan := range scans {
+				wg.Go(func() {
+					<-start
+					err := scan(context.Background())
+					mu.Lock()
+					errs[name] = err
+					mu.Unlock()
+				})
+			}
+			close(start)
+			wg.Wait()
+			for name, err := range errs {
+				if err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+			}
+
+			log, err := os.ReadFile(filepath.Join(state, "log")) // #nosec G304 -- under the test's temp dir
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Fields(strings.ReplaceAll(string(log), " ", "_"))
+			if n := slices.Index(lines, "open-end"); n != 1 || lines[0] != "open-start" {
+				t.Errorf("grype ran %v, want the database read to finish before any scan starts", lines)
+			}
+			if n := strings.Count(string(log), "open-start"); n != 1 {
+				t.Errorf("the database was read %d times, want once however many scans run", n)
+			}
+			if n := strings.Count(string(log), "scan "); n != len(scans) {
+				t.Errorf("grype scanned %d times, want %d", n, len(scans))
+			}
+			if strings.Contains(string(log), "db update") {
+				t.Errorf("a scan ran `grype db update`, which belongs to the prewarm alone: %v", lines)
+			}
+		})
 	}
 }
 

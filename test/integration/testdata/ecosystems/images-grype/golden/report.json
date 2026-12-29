@@ -1,4 +1,40 @@
 {
+  "actions": [
+    {
+      "clears": 1,
+      "component": "images-grype",
+      "control": "images",
+      "ecosystem": "python",
+      "findings": "<cleared>",
+      "fixedVersions": [
+        "0.12.3"
+      ],
+      "from": "0.12.2",
+      "id": "8f0eb27663172324",
+      "kind": "bump",
+      "locations": [
+        {
+          "kind": "image",
+          "path": "127.0.0.1:18080/images-grype:1.0"
+        }
+      ],
+      "package": "flask",
+      "priority": "P1",
+      "ruleIds": [
+        "CVE-2018-1000656-flask"
+      ],
+      "severity": "high",
+      "target": "0.12.3",
+      "title": "Upgrade flask 0.12.2",
+      "versioning": "pypi",
+      "where": [
+        "images-grype:1.0"
+      ]
+    }
+  ],
+  "componentLabels": {
+    "images-grype": {}
+  },
   "controls": [
     {
       "errors": 1,
@@ -24,9 +60,27 @@
     ]
   },
   "draugr": "<cleared>",
+  "effects": {
+    "allowed": [],
+    "declared": [],
+    "used": []
+  },
   "gate": {
     "failOnPriority": "P1"
   },
+  "notChecked": [
+    {
+      "component": "images-grype",
+      "controls": [
+        "iac",
+        "sast",
+        "sca",
+        "secrets"
+      ],
+      "reason": "controls off: iac, sast, sca, secrets",
+      "what": "repositories"
+    }
+  ],
   "priorities": {
     "p1": 1,
     "p2": 0,
@@ -37,6 +91,15 @@
   "release": {
     "version": "1.0"
   },
+  "scannerData": [
+    {
+      "data": "vulnerability database",
+      "downloaded": "<cleared>",
+      "published": "<cleared>",
+      "tool": "grype",
+      "version": "<cleared>"
+    }
+  ],
   "scanners": [
     {
       "name": "grype",
@@ -54,7 +117,18 @@
     "deduped": 0,
     "durationMs": "<cleared>",
     "jobs": 1,
+    "peakToolMemoryBytes": "<cleared>",
     "scans": 1
   },
+  "targets": [
+    {
+      "components": [
+        "images-grype"
+      ],
+      "kind": "image",
+      "status": "reached",
+      "target": "127.0.0.1:18080/images-grype:1.0"
+    }
+  ],
   "verdict": "fail"
 }

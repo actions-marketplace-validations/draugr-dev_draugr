@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -36,6 +37,72 @@ func modelWith(settings saga.ControllerSettings, images ...saga.Image) (saga.Mod
 		}},
 	}
 	return m, &m.Components[0]
+}
+
+// A signer naming an image by repository and digest covers the image however the descriptor
+// declares that digest: beside a tag, written into `image`, or under a registry with a port. Two
+// signers, two images declared the first way, each checked against its own signer, and a third
+// image no signer names stays observed.
+func TestASignerNamingTheDigestCoversAnImageDeclaredWithIt(t *testing.T) {
+	t.Parallel()
+	const issuer = "https://accounts.google.com"
+	model, comp := modelWith(
+		signersBlock(
+			keylessSigner("cosign", "ghcr.io/sigstore/cosign/cosign@sha256:aaaa", issuer, "keyless@a.iam.gserviceaccount.com"),
+			keylessSigner("web", "registry.local:5000/acme/web@sha256:bbbb", issuer, "keyless@b.iam.gserviceaccount.com"),
+		),
+		saga.Image{Image: "ghcr.io/sigstore/cosign/cosign:v2.6.1", Digest: "sha256:aaaa"},
+		saga.Image{Image: "registry.local:5000/acme/web:2.0", Digest: "sha256:bbbb"},
+		saga.Image{Image: "ghcr.io/acme/other:1.0", Digest: "sha256:cccc"},
+	)
+	jobs, err := Provenance{}.Plan(model, comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, j := range jobs {
+		got[j.Target.(plugin.ImageTarget).Ref] = j.Config["signer"]
+	}
+	want := map[string]any{
+		"ghcr.io/sigstore/cosign/cosign:v2.6.1": "cosign",
+		"registry.local:5000/acme/web:2.0":      "web",
+		"ghcr.io/acme/other:1.0":                "",
+	}
+	for ref, signer := range want {
+		if got[ref] != signer {
+			t.Errorf("%s: signer = %v, want %q", ref, got[ref], signer)
+		}
+	}
+
+	// The digest written into `image` is matched as written, so the same signer covers it.
+	model, comp = modelWith(
+		signersBlock(keylessSigner("cosign", "ghcr.io/sigstore/cosign/cosign@sha256:aaaa", issuer, "keyless@a.iam.gserviceaccount.com")),
+		saga.Image{Image: "ghcr.io/sigstore/cosign/cosign@sha256:aaaa"},
+	)
+	jobs, err = Provenance{}.Plan(model, comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].Config["signer"] != "cosign" {
+		t.Errorf("jobs = %+v, want the image checked against cosign", jobs)
+	}
+}
+
+// One image matched by two signers through its two spellings is still two signers on one image,
+// which the control refuses rather than choosing between.
+func TestTwoSpellingsOfOneImageStillRefuseTwoSigners(t *testing.T) {
+	t.Parallel()
+	const issuer = "https://accounts.google.com"
+	model, comp := modelWith(
+		signersBlock(
+			keylessSigner("by-tag", "ghcr.io/acme/api:*", issuer, "keyless@a.iam.gserviceaccount.com"),
+			keylessSigner("by-digest", "ghcr.io/acme/api@sha256:aaaa", issuer, "keyless@b.iam.gserviceaccount.com"),
+		),
+		saga.Image{Image: "ghcr.io/acme/api:1.0", Digest: "sha256:aaaa"},
+	)
+	if _, err := (Provenance{}).Plan(model, comp); err == nil || !strings.Contains(err.Error(), "more than one signer") {
+		t.Errorf("err = %v, want the overlap refused", err)
+	}
 }
 
 // The expectation is resolved by the control and handed to the scanner, so a job carries who is
@@ -309,6 +376,99 @@ func TestAggregateCountsPinningOverTheJobs(t *testing.T) {
 	}
 }
 
+// The scope line counts the signers a descriptor declares, not only the ones that covered an image.
+// A signer whose pattern matches nothing used to drop out of the count, so a descriptor whose every
+// pattern missed read "no signers declared" over a `signers:` block that is there.
+func TestScopeCountsTheSignersThatCoverNothing(t *testing.T) {
+	t.Parallel()
+	model, comp := modelWith(
+		signersBlock(
+			keylessSigner("our-ci", "ghcr.io/acme/*", "https://gitlab.com", "https://gitlab.com/acme//.gitlab-ci.yml@refs/heads/main"),
+			keylessSigner("old-ci", "registry.example.com/legacy/*", "https://gitlab.com", "https://gitlab.com/legacy//.gitlab-ci.yml@refs/heads/main"),
+		),
+		saga.Image{Image: "ghcr.io/acme/payments", Digest: "sha256:9c8f"},
+		saga.Image{Image: "docker.io/library/redis"},
+	)
+	jobs, err := Provenance{}.Plan(model, comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := make([]sarif.Report, 0, len(jobs))
+	for _, job := range jobs {
+		if got := fmt.Sprint(job.Config[declaredKey]); got != "[our-ci old-ci]" {
+			t.Errorf("%v: declared = %s, want both signers on every job, the uncovered image's included", job.Target, got)
+		}
+		// What the scanner reports back: the signer the job named, and the names it was handed,
+		// as a JSON array.
+		names, err := json.Marshal(job.Config[declaredKey])
+		if err != nil {
+			t.Fatal(err)
+		}
+		who := job.Config["signer"].(string)
+		if who == "" {
+			who = "no signer declared"
+		}
+		reports = append(reports, sarif.Report{Tool: cosignScanner, Provenance: []sarif.Provenance{{
+			Tool: cosignScanner,
+			Fields: []sarif.Field{
+				{Key: "signer", Value: who},
+				{Key: "pinned", Value: "tag"},
+				{Key: declaredKey, Value: string(names)},
+			},
+		}}})
+	}
+	res, err := Provenance{}.Aggregate(reports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := res.Report.Provenance[0].Describe(), "scope: 2 signers, 1 matching an image"; !strings.Contains(got, want) {
+		t.Errorf("account = %q, want it to contain %q", got, want)
+	}
+}
+
+func TestDescribeScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		declared, matching int
+		want               string
+	}{
+		{0, 0, "no signers declared"},
+		{1, 1, "1 signer"},
+		{3, 3, "3 signers"},
+		{1, 0, "1 signer, 0 matching an image"},
+		{3, 1, "3 signers, 1 matching an image"},
+	} {
+		if got := describeScope(tc.declared, tc.matching); got != tc.want {
+			t.Errorf("describeScope(%d, %d) = %q, want %q", tc.declared, tc.matching, got, tc.want)
+		}
+	}
+}
+
+// Each component is judged by the project's signers and its own, so the scope counts the union over
+// every job: three signers here, where no single component is judged by more than two. A signer
+// that matched an image counts even from a job that handed back no names.
+func TestScopeCountsTheSignersOfEveryComponent(t *testing.T) {
+	t.Parallel()
+	job := func(signer, declared string) sarif.Report {
+		fields := []sarif.Field{{Key: "signer", Value: signer}, {Key: "pinned", Value: "tag"}}
+		if declared != "" {
+			fields = append(fields, sarif.Field{Key: declaredKey, Value: declared})
+		}
+		return sarif.Report{Tool: cosignScanner, Provenance: []sarif.Provenance{{Tool: cosignScanner, Fields: fields}}}
+	}
+	res, err := Provenance{}.Aggregate([]sarif.Report{
+		job("org-ci", `["org-ci","payments-ci"]`),
+		job("no signer declared", `["org-ci","search-ci"]`),
+		job("legacy-ci", ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := res.Report.Provenance[0].Describe(), "scope: 4 signers, 2 matching an image"; !strings.Contains(got, want) {
+		t.Errorf("account = %q, want it to contain %q", got, want)
+	}
+}
+
 // An image nobody declared a signer for is counted apart from one carrying no signature at all.
 // The first is a policy that has not caught up with the inventory; the second is an artifact
 // nothing can be established about. The identities themselves stay off the row, which has three
@@ -523,5 +683,41 @@ func TestAggregateAccountStaysBoundedAsItGrows(t *testing.T) {
 	summary, _, _ := strings.Cut(got, " · cgr.dev")
 	if len(summary) > 3*80 {
 		t.Errorf("the summary is %d characters, past what three wrapped lines hold: %q", len(summary), summary)
+	}
+}
+
+// The schema's default for `unmatched` is what `draugr config keys` and an editor show; the control
+// reads its own constant. Held together, so the catalog never states a default the run does not use.
+func TestUnmatchedDeclaresTheDefaultTheControlApplies(t *testing.T) {
+	for _, o := range plugin.Options(provenanceOptionSchema) {
+		if o.Name != unmatchedKey {
+			continue
+		}
+		var node struct {
+			Default string `json:"default"`
+		}
+		if err := json.Unmarshal(o.Schema, &node); err != nil {
+			t.Fatal(err)
+		}
+		if got := provenanceOptionsFrom(nil, nil).unmatched; node.Default != got {
+			t.Errorf("unmatched declares %q, an unset one is %q", node.Default, got)
+		}
+		return
+	}
+	t.Fatal("the provenance control has no unmatched option")
+}
+
+// A signer declared once under config.controls is inherited by every component, and a problem with
+// it is reported once, not once per component that inherits it.
+func TestASignerDeclaredOnceIsRefusedOnce(t *testing.T) {
+	t.Parallel()
+	settings := signersBlock(saga.ControllerSettings{"name": "chainguard", "images": []any{"cgr.dev/*"},
+		"keyless": saga.ControllerSettings{"issuer": "https://token.actions.githubusercontent.com"}})
+	model, _ := modelWith(settings, saga.Image{Image: "cgr.dev/chainguard/static"})
+	model.Components = append(model.Components, saga.Component{Name: "web", Images: []saga.Image{{Image: "cgr.dev/chainguard/node"}}})
+
+	problems := Provenance{}.Validate(model)
+	if len(problems) != 1 || !strings.Contains(problems[0].Error(), "declares no identity") {
+		t.Errorf("problems = %v, want the signer refused once", problems)
 	}
 }

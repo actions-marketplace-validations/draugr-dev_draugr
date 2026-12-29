@@ -15,6 +15,24 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "ruby-bundler",
+            "fields": {
+              "controls": "[\"sca\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./ruby-bundler\"]",
+              "repositoryScopes": "[{\"url\":\"./ruby-bundler\"}]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]"
+            },
+            "tool": "draugr/declared"
+          },
+          {
             "fields": {
               "repository": "./ruby-bundler",
               "revision": "<cleared>"
@@ -49,8 +67,10 @@
           "properties": {
             "component": "ruby-bundler",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "bundler",
+              "fixedRelease": "2.2.3.1",
               "fixedVersion": "2.2.3.1",
               "name": "rack",
               "purl": "pkg:gem/rack@2.2.3",
@@ -58,6 +78,7 @@
             },
             "priority": "P1",
             "repository": "./ruby-bundler",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2022-30122"

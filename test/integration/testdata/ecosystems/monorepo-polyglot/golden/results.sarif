@@ -15,11 +15,64 @@
       "properties": {
         "draugr/provenance": [
           {
+            "component": "api",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-polyglot\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-polyglot\",\"paths\":[\"services/api\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "api",
             "fields": {
               "coverage": "no go.mod found, so nothing here carries a verdict"
             },
             "tool": "govulncheck",
             "version": "<cleared>"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-polyglot\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-polyglot\",\"paths\":[\"services/web\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "component": "web",
+            "fields": {
+              "coverage": "no go.mod found, so nothing here carries a verdict"
+            },
+            "tool": "govulncheck",
+            "version": "<cleared>"
+          },
+          {
+            "component": "worker",
+            "fields": {
+              "controls": "[\"sast\",\"sca\",\"secrets\"]",
+              "criticality": "",
+              "exposure": "",
+              "repositories": "[\"./monorepo-polyglot\"]",
+              "repositoryScopes": "[{\"url\":\"./monorepo-polyglot\",\"paths\":[\"services/worker\"]}]",
+              "settings": "{\"sast\":{\"semgrep\":\"b7dc266d05bfd164\"}}"
+            },
+            "tool": "draugr/declared"
+          },
+          {
+            "fields": {
+              "controls": "[]",
+              "exclusions": "[]",
+              "files": "[{\"kind\":\"setting\",\"path\":\"${{ DRAUGR_SEALED_SEMGREP_RULES }}\",\"digests\":[\"3c14e98110ed4aff\"]}]"
+            },
+            "tool": "draugr/declared"
           },
           {
             "fields": {
@@ -87,8 +140,10 @@
           "properties": {
             "component": "api",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-polyglot",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-os-popen"
@@ -117,8 +172,10 @@
           "properties": {
             "component": "api",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "pip",
+              "fixedRelease": "0.12.3",
               "fixedVersion": "0.12.3",
               "name": "Flask",
               "purl": "pkg:pypi/flask@0.12.2",
@@ -126,6 +183,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-polyglot",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2018-1000656"
@@ -154,8 +212,10 @@
           "properties": {
             "component": "web",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "npm",
+              "fixedRelease": "1.2.6",
               "fixedVersion": "1.2.6",
               "name": "minimist",
               "purl": "pkg:npm/minimist@1.2.5",
@@ -163,6 +223,7 @@
             },
             "priority": "P1",
             "repository": "./monorepo-polyglot",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2021-44906"
@@ -191,8 +252,10 @@
           "properties": {
             "component": "web",
             "control": "sast",
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-polyglot",
+            "scanner": "semgrep",
             "tool": "Semgrep OSS"
           },
           "ruleId": "draugr-fixture-eval"
@@ -216,18 +279,22 @@
             "text": "aws-access-token has detected secret for file services/worker/deploy/aws.env."
           },
           "partialFingerprints": {
-            "author": "",
-            "commitMessage": "",
-            "commitSha": "",
-            "date": "",
-            "email": "",
             "primaryLocationLineHash/v1": "<cleared>"
           },
           "properties": {
             "component": "worker",
             "control": "secrets",
+            "draugr/rating": {
+              "fields": {
+                "level": "warning"
+              },
+              "severity": "medium"
+            },
+            "fingerprint": "<cleared>",
             "priority": "P1",
             "repository": "./monorepo-polyglot",
+            "scanner": "gitleaks",
+            "severityFloor": "high",
             "tool": "gitleaks"
           },
           "ruleId": "aws-access-token"
@@ -256,8 +323,10 @@
           "properties": {
             "component": "worker",
             "control": "sca",
+            "fingerprint": "<cleared>",
             "package": {
               "ecosystem": "gomod",
+              "fixedRelease": "v1.6.6",
               "fixedVersion": "v1.6.6",
               "name": "github.com/tidwall/gjson",
               "purl": "pkg:golang/github.com/tidwall/gjson@v1.6.5",
@@ -300,6 +369,7 @@
               ]
             },
             "repository": "./monorepo-polyglot",
+            "scanner": "trivy-fs",
             "tool": "trivy"
           },
           "ruleId": "CVE-2020-36067"

@@ -22,10 +22,10 @@ func TestKubeBenchInfo(t *testing.T) {
 	if info.Name != "kube-bench" || info.Binary != "kube-bench" {
 		t.Errorf("Info() = %+v", info)
 	}
-	if len(info.Controls) != 1 || info.Controls[0] != "infrastructure" {
+	if len(info.Controls) != 1 || info.Controls[0] != "kubernetes" {
 		t.Errorf("controls = %v, want [infrastructure]", info.Controls)
 	}
-	if len(info.TargetKinds) != 1 || info.TargetKinds[0] != plugin.TargetInfra {
+	if len(info.TargetKinds) != 1 || info.TargetKinds[0] != plugin.TargetKubernetes {
 		t.Errorf("target kinds = %v, want [infrastructure]", info.TargetKinds)
 	}
 }
@@ -53,7 +53,7 @@ func TestKubeBenchArgvDefaults(t *testing.T) {
 	// Stubbed absent, or the argv depends on whether the developer has run `draugr tools install
 	// kube-bench`. Which is a fact about the machine, not the default.
 	withoutProvisionedCfg(t)
-	plan, err := kubeBenchArgv(plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestKubeBenchArgvDefaults(t *testing.T) {
 // benchmark sixteen minor versions stale, and it under-reports. Draugr tells it the version.
 func TestKubeBenchArgvPassesTheDetectedClusterVersion(t *testing.T) {
 	withClusterVersion(t, "1.29", nil)
-	plan, err := kubeBenchArgv(plugin.InfraTarget{}, nil)
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestKubeBenchArgvPassesTheDetectedClusterVersion(t *testing.T) {
 // so rather than letting kube-bench pick one.
 func TestKubeBenchArgvRefusesToGuessTheVersion(t *testing.T) {
 	withClusterVersion(t, "", errors.New("no kubeconfig"))
-	_, err := kubeBenchArgv(plugin.InfraTarget{}, nil)
+	_, err := kubeBenchArgv(plugin.KubernetesTarget{}, nil)
 	if err == nil {
 		t.Fatal("expected an error when the cluster version cannot be determined")
 	}
@@ -95,8 +95,8 @@ func TestKubeBenchArgvRefusesToGuessTheVersion(t *testing.T) {
 // no Kubernetes version maps to. So it must not be overridden by detection.
 func TestKubeBenchArgvExplicitBenchmarkWins(t *testing.T) {
 	withClusterVersion(t, "1.34", errors.New("should not be consulted"))
-	plan, err := kubeBenchArgv(plugin.InfraTarget{}, plugin.Config{
-		"targets": "policies", "benchmark": "gke-1.6.0", "configDir": "/opt/cfg",
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{Benchmark: "gke-1.6.0"}, plugin.Config{
+		"targets": "policies", "configDir": "/opt/cfg",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestKubeBenchArgvExplicitBenchmarkWins(t *testing.T) {
 // reach at plan time.
 func TestKubeBenchArgvExplicitVersionSkipsDetection(t *testing.T) {
 	withClusterVersion(t, "", errors.New("should not be consulted"))
-	plan, err := kubeBenchArgv(plugin.InfraTarget{}, plugin.Config{"version": "1.31"})
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{Version: "1.31"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,27 +207,19 @@ func TestKubeBenchLevel(t *testing.T) {
 	}
 }
 
-// The Saga's `ref` names the cluster to audit, and findings are labeled with it. If it did not
-// also select the cluster, a scan would name one cluster and describe another. Which is the worst
-// way for a compliance report to be wrong, because it looks right.
-func TestKubeContextComesFromTheDeclaredRef(t *testing.T) {
-	got := kubeContext(plugin.InfraTarget{Platform: "kubernetes", Ref: "prod-eu-west-1"}, nil)
-	if got != "prod-eu-west-1" {
-		t.Errorf("kubeContext = %q, want the declared ref", got)
+// The cluster's declared context selects what is audited, whatever the cluster is called. If it
+// did not, a scan would name one cluster and describe another, which is the worst way for a
+// compliance report to be wrong, because it looks right.
+func TestKubeContextComesFromTheClusterDeclaration(t *testing.T) {
+	got := kubeContext(plugin.KubernetesTarget{Cluster: "prod-eu", Context: "arn:aws:eks:eu-west-1:1:cluster/prod"})
+	if got != "arn:aws:eks:eu-west-1:1:cluster/prod" {
+		t.Errorf("kubeContext = %q, want the declared context", got)
 	}
 }
 
-// An organization's name for a cluster is not always its kubeconfig context name.
-func TestKubeContextSettingOverridesTheRef(t *testing.T) {
-	got := kubeContext(plugin.InfraTarget{Ref: "prod-eu-west-1"}, plugin.Config{"context": "arn:aws:eks:..."})
-	if got != "arn:aws:eks:..." {
-		t.Errorf("kubeContext = %q, want the explicit setting", got)
-	}
-}
-
-// No ref and no setting means the ambient kubeconfig is already pointed where the operator wants.
+// No context means the ambient kubeconfig is already pointed where the operator wants.
 func TestKubeContextEmptyMeansAmbient(t *testing.T) {
-	if got := kubeContext(plugin.InfraTarget{Platform: "kubernetes"}, nil); got != "" {
+	if got := kubeContext(plugin.KubernetesTarget{}); got != "" {
 		t.Errorf("kubeContext = %q, want empty", got)
 	}
 	env, cleanup, err := kubeContextEnv("")
@@ -275,7 +267,6 @@ users:
 		t.Fatalf("env = %v, want a KUBECONFIG override", env)
 	}
 	// The written config selects the requested context, and the operator's own file is untouched.
-	//nolint:gosec // the path came from kubeContextEnv, which just created it under t.TempDir
 	written, err := os.ReadFile(strings.TrimPrefix(env[0], "KUBECONFIG="))
 	if err != nil {
 		t.Fatal(err)
@@ -283,13 +274,13 @@ users:
 	if !strings.Contains(string(written), "current-context: real") {
 		t.Errorf("the temporary kubeconfig should select the requested context:\n%s", written)
 	}
-	orig, _ := os.ReadFile(path) //nolint:gosec // a path this test wrote under t.TempDir
+	orig, _ := os.ReadFile(path) // #nosec G304 -- a path this test wrote under t.TempDir
 	if !strings.Contains(string(orig), "current-context: real") {
 		t.Error("the operator's own kubeconfig must not be modified")
 	}
 }
 
-func TestKubeBenchRejectsNonInfraTargets(t *testing.T) {
+func TestKubeBenchRejectsNonKubernetesTargets(t *testing.T) {
 	_, err := NewKubeBench().Scan(context.Background(), plugin.HostTarget{URL: "https://x"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "unsupported target") {
 		t.Errorf("want an unsupported-target error, got %v", err)
@@ -312,7 +303,7 @@ func TestKubeBenchScan(t *testing.T) {
 			return raw, nil
 		},
 	}
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +336,7 @@ func TestKubeBenchScanReportsToolFailure(t *testing.T) {
 			return nil, errors.New("exit status 1: kubectl not found")
 		},
 	}
-	_, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	_, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "kube-bench") {
 		t.Errorf("want an error naming the scanner, got %v", err)
 	}
@@ -359,7 +350,7 @@ func TestKubeBenchScanReportsUnreadableOutput(t *testing.T) {
 		info: plugin.ScannerInfo{Name: kubeBenchScannerName},
 		run:  func(context.Context, []string, []string) ([]byte, error) { return []byte("not json"), nil },
 	}
-	if _, err := s.Scan(context.Background(), plugin.InfraTarget{}, nil); err == nil {
+	if _, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil); err == nil {
 		t.Error("expected a decode error")
 	}
 }
@@ -398,16 +389,19 @@ func withCurrentContext(t *testing.T, name string) {
 	t.Cleanup(func() { currentKubeContext = prev })
 }
 
-// `ref` is optional in the schema, so falling back to the ambient context is a reachable
-// default. The label has to follow it: a compliance report reading "kubernetes/" says nothing
-// about what was examined.
-func TestClusterLabelNamesTheAmbientContext(t *testing.T) {
+// A finding is labeled with the cluster's name, which is the same on every machine, not with the
+// context that reached it. A target built without a name falls back to the context, the ambient
+// one resolved: a compliance report reading "kubernetes/" says nothing about what was examined.
+func TestClusterLabelNamesTheCluster(t *testing.T) {
 	withCurrentContext(t, "kind-local")
-	if got := clusterLabel(""); got != "kubernetes/kind-local" {
-		t.Errorf("clusterLabel(\"\") = %q, want the ambient context named", got)
+	if got := clusterLabel(plugin.KubernetesTarget{Cluster: "prod-eu", Context: "arn:aws:eks:x"}); got != "kubernetes/prod-eu" {
+		t.Errorf("clusterLabel = %q, want the cluster's name", got)
 	}
-	if got := clusterLabel("prod-eu-west-1"); got != "kubernetes/prod-eu-west-1" {
-		t.Errorf("clusterLabel = %q", got)
+	if got := clusterLabel(plugin.KubernetesTarget{Context: "staging"}); got != "kubernetes/staging" {
+		t.Errorf("clusterLabel with no name = %q, want the context", got)
+	}
+	if got := clusterLabel(plugin.KubernetesTarget{}); got != "kubernetes/kind-local" {
+		t.Errorf("clusterLabel with nothing = %q, want the ambient context named", got)
 	}
 }
 
@@ -415,7 +409,7 @@ func TestClusterLabelNamesTheAmbientContext(t *testing.T) {
 // honest to name, and a trailing slash is not a name.
 func TestClusterLabelWithNothingToName(t *testing.T) {
 	withCurrentContext(t, "")
-	if got := clusterLabel(""); got != "kubernetes" {
+	if got := clusterLabel(plugin.KubernetesTarget{}); got != "kubernetes" {
 		t.Errorf("clusterLabel = %q, want a bare platform name", got)
 	}
 }
@@ -433,7 +427,7 @@ func TestKubeBenchScanLabelsAnUnnamedCluster(t *testing.T) {
 		info: plugin.ScannerInfo{Name: kubeBenchScannerName},
 		run:  func(context.Context, []string, []string) ([]byte, error) { return raw, nil },
 	}
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,26 +498,34 @@ func TestPlatformFrom(t *testing.T) {
 	}
 }
 
-// The bug: kube-bench only consults its platform detection when neither --benchmark nor
-// --version is set (cmd/common.go, getBenchmarkVersion). Supplying --version to avoid the stale
-// 1.18 fallback therefore forced every managed cluster onto the generic cis-* benchmark, which
-// is not a subset of the provider one. It fails a cluster for control-plane settings that are not
-// the customer's to make, and skips the provider checks that are.
-func TestKubeBenchArgvLetsAManagedClusterPickItsOwnBenchmark(t *testing.T) {
-	withClusterFacts(t, clusterFacts{Version: "1.30", Platform: "eks"}, nil)
-
-	plan, err := kubeBenchArgv(plugin.InfraTarget{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := argvString(plan.argv)
-	for _, unwanted := range []string{"--version", "--benchmark"} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("argv %q must not carry %s on a managed cluster: it suppresses kube-bench's platform benchmark", got, unwanted)
+// A managed cluster gets its provider's benchmark by name. kube-bench selects one itself only when
+// neither --benchmark nor --version is set (cmd/common.go, getBenchmarkVersion), and its detection
+// of the platform fails from outside the cluster, so --version would force the generic cis-* and no
+// flag at all would leave it to fall back to cis-1.6. Neither is a subset of the provider benchmark.
+func TestKubeBenchArgvNamesAManagedClustersOwnBenchmark(t *testing.T) {
+	for _, c := range []struct {
+		facts clusterFacts
+		want  string
+	}{
+		{clusterFacts{Version: "1.30", Platform: "eks"}, "--benchmark eks-1.7.0"},
+		{clusterFacts{Version: "1.35", Platform: "k3s"}, "--benchmark k3s-cis-1.11"},
+		{clusterFacts{Version: "1.28", Platform: "k3s"}, "--benchmark k3s-cis-1.10"},
+		{clusterFacts{Version: "1.27", Platform: "k3s"}, "--benchmark k3s-cis-1.9"},
+		{clusterFacts{Version: "1.26", Platform: "rke2r"}, "--benchmark rke2-cis-1.8"},
+		{clusterFacts{Version: "1.31", Platform: "gke"}, "--benchmark gke-1.9.0"},
+	} {
+		withClusterFacts(t, c.facts, nil)
+		plan, err := kubeBenchArgv(plugin.KubernetesTarget{}, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if plan.platform != "eks" {
-		t.Errorf("plan.platform = %q, want %q, without it the output cannot be checked", plan.platform, "eks")
+		got := argvString(plan.argv)
+		if !strings.Contains(got, c.want) || strings.Contains(got, "--version") {
+			t.Errorf("%s %s: argv %q, want %s and no --version", c.facts.Platform, c.facts.Version, got, c.want)
+		}
+		if plan.platform != c.facts.Platform {
+			t.Errorf("plan.platform = %q, want %q, without it the output cannot be checked", plan.platform, c.facts.Platform)
+		}
 	}
 }
 
@@ -531,7 +533,7 @@ func TestKubeBenchArgvLetsAManagedClusterPickItsOwnBenchmark(t *testing.T) {
 func TestKubeBenchArgvStillPinsTheVersionForAVanillaCluster(t *testing.T) {
 	withClusterFacts(t, clusterFacts{Version: "1.34"}, nil)
 
-	plan, err := kubeBenchArgv(plugin.InfraTarget{}, nil)
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +576,7 @@ func TestVerifyBenchmark(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := verifyBenchmark(benchDoc(tc.benchmark), tc.platform)
+			err := verifyBenchmark(benchDoc(tc.benchmark), tc.platform, "")
 			if tc.wantErr && err == nil {
 				t.Fatalf("verifyBenchmark(%q, %q) = nil, want an error", tc.benchmark, tc.platform)
 			}
@@ -588,11 +590,22 @@ func TestVerifyBenchmark(t *testing.T) {
 	}
 }
 
+// kube-bench reports passed checks as results, so a document with no controls checked nothing, and
+// rendered it would be a cluster with nothing wrong and no benchmark named.
+func TestKubeBenchWithNoControlsIsAnError(t *testing.T) {
+	t.Parallel()
+	for _, out := range []string{`{}`, `{"Controls":[]}`} {
+		if _, err := parseKubeBench([]byte(out), "kube-bench", "cluster"); err == nil {
+			t.Errorf("%s was read as a clean cluster", out)
+		}
+	}
+}
+
 // An empty document is a decode that found nothing, not a benchmark mismatch. Reporting it as
 // the wrong standard would send the reader after the wrong problem.
 func TestVerifyBenchmarkIgnoresAnEmptyDocument(t *testing.T) {
 	t.Parallel()
-	if err := verifyBenchmark(kubeBenchDoc{}, "eks"); err != nil {
+	if err := verifyBenchmark(kubeBenchDoc{}, "eks", ""); err != nil {
 		t.Errorf("verifyBenchmark on an empty document = %v, want nil", err)
 	}
 }
@@ -621,7 +634,7 @@ func TestKubeBenchScanRefusesTheWrongBenchmark(t *testing.T) {
 		},
 	}
 
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err == nil {
 		t.Fatalf("a scan against the wrong benchmark must fail, got %d findings", len(rep.Results))
 	}
@@ -650,7 +663,7 @@ func TestKubeBenchScanAcceptsThePlatformBenchmark(t *testing.T) {
 		run:  func(context.Context, []string, []string) ([]byte, error) { return out, nil },
 	}
 
-	rep, err := s.Scan(context.Background(), plugin.InfraTarget{Platform: "kubernetes"}, nil)
+	rep, err := s.Scan(context.Background(), plugin.KubernetesTarget{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,8 +753,7 @@ func TestKubeBenchUsesTheProvisionedConfigDir(t *testing.T) {
 	t.Cleanup(func() { provisionedKubeBenchCfg = orig })
 	provisionedKubeBenchCfg = func() string { return "/somewhere/data/kube-bench" }
 
-	plan, err := kubeBenchArgv(plugin.InfraTarget{Platform: "kubernetes"},
-		plugin.Config{"benchmark": "cis-1.12"})
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{Benchmark: "cis-1.12"}, nil)
 	if err != nil {
 		t.Fatalf("kubeBenchArgv: %v", err)
 	}
@@ -757,7 +769,7 @@ func TestKubeBenchPrefersAnExplicitConfigDir(t *testing.T) {
 	t.Cleanup(func() { provisionedKubeBenchCfg = orig })
 	provisionedKubeBenchCfg = func() string { return "/provisioned" }
 
-	plan, err := kubeBenchArgv(plugin.InfraTarget{Platform: "kubernetes"}, plugin.Config{"configDir": "/mine", "benchmark": "cis-1.12"})
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{Benchmark: "cis-1.12"}, plugin.Config{"configDir": "/mine"})
 	if err != nil {
 		t.Fatalf("kubeBenchArgv: %v", err)
 	}
@@ -775,8 +787,7 @@ func TestKubeBenchLeavesTheSearchAloneWhenNothingIsProvisioned(t *testing.T) {
 	t.Cleanup(func() { provisionedKubeBenchCfg = orig })
 	provisionedKubeBenchCfg = func() string { return "" }
 
-	plan, err := kubeBenchArgv(plugin.InfraTarget{Platform: "kubernetes"},
-		plugin.Config{"benchmark": "cis-1.12"})
+	plan, err := kubeBenchArgv(plugin.KubernetesTarget{Benchmark: "cis-1.12"}, nil)
 	if err != nil {
 		t.Fatalf("kubeBenchArgv: %v", err)
 	}
@@ -850,5 +861,40 @@ func TestProviderOperatedIsOnlyClaimedWhenDeclared(t *testing.T) {
 	}
 	if undeclared.Results[0].ProviderOperated {
 		t.Error("claimed somebody else operates a cluster nobody said was managed")
+	}
+}
+
+// The error is the only place somebody learns this needs setting, so it names the key that takes the
+// value and the values there are, read from the tree kube-bench was given.
+func TestAWrongBenchmarkNamesTheSettingAndTheChoices(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, name := range []string{"k3s-cis-1.8", "k3s-cis-1.9", "cis-1.12", "rke2-cis-1.8"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "k3s-cis-notes"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := verifyBenchmark(benchDoc("cis-1.6"), "k3s", dir)
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if !strings.Contains(err.Error(), "benchmark on the cluster's entry under clusters: k3s-cis-1.8, k3s-cis-1.9") {
+		t.Errorf("should name the setting and every k3s config and nothing else: %v", err)
+	}
+	if strings.Contains(err.Error(), "controllers.infrastructure") {
+		t.Errorf("names a key that no longer exists: %v", err)
+	}
+}
+
+func TestAWrongBenchmarkWithNoReadableTreeStillSaysWhatToLookFor(t *testing.T) {
+	t.Parallel()
+	for name, dir := range map[string]string{"no tree": "", "missing": filepath.Join(t.TempDir(), "gone"), "empty": t.TempDir()} {
+		err := verifyBenchmark(benchDoc("cis-1.6"), "k3s", dir)
+		if err == nil || !strings.Contains(err.Error(), `whose name starts with "k3s-cis-"`) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

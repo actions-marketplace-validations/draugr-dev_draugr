@@ -3,12 +3,16 @@ package saga
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/draugr-dev/draugr/pkg/converter"
 )
 
 // validDigest reports whether s is an OCI content digest of the form "algorithm:hex"
@@ -49,10 +53,28 @@ func (m *Model) Validate() error {
 			"project %q: lowercase letters, digits and dashes, starting and ending with a letter "+
 				"or digit", m.Project))
 	}
+	// A reference without its link points a reader at nothing, and one without its type does not
+	// say what the document is.
+	for i, r := range m.References {
+		if r.Type == "" {
+			errs = append(errs, fmt.Errorf("references[%d].type is required, the kind of document, such as ThreatModel", i))
+		}
+		if r.Link == "" {
+			errs = append(errs, fmt.Errorf("references[%d].link is required, the document's address", i))
+		}
+	}
 
-	errs = append(errs, validateControllerKeys("", m.Config.Controls)...)
+	errs = append(errs, validateControllerKeys("config.", m.Config.Controls)...)
 
 	errs = append(errs, validateComponents(m.Components)...)
+	errs = append(errs, validateClusters(m.Clusters, m.Components)...)
+	errs = append(errs, validateAccounts(m.Accounts, m.Components)...)
+	for _, conflict := range m.accountConflicts {
+		errs = append(errs, errors.New(conflict))
+	}
+	for _, conflict := range m.clusterConflicts {
+		errs = append(errs, errors.New(conflict))
+	}
 	errs = append(errs, m.Config.AllowEffects.validate()...)
 
 	for i, p := range m.Config.Publishers {
@@ -66,6 +88,10 @@ func (m *Model) Validate() error {
 					i, j, r.MinPriority, orList(Priorities)))
 			}
 		}
+		errs = append(errs, p.validateIssueFields(i)...)
+	}
+	if f := m.Config.Fixes; f != nil && f.Upgrade != "" && !f.Upgrade.Valid() {
+		errs = append(errs, fmt.Errorf("config.fixes.upgrade %q is not %s", f.Upgrade, orList(UpgradeSteps)))
 	}
 	if g := m.Config.Gate; g != nil {
 		if g.FailOnPriority != "" && !slices.Contains(Priorities, g.FailOnPriority) {
@@ -83,7 +109,11 @@ func (m *Model) Validate() error {
 			errs = append(errs, fmt.Errorf(
 				"config.gate sets both failOn and failOnPriority, which are two spellings of one "+
 					"decision. Write the band in failOn: it takes a band (%s) or a severity (%s)",
-				strings.Join(Priorities, ", "), strings.Join(gateSeverityWords(), ", ")))
+				strings.Join(Priorities, ", "), strings.Join(GateSeverityWords(), ", ")))
+		}
+		errs = append(errs, validateCaveatKinds(g.FailOnCaveats, "config.gate.failOnCaveats")...)
+		if _, _, err := ParseGate(g.FailOnNew); err != nil {
+			errs = append(errs, fmt.Errorf("config.gate.failOnNew: %w", err))
 		}
 		// The same vocabulary throughout, because the run asks one question. A band under a
 		// severity gate, or a severity under a band gate, is a second question asked of one
@@ -137,6 +167,21 @@ func (m *Model) Validate() error {
 					"config.exploitability.maxAge %q is not a duration (want e.g. 24h, 30m, 168h)", x.MaxAge))
 			}
 		}
+		if len(x.Advisories) > 0 && x.KEV == "" && x.EPSS == "" {
+			errs = append(errs, errors.New("config.exploitability.advisories needs config.exploitability.kev or "+
+				"epss, which match the CVEs it finds: set one, or remove advisories"))
+		}
+		seen := map[AdvisoryEcosystem]bool{}
+		for _, e := range x.Advisories {
+			switch {
+			case !slices.Contains(AdvisoryEcosystems, e):
+				errs = append(errs, fmt.Errorf("config.exploitability.advisories %q is not an ecosystem Draugr reads "+
+					"advisories for (want %s)", e, orList(AdvisoryEcosystems)))
+			case seen[e]:
+				errs = append(errs, fmt.Errorf("config.exploitability.advisories lists %q twice", e))
+			}
+			seen[e] = true
+		}
 		// A path is anything else, and cannot be checked here, the descriptor may name a file this
 		// machine does not have, which is a legitimate thing for a shared descriptor to do and a
 		// scan-time error rather than a validation one.
@@ -146,6 +191,14 @@ func (m *Model) Validate() error {
 	}
 	if s := m.Config.SBOM; s != nil && s.Scope != "" && !s.Scope.Valid() {
 		errs = append(errs, fmt.Errorf("config.sbom.scope %q is not a known scope (want %s)", s.Scope, orList(SBOMScopes)))
+	}
+	// A project document is assembled as CycloneDX only. Refused here rather than at the end of a
+	// scan, where it would surface only after every other control had run.
+	if s := m.Config.SBOM; s != nil && s.Scope.Project() && s.Format != "" && s.Format.Valid() && s.Format != SBOMCycloneDXJSON {
+		errs = append(errs, fmt.Errorf(
+			"config.sbom.scope: a project document can only be assembled as %s, not %s, "+
+				"set config.sbom.format to %s, or use scope: component",
+			SBOMCycloneDXJSON, s.Format, SBOMCycloneDXJSON))
 	}
 	for i, p := range m.Config.Publishers {
 		if p.Kind == "" {
@@ -176,13 +229,21 @@ func camelCaseKey(key string) string {
 // either way. Naming the replacement costs one line here and saves the reader from discovering
 // it by comparing two reports.
 var removedControllerKeys = map[string]map[string]string{
-	// Empty on purpose. A key that names no scanner is already rejected with the list of keys
-	// the control does accept, which covers every rename without an entry here.
-	//
-	// This is for the case that error cannot serve: a setting whose replacement is not a renaming but
-	// a different shape, where knowing the old name is the only way to explain the new one.
-	// `infrastructure.mode` was one. It became per-scanner blocks. And there are no users to migrate
-	// today, so it is gone with it.
+	// A key that names no scanner is already rejected with the list of keys the control does
+	// accept, which covers every rename without an entry here. This is for the case that error
+	// cannot serve: a setting whose replacement is not a renaming but a different shape, where
+	// knowing the old name is the only way to explain the new one.
+	"kubernetes": {
+		"context":   clusterFact("context"),
+		"benchmark": clusterFact("benchmark"),
+		"version":   clusterFact("version"),
+	},
+}
+
+// clusterFact explains a kubernetes control setting that became a fact about each cluster.
+func clusterFact(key string) string {
+	return fmt.Sprintf("`%s` on the cluster's entry under the top-level `clusters:`, since one value "+
+		"cannot fit two clusters", key)
 }
 
 // validateControllerKeys rejects descriptor keys that do not follow the schema's convention.
@@ -227,7 +288,7 @@ func validateControllerKeys(where string, controllers map[string]ControllerSetti
 		for key := range settings {
 			if replacement, gone := removedControllerKeys[control][key]; gone {
 				errs = append(errs, fmt.Errorf(
-					"%scontrollers.%s.%s was removed. Use %s",
+					"%scontrols.%s.%s was removed. Use %s",
 					where, control, key, replacement))
 				continue
 			}
@@ -235,7 +296,7 @@ func validateControllerKeys(where string, controllers map[string]ControllerSetti
 				continue
 			}
 			errs = append(errs, fmt.Errorf(
-				"%scontrollers.%s.%s: descriptor keys are camelCase. Use %q",
+				"%scontrols.%s.%s: descriptor keys are camelCase. Use %q",
 				where, control, key, camelCaseKey(key)))
 		}
 	}
@@ -269,9 +330,19 @@ func validateComponents(comps []Component) []error {
 		if c.Criticality != "" && !c.Criticality.Valid() {
 			errs = append(errs, fmt.Errorf("%s: invalid criticality %q (want %s)", where, c.Criticality, orList(Criticalities)))
 		}
+		if c.Fixes != nil && c.Fixes.Upgrade != "" && !c.Fixes.Upgrade.Valid() {
+			errs = append(errs, fmt.Errorf("%s: fixes.upgrade %q is not %s", where, c.Fixes.Upgrade, orList(UpgradeSteps)))
+		}
 		if c.BuiltBy != "" && !c.BuiltBy.Valid() {
 			errs = append(errs, fmt.Errorf("%s: builtBy %q is not %s", where, c.BuiltBy, orList(BuiltByValues)))
 		}
+		switch {
+		case c.Ships != "" && !c.Ships.Valid():
+			errs = append(errs, fmt.Errorf("%s: ships %q is not %s", where, c.Ships, orList(ShipsValues)))
+		case c.Ships == ShipsImages && len(c.Images) == 0:
+			errs = append(errs, fmt.Errorf("%s: ships: images needs at least one entry under images; declare the images, or remove ships", where))
+		}
+		errs = append(errs, validateImports(c.Imports, c.Repositories, where)...)
 
 		for j, r := range c.Repositories {
 			if r.URL == "" {
@@ -311,31 +382,63 @@ func validateComponents(comps []Component) []error {
 			errs = append(errs, validateHostAuth(h.Auth, fmt.Sprintf("%s: hosts[%d].auth", where, j))...)
 			errs = append(errs, validateHostSpec(h.Spec, fmt.Sprintf("%s: hosts[%d].spec", where, j))...)
 		}
-		for j, infra := range c.Infrastructure {
-			// A misspelling here reads as "self", so the findings a managed control plane cannot act on
-			// stay at the top of the list, the descriptor claims a decision it is not making, and the run
-			// looks the same either way.
-			if infra.OperatedBy != "" && !infra.OperatedBy.Valid() {
-				errs = append(errs, fmt.Errorf("%s: infrastructure[%d].operatedBy %q is not %s",
-					where, j, infra.OperatedBy, OperatedByValues))
+	}
+	return errs
+}
+
+// validateClusters checks the declared clusters and every component's use of them.
+//
+// A name that matches no declaration is refused rather than skipped, because a skipped cluster is a
+// component scanned for everything except what it runs on, and reads as covered. The same cluster
+// twice in one component is refused too: it counts one cluster as two, and the whole-cluster entry
+// already covers the namespaces the other names.
+func validateClusters(clusters map[string]Cluster, components []Component) []error {
+	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(clusters)) {
+		c := clusters[name]
+		if strings.TrimSpace(name) == "" {
+			errs = append(errs, errors.New("clusters: a cluster needs a name"))
+		}
+		// A misspelling here reads as "self", so the findings a managed control plane cannot act on
+		// stay at the top of the list, the descriptor claims a decision it is not making, and the run
+		// looks the same either way.
+		if c.OperatedBy != "" && !c.OperatedBy.Valid() {
+			errs = append(errs, fmt.Errorf("clusters.%s.operatedBy %q is not %s",
+				name, c.OperatedBy, orList(OperatedByValues)))
+		}
+	}
+	for i, comp := range components {
+		where := fmt.Sprintf("components[%d] (%s)", i, comp.Name)
+		seen := map[string]int{}
+		for j, ref := range comp.Kubernetes {
+			switch {
+			case strings.TrimSpace(ref.Cluster) == "":
+				errs = append(errs, fmt.Errorf("%s: kubernetes[%d].cluster is required, naming an entry "+
+					"in clusters", where, j))
+				continue
+			case clusters == nil || !hasCluster(clusters, ref.Cluster):
+				msg := fmt.Sprintf("%s: kubernetes[%d].cluster %q is not declared in clusters",
+					where, j, ref.Cluster)
+				if names := slices.Sorted(maps.Keys(clusters)); len(names) > 0 {
+					msg += " (it has " + strings.Join(names, ", ") + ")"
+				}
+				errs = append(errs, errors.New(msg))
 			}
-			// A kind nothing audits is dropped when jobs are planned, so the component is scanned
-			// for everything except the infrastructure it named and reads as covered. Refused
-			// here, where the descriptor can still be corrected, rather than at the point where
-			// the only symptom is a control that found nothing.
-			if strings.TrimSpace(infra.Kind) == "" {
-				errs = append(errs, fmt.Errorf("%s: infrastructure[%d].kind is required (%s)",
-					where, j, InfrastructureKinds))
-			} else if ValidInfrastructureKind(strings.ToLower(infra.Kind)) && !ValidInfrastructureKind(infra.Kind) {
-				errs = append(errs, lowercaseOnly(fmt.Sprintf("%s: infrastructure[%d].kind", where, j), infra.Kind))
-			} else if !ValidInfrastructureKind(infra.Kind) {
-				errs = append(errs, fmt.Errorf(
-					"%s: infrastructure[%d].kind %q is not a surface Draugr audits (it has %v)",
-					where, j, infra.Kind, InfrastructureKinds))
+			if first, dup := seen[ref.Cluster]; dup {
+				errs = append(errs, fmt.Errorf("%s: kubernetes[%d] names cluster %q again, after "+
+					"kubernetes[%d]; a component runs on a cluster once, whole or by namespaces",
+					where, j, ref.Cluster, first))
+				continue
 			}
+			seen[ref.Cluster] = j
 		}
 	}
 	return errs
+}
+
+func hasCluster(clusters map[string]Cluster, name string) bool {
+	_, ok := clusters[name]
+	return ok
 }
 
 // validateHostAuth checks an endpoint's auth block.
@@ -349,13 +452,13 @@ func validateHostAuth(a *HostAuth, where string) []error {
 	}
 	var errs []error
 	switch a.Type {
-	case "bearer":
+	case HostAuthBearer:
 		if a.Header != "" {
 			errs = append(errs, fmt.Errorf(
 				"%s.header is not used with type \"bearer\", which always sets Authorization; "+
 					"use type \"header\" to name your own", where))
 		}
-	case "header":
+	case HostAuthHeader:
 		if strings.TrimSpace(a.Header) == "" {
 			errs = append(errs, fmt.Errorf("%s.header is required with type \"header\" "+
 				"(e.g. X-API-Key)", where))
@@ -398,19 +501,19 @@ func validateHostSpec(spec *HostSpec, where string) []error {
 		default:
 			errs = append(errs, fmt.Errorf(
 				"%s.methods[%d] %q is not an HTTP method Draugr will exercise: %s",
-				where, i, m, strings.Join(specMethodNames, ", ")))
+				where, i, m, strings.Join(SpecMethods, ", ")))
 		}
 	}
 	return errs
 }
 
-// specMethodNames are the methods a spec-driven scan may be told to exercise.
-var specMethodNames = []string{"get", "head", "options", "post", "put", "patch", "delete"}
+// SpecMethods are the methods a spec-driven scan may be told to exercise.
+var SpecMethods = []string{"get", "head", "options", "post", "put", "patch", "delete"}
 
 // validSpecMethod accepts the lowercase spelling only, the one the JSON Schema offers. Accepting
 // `GET` here while an editor rejected it would leave two readers of one file disagreeing.
 func validSpecMethod(m string) bool {
-	return slices.Contains(specMethodNames, m)
+	return slices.Contains(SpecMethods, m)
 }
 
 // lowercaseOnly refuses a vocabulary value written in the wrong case, and says which spelling to
@@ -419,6 +522,17 @@ func validSpecMethod(m string) bool {
 func lowercaseOnly(where, got string) error {
 	return fmt.Errorf("%s %q must be lowercase: %s", where, got, strings.ToLower(got))
 }
+
+// The ways a host's `auth` sends its credential.
+const (
+	// HostAuthBearer sends `Authorization: Bearer <token>`.
+	HostAuthBearer = "bearer"
+	// HostAuthHeader sends the credential in a header the descriptor names.
+	HostAuthHeader = "header"
+)
+
+// HostAuthTypes are the values a host's `auth.type` accepts.
+var HostAuthTypes = []string{HostAuthBearer, HostAuthHeader}
 
 // HostTypes are the values a host's `type` accepts.
 //
@@ -629,6 +743,345 @@ func orList[T ~string](values []T) string {
 	return strings.Join(words[:len(words)-1], ", ") + " or " + words[len(words)-1]
 }
 
+// article is the indefinite article read before a format's name, by its first letter as written:
+// "an osv-scanner-json file", "a mend-json file".
+func article(name string) string {
+	if name != "" && strings.ContainsRune("aeiou", rune(name[0])) {
+		return "an"
+	}
+	return "a"
+}
+
 // OrList is orList for callers outside this package, so one phrasing serves every place a closed
 // vocabulary is offered back to somebody who missed it.
 func OrList[T ~string](values []T) string { return orList(values) }
+
+// validateIssueFields checks the values of an issue publisher's fields. Whether the kind takes
+// them, and whether a selected component or control exists, is decided where the kinds and the
+// registry are known.
+func (p PublisherConfig) validateIssueFields(i int) []error {
+	var errs []error
+	if p.Split != "" && !slices.Contains(Splits, p.Split) {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].split is %q, but a split is %s",
+			i, p.Split, orList(Splits)))
+	}
+	if p.MinPriority != "" && !slices.Contains(Priorities, p.MinPriority) {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].minPriority is %q, but a priority band is %s",
+			i, p.MinPriority, orList(Priorities)))
+	}
+	errs = append(errs, p.validateChildren(i)...)
+	// An empty select covers the whole run, which is what leaving it out already says. Written
+	// out, it reads as a narrowing that narrows nothing.
+	if p.Select != nil && p.Select.IsZero() {
+		errs = append(errs, fmt.Errorf(
+			"config.publishers[%d].select names no components, labels or controls; remove it to cover the whole run", i))
+	}
+	// Forges take a label filter as a comma-separated list, so a label holding a comma would be
+	// searched for as two labels and its items never found.
+	if strings.Contains(p.Label, ",") {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].label is %q, but a label cannot hold a comma", i, p.Label))
+	}
+	// Azure DevOps stores a work item's tags as one string separated by semicolons.
+	if p.Kind == "azure-work-item" && strings.Contains(p.Label, ";") {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].label is %q, but a tag cannot hold a semicolon", i, p.Label))
+	}
+	seen := map[string]bool{}
+	for _, f := range p.LabelBy {
+		switch {
+		case !slices.Contains(LabelFacts, f):
+			errs = append(errs, fmt.Errorf("config.publishers[%d].labelBy: %q is not a fact. A fact is %s",
+				i, f, orList(LabelFacts)))
+		case seen[f]:
+			errs = append(errs, fmt.Errorf("config.publishers[%d].labelBy names %q twice", i, f))
+		}
+		seen[f] = true
+	}
+	// Every run removes a fact label that no longer applies and adds back a configured one that is
+	// missing, so a configured label shaped like a fact label would be removed and restored forever.
+	configured := []string{p.Label}
+	if it := p.Item; it != nil {
+		configured = append(append(configured, it.Labels...), it.Tags...)
+		errs = append(errs, it.validateAzure(i)...)
+	}
+	for _, l := range configured {
+		if IsFactLabel(l) {
+			errs = append(errs, fmt.Errorf("config.publishers[%d]: the label %q is named like the labels labelBy keeps. Choose another name", i, l))
+		}
+	}
+	for _, b := range p.Branches {
+		if _, err := path.Match(b, ""); err != nil {
+			errs = append(errs, fmt.Errorf("config.publishers[%d].branches: %q is not a valid pattern", i, b))
+		}
+	}
+	return errs
+}
+
+// validateChildren checks `children` and `maxChildren`, and that the two agree with `split`.
+func (p PublisherConfig) validateChildren(i int) []error {
+	var errs []error
+	if p.Children != "" && !slices.Contains(ChildKinds, p.Children) {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].children is %q, but children is %s",
+			i, p.Children, orList(ChildKinds)))
+	}
+	if p.MaxChildren != nil {
+		if n := *p.MaxChildren; n < 1 || n > MaxChildrenLimit {
+			errs = append(errs, fmt.Errorf("config.publishers[%d].maxChildren is %d, but it is 1 to %d",
+				i, n, MaxChildrenLimit))
+		}
+		if p.Children == "" || p.Children == ChildrenNone {
+			errs = append(errs, fmt.Errorf(
+				"config.publishers[%d].maxChildren caps the children of children: actions or controls, and children is none", i))
+		}
+	}
+	// Each item of a split by control already covers one control, so its one child would repeat it.
+	if p.Children == ChildrenControls && p.Split == SplitControl {
+		errs = append(errs, fmt.Errorf(
+			"config.publishers[%d] sets children: controls with split: control, which gives each item one child repeating it", i))
+	}
+	// A child on GitLab is a task, and GitLab nests no task under another.
+	if p.Kind == "gitlab-issue" && p.Item != nil && p.Item.Type == "task" &&
+		(p.Children == ChildrenActions || p.Children == ChildrenControls) {
+		errs = append(errs, fmt.Errorf(
+			"config.publishers[%d] sets children with item.type task, and a GitLab task has no children", i))
+	}
+	return errs
+}
+
+// validateAzure holds the Azure DevOps keys of an item to what a work item takes.
+func (it IssueItem) validateAzure(i int) []error {
+	var errs []error
+	if it.Priority != nil && (*it.Priority < 1 || *it.Priority > 4) {
+		errs = append(errs, fmt.Errorf("config.publishers[%d].item.priority is %d, but a work item's priority is 1 to 4", i, *it.Priority))
+	}
+	for _, t := range it.Tags {
+		if strings.ContainsAny(t, ";,") {
+			errs = append(errs, fmt.Errorf("config.publishers[%d].item.tags: %q holds a semicolon or a comma, which separate tags", i, t))
+		}
+	}
+	for _, name := range sortedFieldNames(it.Fields) {
+		if name == "" {
+			errs = append(errs, fmt.Errorf("config.publishers[%d].item.fields names a field with no name", i))
+			continue
+		}
+		for _, owned := range AzureOwnedFields {
+			if !strings.EqualFold(name, owned) {
+				continue
+			}
+			if key := AzureFieldKeys[owned]; key != "" {
+				errs = append(errs, fmt.Errorf("config.publishers[%d].item.fields sets %s; set it with %s", i, name, key))
+			} else {
+				errs = append(errs, fmt.Errorf("config.publishers[%d].item.fields sets %s, which the publisher writes", i, name))
+			}
+		}
+	}
+	return errs
+}
+
+func sortedFieldNames(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// validateCaveatKinds refuses a kind of caveat this build does not report, and one listed twice.
+// A misspelled kind would otherwise be a rule in a reviewed descriptor that never fires, which is a
+// gate somebody believes is stricter than it is.
+func validateCaveatKinds(kinds []CaveatKind, field string) []error {
+	var errs []error
+	seen := map[CaveatKind]bool{}
+	for i, k := range kinds {
+		switch {
+		case !k.Valid():
+			errs = append(errs, fmt.Errorf("%s[%d] is %q, but a kind of caveat is %s", field, i, k, orList(CaveatKinds)))
+		case seen[k]:
+			errs = append(errs, fmt.Errorf("%s lists %q twice", field, k))
+		}
+		seen[k] = true
+	}
+	return errs
+}
+
+// validateImportFormat refuses a format Draugr has no reader for, and a severity mapping or a
+// suppressions setting on a format it does not apply to. The mapping names a SARIF result property, and a tool's own JSON is rated as
+// Draugr's run of the tool rates it, or by what OSV-Scanner's file states, so a mapping there would
+// be ignored without a word.
+func validateImportFormat(imp Import, at string) []error {
+	switch {
+	case imp.Format == "" || slices.Contains(ImportFormats, imp.Format):
+	case slices.Contains(ImportFormats, strings.ToLower(imp.Format)):
+		return []error{lowercaseOnly(at+".format", imp.Format)}
+	default:
+		return []error{fmt.Errorf("%s.format %q is not one of %s", at, imp.Format, strings.Join(ImportFormats, ", "))}
+	}
+	if imp.Severity != nil && imp.ReadFormat() == ImportFormatOSVScannerJSON {
+		// Draugr runs no OSV-Scanner of its own, so its file is rated by what the file states.
+		return []error{fmt.Errorf("%s.severity maps a SARIF property, and an %s file is rated by the score and "+
+			"severity it states. Remove severity", at, imp.Format)}
+	}
+	if imp.Severity != nil && imp.ReadFormat() == ImportFormatVeracodePipelineJSON {
+		// Draugr runs no Veracode, so its file is rated by the severity Veracode states for each flaw.
+		return []error{fmt.Errorf("%s.severity maps a SARIF property, and a %s file is rated by the severity "+
+			"Veracode states. Remove severity", at, imp.Format)}
+	}
+	if controls, ok := ImportFormatControls[imp.ReadFormat()]; ok && imp.Control != "" && !slices.Contains(controls, imp.Control) {
+		// The reader takes the results of the import's control from the file, and the file holds
+		// none for another, so the import would read as a clean scan.
+		return []error{fmt.Errorf("%s: %s %s file holds no %s results; import it into %s", at, article(imp.Format),
+			imp.Format, imp.Control, orList(controls))}
+	}
+	if imp.Severity != nil && (imp.ReadFormat() == ImportFormatGitLabSAST ||
+		imp.ReadFormat() == ImportFormatGitLabDependencyScanning || imp.ReadFormat() == ImportFormatJFrogSimpleJSON ||
+		imp.ReadFormat() == ImportFormatCheckmarxOneJSON || imp.ReadFormat() == ImportFormatMendJSON ||
+		imp.ReadFormat() == ImportFormatTwistcliJSON || imp.ReadFormat() == ImportFormatAquaJSON ||
+		imp.ReadFormat() == ImportFormatSnykJSON) {
+		// The tools that write GitLab's format are many, and Draugr runs few of them, and none of
+		// JFrog's, Checkmarx's, Mend's, Prisma Cloud's, Aqua's or Snyk's, so the file is rated by the
+		// severity it states for each one.
+		return []error{fmt.Errorf("%s.severity maps a SARIF property, and %s %s file is rated by the severity "+
+			"it states. Remove severity", at, article(imp.Format), imp.Format)}
+	}
+	if imp.Severity != nil && imp.ReadFormat() != ImportFormatSARIF {
+		return []error{fmt.Errorf("%s.severity maps a SARIF property, and a %s file is rated as Draugr's own run "+
+			"of its tool rates it. Remove severity", at, imp.Format)}
+	}
+	// OSV-Scanner leaves a vulnerability its osv-scanner.toml ignores out of the JSON and says so only
+	// on its standard error, so its file holds no suppression to honor or count.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatOSVScannerJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since OSV-Scanner leaves what its "+
+			"configuration ignores out of the file. Remove it", at)}
+	}
+	// Pipeline Scan's results.json records no mitigation or suppression on a flaw.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatVeracodePipelineJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since a Pipeline Scan file records no "+
+			"suppression. Remove it", at)}
+	}
+	// A GitLab report leaves out what the tool's own settings suppressed, and records no suppression
+	// on the vulnerabilities it holds.
+	if imp.Suppressions != "" && (imp.ReadFormat() == ImportFormatGitLabSAST ||
+		imp.ReadFormat() == ImportFormatGitLabDependencyScanning) {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since a GitLab report records no "+
+			"suppression. Remove it", at)}
+	}
+	// JFrog's simple-json records no suppression on the vulnerabilities it holds.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatJFrogSimpleJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since JFrog's simple-json records no "+
+			"suppression. Remove it", at)}
+	}
+	// Mend's dependency JSON records no suppression on the libraries it holds.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatMendJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since Mend's dependency JSON records "+
+			"no suppression. Remove it", at)}
+	}
+	// twistcli's JSON records no suppression on the vulnerabilities it holds.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatTwistcliJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since twistcli's JSON records "+
+			"no suppression. Remove it", at)}
+	}
+	// Aqua's scanner JSON records no suppression on the vulnerabilities it holds.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatAquaJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since Aqua's scanner JSON records "+
+			"no suppression. Remove it", at)}
+	}
+	// Semgrep leaves a result a nosemgrep comment suppressed out of its JSON.
+	if imp.Suppressions != "" && imp.ReadFormat() == ImportFormatSemgrepJSON {
+		return []error{fmt.Errorf("%s.suppressions has nothing to apply to, since Semgrep leaves what a nosemgrep "+
+			"comment suppressed out of its JSON. Remove it", at)}
+	}
+	return nil
+}
+
+// validateImports refuses an import without a control, or without exactly one of a file and a
+// source, and one file or source imported twice into the same control, which would count every
+// finding in it twice. Whether the control exists is a question for the registry, asked where control
+// names are checked. repositories are the component's, which say whether a source has to name one.
+func validateImports(imports []Import, repositories []Repository, where string) []error {
+	var errs []error
+	seen := map[importKey]bool{}
+	for i, imp := range imports {
+		at := fmt.Sprintf("%s: imports[%d]", where, i)
+		if imp.Control == "" {
+			errs = append(errs, fmt.Errorf("%s: control is required, the control its findings belong to", at))
+		}
+		switch {
+		case imp.File == "" && imp.Source == "":
+			errs = append(errs, fmt.Errorf("%s: file or source is required, the file to read or the service whose alerts to read", at))
+		case imp.File != "" && imp.Source != "":
+			errs = append(errs, fmt.Errorf("%s: names both file and source. An import reads one; write a second import for the other", at))
+		}
+		key := imp.key()
+		if imp.Control != "" && imp.Name() != "" && seen[key] {
+			errs = append(errs, fmt.Errorf("%s: %s is imported into %s twice", at, imp.Name(), imp.Control))
+		}
+		seen[key] = true
+		if !imp.Suppressions.Valid() {
+			errs = append(errs, fmt.Errorf("%s: suppressions %q is not %s", at, imp.Suppressions, orList(ImportSuppressionsValues)))
+		}
+		if imp.Source != "" {
+			errs = append(errs, validateImportSource(imp, repositories, at)...)
+			continue
+		}
+		errs = append(errs, validateFileOnly(imp, at)...)
+		errs = append(errs, validateImportFormat(imp, at)...)
+		if imp.Severity != nil && imp.ReadFormat() == ImportFormatSARIF {
+			errs = append(errs, validateImportSeverity(*imp.Severity, at+".severity")...)
+		}
+		errs = append(errs, validateImportCommit(imp, at)...)
+		errs = append(errs, validateImportConverter(imp, at)...)
+	}
+	return errs
+}
+
+// converterName is what a converter's name may be: lowercase letters, digits and hyphens, as the
+// contract's schema holds the file's converter.name to.
+var converterName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// validateImportConverter holds an import's converter to its format, to the contract version this
+// build reads, and to the fixed list of what a converter may set.
+//
+// A converter declared beside another format would be read by nobody, and a property outside the
+// list would read as granted in a reviewed descriptor while every file setting it was refused. A
+// property no converter may set is named as such, so whoever wrote it learns it was never on offer
+// rather than that it is misspelled.
+func validateImportConverter(imp Import, at string) []error {
+	c := imp.Converter
+	if imp.ReadFormat() != ImportFormatConverter {
+		if c != nil {
+			return []error{fmt.Errorf("%s.converter is set, and format %s reads no converter's file. Set format %s",
+				at, imp.ReadFormat(), ImportFormatConverter)}
+		}
+		return nil
+	}
+	if c == nil {
+		return []error{fmt.Errorf("%s: format %s needs converter, the converter that wrote the file", at, ImportFormatConverter)}
+	}
+	var errs []error
+	if !converterName.MatchString(c.Name) {
+		errs = append(errs, fmt.Errorf("%s.converter.name %q is not lowercase letters, digits and hyphens", at, c.Name))
+	}
+	switch {
+	case c.Contract == 0:
+		errs = append(errs, fmt.Errorf("%s.converter.contract is missing. Draugr reads contract version %d", at, converter.Version))
+	case c.Contract != converter.Version:
+		errs = append(errs, fmt.Errorf("%s.converter.contract is %d, and Draugr reads contract version %d", at, c.Contract, converter.Version))
+	}
+	seen := map[string]bool{}
+	for i, p := range c.Sets {
+		switch {
+		case converter.Forbidden(p):
+			errs = append(errs, fmt.Errorf("%s.converter.sets[%d] is %s, which no converter may set", at, i, p))
+		case !converter.Allowed(p):
+			errs = append(errs, fmt.Errorf("%s.converter.sets[%d] is %q, not %s", at, i, p, orList(converter.Properties)))
+		case seen[p]:
+			errs = append(errs, fmt.Errorf("%s.converter.sets lists %s twice", at, p))
+		}
+		seen[p] = true
+	}
+	// A converter's file has no suppressions to honor or count: the contract refuses them.
+	if imp.Suppressions != "" {
+		errs = append(errs, fmt.Errorf("%s.suppressions has nothing to apply to, since a converter's file records none. Remove it", at))
+	}
+	return errs
+}

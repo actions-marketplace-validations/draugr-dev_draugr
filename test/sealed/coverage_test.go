@@ -32,6 +32,8 @@ var formatExceptions = map[string]string{
 	"setup.cfg":           "declarative setuptools metadata, read beside setup.py, which python-setuptools holds",
 	"environment.yaml":    "the same format as environment.yml, which python-conda holds",
 	"build.gradle.kts":    "the Kotlin spelling of build.gradle, which jvm-gradle holds",
+	"buildscript-gradle.lockfile": "the format of gradle.lockfile, which jvm-gradle holds, for a build script's classpath; " +
+		"internal/scanners holds Trivy's and Grype's real output for one",
 }
 
 // TestEveryDependencyFormatHasASealedScenario holds the sealed tier to the list of dependency files
@@ -114,25 +116,46 @@ var optionExceptions = map[string]string{
 	"mend-licenses.settings":       "Mend is a hosted service; the sealed tier has no network",
 	"mend-licenses.warn":           "Mend is a hosted service; the sealed tier has no network",
 	"virustotal.requestsPerMinute": "VirusTotal is a hosted API; the sealed tier has no network",
+	"prowler.compliance":           "Prowler reads a live cloud account; the sealed tier has no network",
+	"sca.cpeMatches":               "the sealed Grype database holds no CPE entries; internal/scanners' TestCPEOnlyMatchesAreSuppressedByDefault proves it on Grype 0.121.0's recorded output; https://github.com/draugr-dev/draugr/issues/1837",
+	"images.cpeMatches":            "the sealed Grype database holds no CPE entries; internal/scanners' TestAlpineCPEOnlyMatchesAreCountedByDefault and TestAlpineCPEOnlyMatchesSuppressSetsThemAside prove it on Grype 0.121.0's recorded output over three images in two components",
+	"sca.ownPackages": "no sealed scenario's own package shares a name with a package in advisories.yaml; " +
+		"internal/scanners' TestOwnPackagesAreSuppressedByDefault proves it on Grype 0.121.0's and Trivy 0.76.1's recorded output over two components in two repositories",
+	"secrets.detectSecretsBaselines": "decided by Draugr from the baseline line after Gitleaks has run, changing nothing Gitleaks is told, and no sealed scenario's repository holds a .secrets.baseline; " +
+		"internal/scanners' TestDetectSecretsBaselineHashesAreSuppressedByDefault and TestAComponentsDetectSecretsBaselinesReplacesTheProjects prove it over two components in two repositories",
+	"sast.nonShippingPaths": "decided by Draugr from a finding's path after the scanner has run, changing nothing a scanner is told, and no sealed scenario's repository holds a docs, examples or tests directory; " +
+		"pkg/engine's TestARunMarksAndSetsAsideNonShippingFindingsPerComponent proves it over two components in two repositories",
+	"iac.nonShippingPaths": "decided by Draugr from a finding's path after the scanner has run, changing nothing a scanner is told, and no sealed scenario's repository holds a docs, examples or tests directory; " +
+		"pkg/engine's TestARunMarksAndSetsAsideNonShippingFindingsPerComponent proves it over two components in two repositories",
+	"sca.nonShippingPaths": "decided by Draugr from a finding's path after the scanner has run, changing nothing a scanner is told, and no sealed scenario's repository holds a docs, examples or tests directory; " +
+		"pkg/engine's TestARunMarksAndSetsAsideNonShippingFindingsPerComponent proves it over two components in two repositories",
 
 	"trivy.dbRepository":    "a database mirror is fetched over the network, and the sealed tier writes the database in place",
 	"trivy-fs.dbRepository": "a database mirror is fetched over the network, and the sealed tier writes the database in place",
 	"trivy.pkgTypes":        "trivy scans container images, and the sealed tier scans repositories; trivy-fs.pkgTypes is the same flag, proved by options-trivy-fs",
+	"trivy-fs.includeDevDeps": "deprecated spelling of sca.devDependencies, read as it and changing no flag; " +
+		"sca.devDependencies is proved by js-npm-dev",
 
 	"provenance.signers":   "verifies signatures held in an image registry, and the sealed tier scans repositories",
 	"provenance.trustRoot": "verifies signatures held in an image registry, and the sealed tier scans repositories",
 	"provenance.unmatched": "verifies signatures held in an image registry, and the sealed tier scans repositories",
 
+	"nuclei.rateLimit": "paces the requests rather than choosing them, and the sealed server answers the same at any pace; " +
+		"internal/scanners' TestNucleiOptionsBecomeFlags proves -rl reaches Nuclei",
+	"nuclei.concurrency": "paces the templates rather than choosing them, and the sealed server answers the same at any pace; " +
+		"internal/scanners' TestNucleiOptionsBecomeFlags proves -c reaches Nuclei",
+	"nuclei.timeout": "the sealed server answers every request at once, so no response outlasts a timeout; " +
+		"internal/scanners' TestNucleiTimeoutIsWholeSecondsInRange proves -timeout reaches Nuclei",
+	"nuclei.retries": "the sealed server answers every request, so none fails and none is resent; " +
+		"internal/scanners' TestNucleiOptionsBecomeFlags proves -retries reaches Nuclei",
+	"nuclei.interactsh": "the sealed tier has no network, so no interactsh server is reachable with the option set or unset; " +
+		"internal/scanners' TestNucleiOptionsBecomeFlags proves false passes -ni",
+
 	"draugr-tls.expiryErrorDays": "reads the certificate a live endpoint presents, and the sealed tier has no network",
 	"draugr-tls.expiryWarnDays":  "reads the certificate a live endpoint presents, and the sealed tier has no network",
 
-	"kube-bench.benchmark":        "benchmarks a Kubernetes cluster, which the sealed tier does not run",
 	"kube-bench.configDir":        "benchmarks a Kubernetes cluster, which the sealed tier does not run",
-	"kube-bench.context":          "benchmarks a Kubernetes cluster, which the sealed tier does not run",
 	"kube-bench.targets":          "benchmarks a Kubernetes cluster, which the sealed tier does not run",
-	"kube-bench.version":          "benchmarks a Kubernetes cluster, which the sealed tier does not run",
-	"kube-bench-job.benchmark":    "benchmarks a Kubernetes cluster, which the sealed tier does not run",
-	"kube-bench-job.context":      "benchmarks a Kubernetes cluster, which the sealed tier does not run",
 	"kube-bench-job.image":        "benchmarks a Kubernetes cluster, which the sealed tier does not run",
 	"kube-bench-job.namespace":    "benchmarks a Kubernetes cluster, which the sealed tier does not run",
 	"kube-bench-job.nodeSelector": "benchmarks a Kubernetes cluster, which the sealed tier does not run",

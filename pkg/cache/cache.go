@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +61,109 @@ type StampedGetter interface {
 type entry struct {
 	Report   sarif.Report `json:"report"`
 	StoredAt time.Time    `json:"storedAt"`
+	// Scored lists the results that carry a score, by index. A result's HasScore is not part of
+	// its JSON, so without this a cached finding read back with no score at all: its severity fell
+	// back to its SARIF level, and a critical scored 9.5 ranked as a high one. Kept here rather than
+	// on Result, whose JSON other outputs print.
+	Scored []int `json:"scored,omitempty"`
+	// Uses is each result's Result.Uses, by index, for the results that carry one. Kept here for the
+	// reason Scored is: it is not part of a result's JSON, and a cached run would otherwise lose the
+	// reference a folded row is chosen by.
+	Uses map[int]string `json:"uses,omitempty"`
+	// ImportedRepositories is each result's Result.ImportedRepository, by index, for the results that
+	// carry one, kept for the reason Uses is: a cached import would otherwise lose the repository it
+	// is correlated in, and count a flaw twice that the same run uncached counts once.
+	ImportedRepositories map[int]string `json:"importedRepositories,omitempty"`
+	// ImportFormats is each result's Result.ImportFormat, by index, for the results that carry one,
+	// kept for the reason Uses is: a cached import of a tool's JSON would otherwise name its copy of
+	// a flaw as though it came from the tool's SARIF.
+	ImportFormats map[int]string `json:"importFormats,omitempty"`
+	// Resources is each result's Result.Resource, by index, for the results that name one, kept for
+	// the reason Uses is: a cached report would otherwise lose the names that keep two tools' copies
+	// of a check on two resources apart, and count a finding under another resource's copy where
+	// the same run uncached does not.
+	Resources map[int]sarif.Resource `json:"resources,omitempty"`
+}
+
+// newEntry records which of a report's results carry a score, each `uses:` reference, and the
+// other fields a result's JSON leaves out.
+func newEntry(report sarif.Report, at time.Time) entry {
+	e := entry{Report: report, StoredAt: at}
+	for i, r := range report.Results {
+		if r.HasScore {
+			e.Scored = append(e.Scored, i)
+		}
+		if r.Uses != "" {
+			if e.Uses == nil {
+				e.Uses = map[int]string{}
+			}
+			e.Uses[i] = r.Uses
+		}
+		if r.ImportedRepository != "" {
+			if e.ImportedRepositories == nil {
+				e.ImportedRepositories = map[int]string{}
+			}
+			e.ImportedRepositories[i] = r.ImportedRepository
+		}
+		if r.ImportFormat != "" {
+			if e.ImportFormats == nil {
+				e.ImportFormats = map[int]string{}
+			}
+			e.ImportFormats[i] = r.ImportFormat
+		}
+		if r.Resource != (sarif.Resource{}) {
+			if e.Resources == nil {
+				e.Resources = map[int]sarif.Resource{}
+			}
+			e.Resources[i] = r.Resource
+		}
+	}
+	return e
+}
+
+// restoreUses puts back each result's `uses:` reference, the repository an imported result is
+// about and the format it was read from, and the resource it names. An index past the results is
+// ignored.
+func (e *entry) restoreUses() {
+	for i, uses := range e.Uses {
+		if i >= 0 && i < len(e.Report.Results) {
+			e.Report.Results[i].Uses = uses
+		}
+	}
+	for i, repo := range e.ImportedRepositories {
+		if i >= 0 && i < len(e.Report.Results) {
+			e.Report.Results[i].ImportedRepository = repo
+		}
+	}
+	for i, format := range e.ImportFormats {
+		if i >= 0 && i < len(e.Report.Results) {
+			e.Report.Results[i].ImportFormat = format
+		}
+	}
+	for i, resource := range e.Resources {
+		if i >= 0 && i < len(e.Report.Results) {
+			e.Report.Results[i].Resource = resource
+		}
+	}
+}
+
+// restoreScores marks the results that carried a score when stored. An entry written before
+// Scored existed lists none, and its non-zero scores are taken as present, which is the best
+// reading of a score of 9.5 there is.
+func (e *entry) restoreScores() {
+	if len(e.Scored) == 0 {
+		for i := range e.Report.Results {
+			if e.Report.Results[i].Score != 0 {
+				e.Report.Results[i].HasScore = true
+			}
+		}
+		return
+	}
+	for _, i := range e.Scored {
+		if i >= 0 && i < len(e.Report.Results) {
+			e.Report.Results[i].HasScore = true
+		}
+	}
 }
 
 // Noop is a cache that stores nothing and always misses.
@@ -102,6 +206,8 @@ type Local struct {
 	ttl time.Duration
 	now func() time.Time
 	mu  sync.RWMutex
+	// swept is the one sweep of expired entries a process makes, on its first write.
+	swept sync.Once
 }
 
 // NewLocal returns a cache storing entries under dir. A ttl of 0 disables expiry.
@@ -231,6 +337,8 @@ func (l *Local) entryFor(key string) (entry, bool) {
 	if err := json.Unmarshal(data, &e); err != nil {
 		return entry{}, false
 	}
+	e.restoreScores()
+	e.restoreUses()
 	if l.ttl > 0 && l.now().Sub(e.StoredAt) > l.ttl {
 		return entry{}, false
 	}
@@ -245,7 +353,7 @@ func (l *Local) Put(key string, report sarif.Report) error {
 	if err := os.MkdirAll(l.dir, 0o750); err != nil {
 		return err
 	}
-	data, err := json.Marshal(entry{Report: report, StoredAt: l.now()})
+	data, err := json.Marshal(newEntry(report, l.now()))
 	if err != nil {
 		return err
 	}
@@ -257,10 +365,66 @@ func (l *Local) Put(key string, report sarif.Report) error {
 		return err
 	}
 	// Best-effort: this key's entry under the pre-compression name is now superseded and would
-	// otherwise sit there forever, since expiry only makes a read miss and nothing sweeps the
-	// directory. Failing to remove it is not worth failing a scan over.
+	// otherwise sit there forever. Failing to remove it is not worth failing a scan over.
 	_ = os.Remove(l.legacyPathFor(key))
+	l.swept.Do(l.sweep)
 	return nil
+}
+
+// sweep removes the entries whose time to live has passed, once per process, on its first write.
+//
+// Expiry makes a read miss and nothing more, and a key carries the revision it describes, so a
+// directory that is only ever read from and written to grows with every commit scanned, by entries
+// no run will read again. On a write, because a read-only cache, the one a pull request from a fork
+// gets, must not change what the next trusted run finds.
+//
+// The modification time picks the candidates, so an unexpired entry is never opened, and each is
+// read before it is removed: the time the entry records is the one expiry is measured by, and an
+// entry another run rewrote since is kept. Best-effort throughout: a directory that cannot be read
+// is a cache that is not swept, not a failed scan. The caller holds the write lock.
+func (l *Local) sweep() {
+	if l.ttl <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		return
+	}
+	now := l.now()
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || (!strings.HasSuffix(name, entrySuffix) && !strings.HasSuffix(name, legacySuffix)) {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil || now.Sub(info.ModTime()) <= l.ttl {
+			continue
+		}
+		path := filepath.Join(l.dir, name)
+		if strings.HasSuffix(name, entrySuffix) && !expiredAt(path, now, l.ttl) {
+			continue
+		}
+		_ = os.Remove(path)
+	}
+}
+
+// expiredAt reports whether the entry at path was stored more than ttl before now. An entry that
+// cannot be read is expired too: a read would miss it all the same.
+func expiredAt(path string, now time.Time, ttl time.Duration) bool {
+	data, err := os.ReadFile(path) // #nosec G304 -- a name read from the cache's own directory
+	if err != nil {
+		return true
+	}
+	if data, err = gunzip(data); err != nil {
+		return true
+	}
+	var e struct {
+		StoredAt time.Time `json:"storedAt"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return true
+	}
+	return now.Sub(e.StoredAt) > ttl
 }
 
 // gzipBytes compresses an entry for storage.
